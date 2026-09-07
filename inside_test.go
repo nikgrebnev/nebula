@@ -2,8 +2,10 @@ package nebula
 
 import (
 	"encoding/binary"
+	"errors"
 	"io"
 	"net/netip"
+	"sync"
 	"testing"
 
 	"github.com/gaissmai/bart"
@@ -237,6 +239,106 @@ func TestNoPathDropped(t *testing.T) {
 			[]byte("payload"), make([]byte, 12), make([]byte, mtu), 0)
 
 		assert.Equal(t, int64(1), f.metricNoPathDropped.Count())
+	})
+}
+
+// failingConn is a udp.Conn that refuses every write. udp.NoopConn accepts them
+// all, and a write that always succeeds cannot tell a send failure that is
+// counted from one that is not.
+type failingConn struct {
+	udp.NoopConn
+	writes int
+}
+
+var errWriteRefused = errors.New("write refused")
+
+func (c *failingConn) WriteTo(_ []byte, _ netip.AddrPort) error {
+	c.writes++
+	return errWriteRefused
+}
+
+func (c *failingConn) WriteBatch(bufs [][]byte, _ []netip.AddrPort) (int, error) {
+	c.writes += len(bufs)
+	return 0, errWriteRefused
+}
+
+// TestWriteFailuresDropped covers every send that writes a single packet to the
+// underlay instead of queueing it for a batch flush: SendVia and both direct
+// sends in sendNoMetrics, plus sendRecvError in outside.go. flushSendBatch
+// counts what sendmmsg would not take, so on the packet path udp.tx.dropped
+// already means "we could not send this"; on these four it meant nothing, and a
+// peer whose every write fails left the counter at zero.
+func TestWriteFailuresDropped(t *testing.T) {
+	remote := netip.MustParseAddrPort("10.0.0.2:4242")
+
+	// newRefusingInterface builds the smallest interface whose underlay refuses
+	// every write, plus a peer to send to.
+	newRefusingInterface := func(t *testing.T) (*Interface, *HostInfo, *failingConn) {
+		t.Helper()
+
+		initR, _ := runTestHandshake(t)
+		ci, err := newConnectionStateFromResult(initR)
+		require.NoError(t, err)
+
+		conn := &failingConn{}
+		f := &Interface{
+			l:               test.NewLogger(),
+			outside:         conn,
+			writers:         []udp.Conn{conn},
+			metricTxDropped: metrics.NewCounter(),
+			connectionManager: &connectionManager{
+				relayUsed:     make(map[uint32]struct{}),
+				relayUsedLock: &sync.RWMutex{},
+			},
+		}
+		f.connectionManager.intf = f
+
+		hostinfo := &HostInfo{
+			vpnAddrs:        []netip.Addr{netip.MustParseAddr("10.0.0.1")},
+			ConnectionState: ci,
+		}
+
+		return f, hostinfo, conn
+	}
+
+	t.Run("SendVia", func(t *testing.T) {
+		f, via, conn := newRefusingInterface(t)
+		via.remote.Store(&remote)
+
+		f.SendVia(via, &Relay{}, []byte("payload"), make([]byte, 12), make([]byte, mtu), false, 0)
+
+		assert.Equal(t, 1, conn.writes, "the relayed packet must have reached the underlay")
+		assert.Equal(t, int64(1), f.metricTxDropped.Count())
+	})
+
+	t.Run("sendNoMetrics to the given remote", func(t *testing.T) {
+		f, hostinfo, conn := newRefusingInterface(t)
+
+		f.sendNoMetrics(header.Message, 0, hostinfo.ConnectionState, hostinfo, remote,
+			[]byte("payload"), make([]byte, 12), make([]byte, mtu), 0)
+
+		assert.Equal(t, 1, conn.writes)
+		assert.Equal(t, int64(1), f.metricTxDropped.Count())
+	})
+
+	t.Run("sendNoMetrics to the hostinfo remote", func(t *testing.T) {
+		f, hostinfo, conn := newRefusingInterface(t)
+		hostinfo.remote.Store(&remote)
+
+		f.sendNoMetrics(header.Message, 0, hostinfo.ConnectionState, hostinfo, netip.AddrPort{},
+			[]byte("payload"), make([]byte, 12), make([]byte, mtu), 0)
+
+		assert.Equal(t, 1, conn.writes)
+		assert.Equal(t, int64(1), f.metricTxDropped.Count())
+	})
+
+	t.Run("sendRecvError", func(t *testing.T) {
+		f, _, conn := newRefusingInterface(t)
+
+		f.sendRecvError(remote, 42)
+
+		assert.Equal(t, 1, conn.writes)
+		assert.Equal(t, int64(1), f.metricTxDropped.Count())
 	})
 }
 

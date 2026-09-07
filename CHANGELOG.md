@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `udp.tx.dropped` now also counts the sends that write a single packet instead of queueing it for a
+  batch, which is everything but ordinary overlay traffic: relayed packets, packets released from the
+  handshake cache, reject packets, and lighthouse, test and `recv_error` messages. A failed write on
+  those paths produced a log line at most, so the counter meant "packets we could not send" on the
+  batched path and nothing on the others. Handshake packets are still left out, they are retried on
+  their own timer.
 - IPv6 packets whose next header is a protocol Nebula does not parse (SCTP, GRE, IP-in-IP, etc.) are now
   classified as that protocol with no ports, closing a firewall bypass where a crafted payload could steer
   the classifier into reading one as TCP/UDP and matching a TCP/UDP rule. These packets are now matched as

@@ -133,7 +133,9 @@ type Interface struct {
 	metricHandshakes    metrics.Histogram
 	messageMetrics      *MessageMetrics
 	cachedPacketMetrics *cachedPacketMetrics
-	metricTxDropped     metrics.Counter
+	// metricTxDropped counts outbound packets the underlay refused, both a short count from
+	// the batched path and a failed single write.
+	metricTxDropped metrics.Counter
 	// metricNoPathDropped counts outbound packets discarded because the peer has
 	// no direct remote and no relay resolved, the one send failure nothing else
 	// records.
