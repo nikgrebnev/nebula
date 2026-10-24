@@ -244,6 +244,48 @@ func relaysToTry(f *Interface, vpnIp netip.Addr, hostinfo *HostInfo) []netip.Add
 	return f.lightHouse.GetRelaysForMe()
 }
 
+// dropTerminalRelay frees the slot a forwarding relay needs.
+//
+// A hostinfo keeps one relay per peer address, and the same key means two
+// different things: a terminal relay on via for addr is "I reach addr through
+// via", a forwarding relay on via for addr is "I carry addr to via". Once I
+// have reached addr through via, that terminal entry outlives the need for it:
+// a direct tunnel to addr takes over and nothing removes the entry. When addr
+// later asks me to relay it to via, the forwarding code found the stale entry,
+// reused its index, and the answer from via landed on a terminal relay and was
+// dropped without a word ("Unexpected Relay Type of Terminal" for the data
+// that followed). addr could then never be relayed to via through me.
+//
+// addrHost is my direct tunnel to addr, so the terminal relay is not needed.
+func (rm *relayManager) dropTerminalRelay(via *HostInfo, addr netip.Addr, addrHost *HostInfo, logMsg *slog.Logger) {
+	rm.removeRelayFor(via, addr)
+	addrHost.relayState.DeleteRelay(via.vpnAddrs[0])
+	logMsg.Info("Replacing a stale terminal relay with a forwarding one",
+		"terminalVia", via.vpnAddrs[0],
+		"terminalFor", addr,
+	)
+}
+
+// dropForwardingRelay ends my forwarding between addr and via, both halves of it.
+func (rm *relayManager) dropForwardingRelay(via *HostInfo, addr netip.Addr, logMsg *slog.Logger) {
+	rm.removeRelayFor(via, addr)
+	if addrHost := rm.hostmap.QueryVpnAddr(addr); addrHost != nil {
+		if r, ok := addrHost.relayState.QueryRelayForByIp(via.vpnAddrs[0]); ok && r.Type == ForwardingType {
+			rm.removeRelayFor(addrHost, via.vpnAddrs[0])
+		}
+	}
+	logMsg.Info("Replacing a stale forwarding relay with a terminal one",
+		"forwardingVia", via.vpnAddrs[0],
+		"forwardingFor", addr,
+	)
+}
+
+func (rm *relayManager) removeRelayFor(via *HostInfo, addr netip.Addr) {
+	if idx, ok := via.relayState.RemoveRelayFor(addr); ok {
+		rm.hostmap.RemoveRelayIndex(idx)
+	}
+}
+
 // AddRelay finds an available relay index on the hostmap, and associates the relay info with it.
 // relayHostInfo is the Nebula peer which can be used as a relay to access the target vpnIp.
 func AddRelay(l *slog.Logger, relayHostInfo *HostInfo, hm *HostMap, vpnIp netip.Addr, remoteIdx *uint32, relayType int, state int) (uint32, error) {
@@ -466,6 +508,13 @@ func (rm *relayManager) handleCreateRelayRequest(v cert.Version, h *HostInfo, f 
 	// Is the target of the relay me?
 	if f.myVpnAddrsTable.Contains(target) {
 		existingRelay, ok := h.relayState.QueryRelayForByIp(from)
+		if ok && existingRelay.Type == ForwardingType {
+			// The same one-relay-per-address clash as in dropTerminalRelay, seen
+			// from the other end: I once carried from to h, and now h carries from
+			// to me. h reaches from on its own, so my forwarding is over.
+			rm.dropForwardingRelay(h, from, logMsg)
+			ok = false
+		}
 		if ok {
 			switch existingRelay.State {
 			case Requested:
@@ -561,6 +610,14 @@ func (rm *relayManager) handleCreateRelayRequest(v cert.Version, h *HostInfo, f 
 		var index uint32
 		var err error
 		targetRelay, ok := peer.relayState.QueryRelayForByIp(from)
+		if ok && targetRelay.Type == TerminalType {
+			if !h.GetRemote().IsValid() {
+				// I reach the requester only through relays myself; carrying it on would loop.
+				return
+			}
+			rm.dropTerminalRelay(peer, from, h, logMsg)
+			ok = false
+		}
 		if ok {
 			index = targetRelay.LocalIndex
 		} else {
@@ -613,7 +670,12 @@ func (rm *relayManager) handleCreateRelayRequest(v cert.Version, h *HostInfo, f 
 		}
 
 		// Also track the half-created Relay state just received
-		_, ok = h.relayState.QueryRelayForByIp(target)
+		fromRelay, ok := h.relayState.QueryRelayForByIp(target)
+		if ok && fromRelay.Type == TerminalType {
+			// peer was checked above to be a direct tunnel.
+			rm.dropTerminalRelay(h, target, peer, logMsg)
+			ok = false
+		}
 		if !ok {
 			_, err := AddRelay(rm.l, h, f.hostMap, target, &m.InitiatorRelayIndex, ForwardingType, PeerRequested)
 			if err != nil {

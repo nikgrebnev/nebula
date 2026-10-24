@@ -236,6 +236,20 @@ func (rs *RelayState) QueryRelayForByIdx(idx uint32) (*Relay, bool) {
 	return r, ok
 }
 
+// RemoveRelayFor drops the relay kept on this hostinfo for vpnIp and returns
+// its local index, so the caller can release it from HostMap.Relays as well.
+func (rs *RelayState) RemoveRelayFor(vpnIp netip.Addr) (uint32, bool) {
+	rs.Lock()
+	defer rs.Unlock()
+	r, ok := rs.relayForByAddr[vpnIp]
+	if !ok {
+		return 0, false
+	}
+	delete(rs.relayForByAddr, vpnIp)
+	delete(rs.relayForByIdx, r.LocalIndex)
+	return r.LocalIndex, true
+}
+
 func (rs *RelayState) InsertRelay(ip netip.Addr, idx uint32, r *Relay) {
 	rs.Lock()
 	defer rs.Unlock()
@@ -599,6 +613,13 @@ func (hm *HostMap) QueryIndex(index uint32) *HostInfo {
 		hm.RUnlock()
 		return nil
 	}
+}
+
+// RemoveRelayIndex releases a local relay index taken by AddRelay.
+func (hm *HostMap) RemoveRelayIndex(index uint32) {
+	hm.Lock()
+	delete(hm.Relays, index)
+	hm.Unlock()
 }
 
 func (hm *HostMap) QueryRelayIndex(index uint32) *HostInfo {
