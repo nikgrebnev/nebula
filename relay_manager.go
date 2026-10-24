@@ -150,12 +150,12 @@ func (rm *relayManager) requestRelay(f *Interface, hl *slog.Logger, level slog.L
 
 func (rm *relayManager) StartRelays(f *Interface, vpnIp netip.Addr, hh *HandshakeHostInfo, stage0 []byte) {
 	hostinfo := hh.hostinfo
-	if !rm.GetUseRelays() || len(hostinfo.remotes.relays) == 0 {
+	relays := relaysToTry(f, vpnIp, hostinfo)
+	if !rm.GetUseRelays() || len(relays) == 0 {
 		hh.lastRelays = nil
 		return
 	}
 
-	relays := hostinfo.remotes.relays
 	listLevel := slog.LevelDebug
 	prior := hh.lastRelays
 	if !slices.Equal(relays, prior) {
@@ -221,6 +221,27 @@ func (rm *relayManager) StartRelays(f *Interface, vpnIp netip.Addr, hh *Handshak
 
 		}
 	}
+}
+
+// relaysToTry returns the relays a handshake to vpnIp should go through.
+//
+// Normally that is what a lighthouse said about the peer. A lighthouse itself is
+// never asked about (QueryServer skips lighthouse addresses) and never reports
+// on itself (StartUpdateWorker does not run on a lighthouse), so for a
+// lighthouse target that list stays empty for good and the lighthouse could
+// only ever be reached directly. A node that has no direct path to one
+// lighthouse lost it entirely, however relay.relays was set.
+//
+// For a lighthouse target with nothing learned, use our own configured relays.
+// They are the nodes we already go through and, as a relay forwards only to
+// peers it holds a direct tunnel with (and builds that tunnel on demand), the
+// ones most likely to know the way.
+func relaysToTry(f *Interface, vpnIp netip.Addr, hostinfo *HostInfo) []netip.Addr {
+	relays := hostinfo.remotes.relays
+	if len(relays) > 0 || f.lightHouse == nil || !f.lightHouse.IsLighthouseAddr(vpnIp) {
+		return relays
+	}
+	return f.lightHouse.GetRelaysForMe()
 }
 
 // AddRelay finds an available relay index on the hostmap, and associates the relay info with it.
