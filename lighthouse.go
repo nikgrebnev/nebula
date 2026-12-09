@@ -89,6 +89,12 @@ type LightHouse struct {
 	calculatedRemotes atomic.Pointer[bart.Table[[]*calculatedRemote]] // Maps VpnAddr to []*calculatedRemote
 
 	metrics *MessageMetrics
+
+	// linkMap is the lighthouse's copy of everybody's measured paths. Only a
+	// lighthouse has it; on a node it is nil. Set once in
+	// NewLightHouseFromConfig (am_lighthouse never changes on reload), so it
+	// is read without the LightHouse lock.
+	linkMap *linkMap
 	l       *slog.Logger
 }
 
@@ -125,6 +131,10 @@ func NewLightHouseFromConfig(ctx context.Context, l *slog.Logger, c *config.C, c
 	}
 	h.localAddrsFn = func(al *LocalAllowList) []netip.Addr {
 		return localAddrs(h.l, al)
+	}
+
+	if amLighthouse {
+		h.linkMap = newLinkMap()
 	}
 
 	h.applyEffectiveLighthouses(false)
@@ -1180,8 +1190,11 @@ func (lhh *LightHouseHandler) HandleRequest(rAddr netip.AddrPort, fromVpnAddrs [
 	case NebulaMeta_HostUpdateNotificationAck:
 		lhh.handleHostUpdateNotificationAck(n, fromVpnAddrs)
 
-	case NebulaMeta_LinkReport, NebulaMeta_MapPush, NebulaMeta_LinkReportForward:
-		// Handled from phases 042, 043 and 049; until then they are counted
+	case NebulaMeta_LinkReport:
+		lhh.handleLinkReport(n, fromVpnAddrs, time.Now())
+
+	case NebulaMeta_MapPush, NebulaMeta_LinkReportForward:
+		// Handled from phases 043 and 049; until then they are counted
 		// and dropped, as an unknown type is.
 	}
 }
