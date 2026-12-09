@@ -11,6 +11,7 @@ import (
 )
 
 func NewListener(l *slog.Logger, s Settings) (Conn, error) {
+	warnMarkUnsupported(l, s.Mark)
 	if s.Multi {
 		//NOTE: Technically we can support it with RIO but it wouldn't be at the socket level
 		// The udp stack would need to be reworked to hide away the implementation differences between

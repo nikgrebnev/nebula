@@ -1,6 +1,7 @@
 package udp
 
 import (
+	"log/slog"
 	"net/netip"
 
 	"github.com/slackhq/nebula/config"
@@ -24,6 +25,20 @@ type Settings struct {
 	Multi    bool
 	Batch    int
 	Offloads bool
+	// Mark is the SO_MARK this socket is born with. Zero means "no mark of
+	// its own": the global listen.so_mark applies as before. A socket with
+	// its own mark is an uplink pinned to one routing table, so a reload
+	// must never take that mark away.
+	Mark int
+}
+
+// warnMarkUnsupported tells the operator that an uplink mark was asked for
+// on a platform without SO_MARK. The socket still works, only unpinned, so
+// this is a warning rather than a refusal.
+func warnMarkUnsupported(l *slog.Logger, mark int) {
+	if mark != 0 {
+		l.Warn("socket mark is only supported on linux", "mark", mark)
+	}
 }
 
 type Conn interface {

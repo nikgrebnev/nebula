@@ -24,6 +24,9 @@ type StdConn struct {
 	isV4   bool
 	l      *slog.Logger
 	batch  int
+	// mark is the socket's own SO_MARK from Settings.Mark; zero means the
+	// global listen.so_mark governs it. Set once at creation, read-only after.
+	mark int
 
 	// bw owns the sendmmsg/UDP-GSO transmit path: the per-queue write
 	// scratch and the GSO capability state probed at socket creation. See
@@ -55,6 +58,16 @@ func NewListener(l *slog.Logger, s Settings) (Conn, error) {
 		}
 	}
 
+	if s.Mark != 0 {
+		// Before bind, so not even the first packet leaves through the main
+		// routing table. Without CAP_NET_ADMIN the kernel answers EPERM and
+		// the node must not quietly come up unpinned.
+		if err = setSocketMark(fd, s.Mark); err != nil {
+			_ = unix.Close(fd)
+			return nil, fmt.Errorf("unable to set SO_MARK %#x: %w", s.Mark, err)
+		}
+	}
+
 	var sa unix.Sockaddr
 	port := int(s.Listen.Port())
 	if s.Listen.Addr().Is4() {
@@ -71,7 +84,7 @@ func NewListener(l *slog.Logger, s Settings) (Conn, error) {
 		return nil, fmt.Errorf("unable to bind to socket: %w", err)
 	}
 
-	out := &StdConn{sysFd: fd, isV4: s.Listen.Addr().Is4(), l: l, batch: s.Batch}
+	out := &StdConn{sysFd: fd, isV4: s.Listen.Addr().Is4(), l: l, batch: s.Batch, mark: s.Mark}
 
 	out.bw = newBatchWriter(fd, out.isV4, l, s.Offloads)
 
@@ -144,7 +157,11 @@ func (u *StdConn) SetSendBuffer(n int) error {
 }
 
 func (u *StdConn) SetSoMark(mark int) error {
-	return unix.SetsockoptInt(u.sysFd, unix.SOL_SOCKET, unix.SO_MARK, mark)
+	return setSocketMark(u.sysFd, mark)
+}
+
+func setSocketMark(fd int, mark int) error {
+	return unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_MARK, mark)
 }
 
 func (u *StdConn) GetRecvBuffer() (int, error) {
@@ -422,7 +439,22 @@ func (u *StdConn) ReloadConfig(c *config.C) {
 		}
 	}
 
-	b = c.GetInt("listen.so_mark", 0)
+	u.reloadSoMark(c)
+}
+
+// reloadSoMark applies the global listen.so_mark. A socket with its own mark
+// is left alone: the lm8 logic resets any nonzero mark to listen.so_mark, so
+// an empty key would drop an uplink into the main routing table on the first
+// HUP, silently.
+func (u *StdConn) reloadSoMark(c *config.C) {
+	b := c.GetInt("listen.so_mark", 0)
+	if u.mark != 0 {
+		if b > 0 {
+			u.l.Info("listen.so_mark ignored: socket has its own mark", "mark", u.mark, "so_mark", b)
+		}
+		return
+	}
+
 	s, err := u.GetSoMark()
 	if b > 0 || (err == nil && s != 0) {
 		if err := u.SetSoMark(b); err == nil {

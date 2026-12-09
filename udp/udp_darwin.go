@@ -28,6 +28,7 @@ type StdConn struct {
 var _ Conn = &StdConn{}
 
 func NewListener(l *slog.Logger, s Settings) (Conn, error) {
+	warnMarkUnsupported(l, s.Mark)
 	lc := NewListenConfig(s.Multi)
 	pc, err := lc.ListenPacket(context.TODO(), "udp", s.Listen.String())
 	if err != nil {
