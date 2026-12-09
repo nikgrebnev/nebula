@@ -84,12 +84,7 @@ func (s *statusServer) Start() {
 		s.mu.Unlock()
 		return
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/status.json", s.serveJSON)
-	mux.HandleFunc("/status", s.serveHTML)
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "/status", http.StatusFound)
-	})
+	mux := newStatusMux(s)
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           mux,
@@ -108,6 +103,19 @@ func (s *statusServer) Start() {
 		<-s.ctx.Done()
 		s.Stop()
 	}()
+}
+
+// newStatusMux builds the routes. /map.json is registered always, before "/":
+// without it a node would answer 302 to /status instead of a plain 404.
+func newStatusMux(s *statusServer) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/status.json", s.serveJSON)
+	mux.HandleFunc("/status", s.serveHTML)
+	mux.HandleFunc("/map.json", mapHandler(s.l, s.mapView))
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/status", http.StatusFound)
+	})
+	return mux
 }
 
 func (s *statusServer) Stop() {
@@ -298,7 +306,7 @@ th{background:#f4f4f4}td.n{text-align:right;font-variant-numeric:tabular-nums}
 .d{color:#0a0}.r{color:#b60}
 </style>
 <h1>nebula {{.Version}}</h1>
-<p>uptime {{.Uptime}}{{if .AmLighthouse}} · lighthouse{{end}}{{if .AmRelay}} · relay{{end}}<br>
+<p>uptime {{.Uptime}}{{if .AmLighthouse}} · lighthouse · <a href="/map.json">map.json</a>{{end}}{{if .AmRelay}} · relay{{end}}<br>
 peers {{.Counts.Peers}} · direct {{.Counts.Direct}} · relayed {{.Counts.Relayed}} ·
 pinned {{.Counts.Pinned}} · relaying for {{.Counts.RelaysThroughMe}}</p>
 <table><tr><th>peer<th>path<th>rtt ms<th>loss %<th>remote<th>relays to me<th>relaying through me<th>messages</tr>
