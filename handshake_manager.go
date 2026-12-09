@@ -68,9 +68,12 @@ type HandshakeManager struct {
 	vpnIps  map[netip.Addr]*HandshakeHostInfo
 	indexes map[uint32]*HandshakeHostInfo
 
-	mainHostMap            *HostMap
-	lightHouse             *LightHouse
-	outside                udp.Conn
+	mainHostMap *HostMap
+	lightHouse  *LightHouse
+	outside     udp.Conn
+	// uplinkConns are the listen.uplinks sockets in config order, nil
+	// without uplinks. Set once before Start and only read after.
+	uplinkConns            []udp.Conn
 	config                 HandshakeConfig
 	OutboundHandshakeTimer *LockingTimerWheel[netip.Addr]
 	messageMetrics         *MessageMetrics
@@ -147,6 +150,67 @@ func NewHandshakeManager(l *slog.Logger, mainHostMap *HostMap, lightHouse *Light
 		metricTimedOut:         metrics.GetOrRegisterCounter("handshake_manager.timed_out", nil),
 		l:                      l,
 	}
+}
+
+// SetUplinkConns gives the manager every uplink socket, conns[0] being the
+// one it was built with. Stage 0 then leaves from all of them (Р21): the
+// tunnel comes up on whichever channel answers first, so it comes up even
+// while the primary provider is down. Call it before Run.
+func (hm *HandshakeManager) SetUplinkConns(conns []udp.Conn) {
+	hm.uplinkConns = conns
+}
+
+// conns is the sockets stage 0 leaves from: every uplink, or outside alone.
+func (hm *HandshakeManager) conns() []udp.Conn {
+	if len(hm.uplinkConns) == 0 {
+		return []udp.Conn{hm.outside}
+	}
+	return hm.uplinkConns
+}
+
+// sendStage0 writes stage 0 to addr from every socket. ok is true when at
+// least one socket took it; err is the last failure, for the log.
+func (hm *HandshakeManager) sendStage0(stage0 []byte, addr netip.AddrPort, subtype header.MessageSubType) (ok bool, err error) {
+	conns := hm.conns()
+	for i, c := range conns {
+		hm.messageMetrics.Tx(header.Handshake, subtype, 1)
+		werr := c.WriteTo(stage0, addr)
+		if werr == nil {
+			ok = true
+			continue
+		}
+		err = werr
+		if len(conns) > 1 && hm.l.Enabled(context.Background(), slog.LevelDebug) {
+			hm.l.Debug("Failed to send handshake message from uplink", "udpAddr", addr, "uplink", i, "error", werr)
+		}
+	}
+	return ok, err
+}
+
+// sendStage0All sends stage 0 to every known remote from every socket and
+// returns the remotes at least one socket took. A failure is an Error only
+// when the remotes changed and no socket took the address: the retries
+// repeat every attempt, and one uplink down is not worth shouting about.
+func (hm *HandshakeManager) sendStage0All(hostinfo *HostInfo, stage0 []byte, subtype header.MessageSubType, loud bool, hsFields m) []netip.AddrPort {
+	var sentTo []netip.AddrPort
+	hostinfo.remotes.ForEach(hm.mainHostMap.GetPreferredRanges(), func(addr netip.AddrPort, _ bool) {
+		ok, err := hm.sendStage0(stage0, addr, subtype)
+		if ok {
+			sentTo = append(sentTo, addr)
+			return
+		}
+		level := slog.LevelDebug
+		if loud {
+			level = slog.LevelError
+		}
+		hostinfo.logger(hm.l).Log(context.Background(), level, "Failed to send handshake message",
+			"udpAddr", addr,
+			"initiatorIndex", hostinfo.localIndexId,
+			"handshake", hsFields,
+			"error", err,
+		)
+	})
+	return sentTo
 }
 
 func (hm *HandshakeManager) Run(ctx context.Context) {
@@ -307,28 +371,7 @@ func (hm *HandshakeManager) handleOutbound(vpnIp netip.Addr, lighthouseTriggered
 	}
 
 	// Send the handshake to all known ips, stage 2 takes care of assigning the hostinfo.remote based on the first to reply
-	var sentTo []netip.AddrPort
-	hostinfo.remotes.ForEach(hm.mainHostMap.GetPreferredRanges(), func(addr netip.AddrPort, _ bool) {
-		hm.messageMetrics.Tx(header.Handshake, hh.machine.Subtype(), 1)
-		err := hm.outside.WriteTo(stage0, addr)
-		if err != nil {
-			// These repeat every attempt, so match the success log below and only shout when the remotes changed
-			level := slog.LevelDebug
-			if remotesHaveChanged {
-				level = slog.LevelError
-			}
-
-			hostinfo.logger(hm.l).Log(context.Background(), level, "Failed to send handshake message",
-				"udpAddr", addr,
-				"initiatorIndex", hostinfo.localIndexId,
-				"handshake", hsFields,
-				"error", err,
-			)
-
-		} else {
-			sentTo = append(sentTo, addr)
-		}
-	})
+	sentTo := hm.sendStage0All(hostinfo, stage0, hh.machine.Subtype(), remotesHaveChanged, hsFields)
 
 	// Don't be too noisy or confusing if we fail to send a handshake - if we don't get through we'll eventually log a timeout,
 	// so only log when the list of remotes has changed
@@ -1190,7 +1233,13 @@ func (hm *HandshakeManager) sendHandshakeResponse(via ViaSender, msg []byte, hos
 
 	if !via.IsRelayed {
 		fields := append(logFields, "from", via)
-		err := f.outside.WriteTo(msg, via.UdpAddr)
+		if via.Uplink != 0 {
+			fields = append(fields, "uplink", via.Uplink)
+		}
+		// Answer from the socket the request came in on: from another
+		// uplink it leaves another provider with another source, and the
+		// peer's NAT drops it.
+		err := f.replyConn(via.Uplink).WriteTo(msg, via.UdpAddr)
 		if err != nil {
 			f.l.Error("Failed to send handshake message", append(fields, "error", err)...)
 		} else {

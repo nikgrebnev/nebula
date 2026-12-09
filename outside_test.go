@@ -13,6 +13,7 @@ import (
 
 	"github.com/slackhq/nebula/firewall"
 	"github.com/slackhq/nebula/test"
+	"github.com/slackhq/nebula/udp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/ipv4"
@@ -874,6 +875,41 @@ func TestHandleHostRoaming_Uplinks(t *testing.T) {
 			addr, uplink := hi.GetRemoteVia()
 			assert.Equal(t, tt.wantAddr, addr)
 			assert.Equal(t, tt.wantUplink, uplink)
+		})
+	}
+}
+
+// TestSendRecvErrorUplink checks that recv_error leaves from the uplink the
+// packet came in on (Р21): from another socket the peer's NAT would drop it.
+func TestSendRecvErrorUplink(t *testing.T) {
+	peer := netip.MustParseAddrPort("203.0.113.1:4242")
+	tests := []struct {
+		name    string
+		uplinks int
+		uplink  uint8
+		want    int
+	}{
+		{"no uplinks", 0, 0, 0},
+		{"uplink 0", 2, 0, 0},
+		{"uplink 1", 2, 1, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conns := []*writeRecConn{{}, {}}
+			f := &Interface{l: test.NewLogger(), outside: conns[0], writers: []udp.Conn{conns[0]}}
+			for k := 0; k < tt.uplinks; k++ {
+				f.uplinks = append(f.uplinks, UplinkConn{Conn: conns[k]})
+			}
+
+			f.sendRecvError(ViaSender{UdpAddr: peer, Uplink: tt.uplink}, 7)
+
+			for k, c := range conns {
+				if k == tt.want {
+					assert.Equal(t, []netip.AddrPort{peer}, c.to, "socket %d", k)
+					continue
+				}
+				assert.Empty(t, c.to, "socket %d", k)
+			}
 		})
 	}
 }

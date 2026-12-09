@@ -25,6 +25,17 @@ func (f *Interface) writerFor(q int, uplink uint8) udp.Conn {
 	return f.writers[q]
 }
 
+// replyConn is the socket a reply to a packet that came in on uplink leaves
+// from: the handshake response and recv_error (Р21). Without uplinks, or on
+// uplink 0, it is outside as before; outside is writers[0] in Main, but
+// tests build Interface with outside alone.
+func (f *Interface) replyConn(uplink uint8) udp.Conn {
+	if uplink == 0 || len(f.uplinks) == 0 {
+		return f.outside
+	}
+	return f.writerFor(0, uplink)
+}
+
 // countUplinkOutOfRange counts sends that named an uplink we do not have.
 // It is looked up on use rather than kept on Interface: the path is rare,
 // and tests build Interface by hand without registering metrics.

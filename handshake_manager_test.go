@@ -1,6 +1,8 @@
 package nebula
 
 import (
+	"errors"
+	"log/slog"
 	"net/netip"
 	"testing"
 	"time"
@@ -11,6 +13,7 @@ import (
 	"github.com/slackhq/nebula/test"
 	"github.com/slackhq/nebula/udp"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func Test_NewHandshakeManagerVpnIp(t *testing.T) {
@@ -237,4 +240,99 @@ func TestHandleIncomingDispatch(t *testing.T) {
 		hm.HandleIncoming(via, pkt, h)
 		assert.Empty(t, hm.indexes, "orphan stage-2 must not create state")
 	})
+}
+
+// writeRecConn is a udp.Conn that records the address of every WriteTo and
+// can be told to fail. The embedded nil interface panics on anything else.
+type writeRecConn struct {
+	udp.Conn
+	fail error
+	to   []netip.AddrPort
+	data [][]byte
+}
+
+func (c *writeRecConn) WriteTo(b []byte, addr netip.AddrPort) error {
+	if c.fail != nil {
+		return c.fail
+	}
+	c.to = append(c.to, addr)
+	c.data = append(c.data, append([]byte(nil), b...))
+	return nil
+}
+
+// remotesOf is a remote list holding exactly addrs. Each address is learned
+// under an owner of its own: one owner keeps a single learned address.
+func remotesOf(t *testing.T, addrs ...netip.AddrPort) *RemoteList {
+	t.Helper()
+	r := NewRemoteList([]netip.Addr{netip.MustParseAddr("172.1.1.2")}, nil)
+	for i, a := range addrs {
+		r.LearnRemote(netip.AddrFrom4([4]byte{172, 1, 1, byte(2 + i)}), a)
+	}
+	require.ElementsMatch(t, addrs, r.CopyAddrs(nil))
+	return r
+}
+
+func TestSendStage0AllUplinks(t *testing.T) {
+	a := netip.MustParseAddrPort("1.0.0.1:4242")
+	b := netip.MustParseAddrPort("1.0.0.2:4242")
+	broken := errors.New("network is unreachable")
+
+	tests := []struct {
+		name       string
+		remotes    []netip.AddrPort
+		fail0      error
+		fail1      error
+		wantSent   int
+		wantWrites [2]int
+		wantErrors int
+	}{
+		{"both uplinks take both addresses", []netip.AddrPort{a, b}, nil, nil, 2, [2]int{2, 2}, 0},
+		{"one uplink down, addresses still sent", []netip.AddrPort{a, b}, broken, nil, 2, [2]int{0, 2}, 0},
+		{"both uplinks down, one address", []netip.AddrPort{a}, broken, broken, 0, [2]int{0, 0}, 1},
+		{"both uplinks down, two addresses", []netip.AddrPort{a, b}, broken, broken, 0, [2]int{0, 0}, 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			l, h := newCapturingPunchyLogger(t)
+			c0 := &writeRecConn{fail: tt.fail0}
+			c1 := &writeRecConn{fail: tt.fail1}
+			hm := NewHandshakeManager(l, testHostMapNoRanges(l), newTestLighthouse(), c0, defaultHandshakeConfig)
+			hm.SetUplinkConns([]udp.Conn{c0, c1})
+			hi := &HostInfo{remotes: remotesOf(t, tt.remotes...)}
+
+			sent := hm.sendStage0All(hi, []byte("stage0"), header.HandshakeIXPSK0, true, m{})
+
+			assert.Len(t, sent, tt.wantSent)
+			assert.Len(t, c0.to, tt.wantWrites[0])
+			assert.Len(t, c1.to, tt.wantWrites[1])
+			errs := 0
+			for _, e := range h.entries {
+				if e.Level == slog.LevelError {
+					errs++
+				}
+			}
+			// One Error per address no uplink took, never one per socket.
+			assert.Equal(t, tt.wantErrors, errs)
+		})
+	}
+}
+
+func TestSendStage0WithoutUplinks(t *testing.T) {
+	l := test.NewLogger()
+	c0 := &writeRecConn{}
+	hm := NewHandshakeManager(l, testHostMapNoRanges(l), newTestLighthouse(), c0, defaultHandshakeConfig)
+	a := netip.MustParseAddrPort("1.0.0.1:4242")
+
+	ok, err := hm.sendStage0([]byte("stage0"), a, header.HandshakeIXPSK0)
+	require.True(t, ok)
+	require.NoError(t, err)
+	assert.Equal(t, []netip.AddrPort{a}, c0.to, "outside alone, as before uplinks")
+}
+
+// testHostMapNoRanges is a host map with an empty preferred range list set,
+// which newHostMap leaves nil and GetPreferredRanges dereferences.
+func testHostMapNoRanges(l *slog.Logger) *HostMap {
+	hm := newHostMap(l)
+	hm.preferredRanges.Store(&[]netip.Prefix{})
+	return hm
 }

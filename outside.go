@@ -102,7 +102,7 @@ func (f *Interface) readOutsidePackets(via ViaSender, packet []byte, rxc *rxCont
 	// recvError if necessary
 	if hostinfo == nil || hostinfo.ConnectionState == nil {
 		if !via.IsRelayed {
-			f.maybeSendRecvError(via.UdpAddr, h.RemoteIndex)
+			f.maybeSendRecvError(via, h.RemoteIndex)
 		}
 		return
 	}
@@ -505,22 +505,25 @@ func (f *Interface) handleOutsideMessagePacket(hostinfo *HostInfo, messageCounte
 	}
 }
 
-func (f *Interface) maybeSendRecvError(endpoint netip.AddrPort, index uint32) {
-	if f.sendRecvErrorConfig.ShouldRecvError(endpoint) {
-		f.sendRecvError(endpoint, index)
+func (f *Interface) maybeSendRecvError(via ViaSender, index uint32) {
+	if f.sendRecvErrorConfig.ShouldRecvError(via.UdpAddr) {
+		f.sendRecvError(via, index)
 	}
 }
 
-func (f *Interface) sendRecvError(endpoint netip.AddrPort, index uint32) {
+// sendRecvError answers from the uplink the packet came in on (Р21), so the
+// peer's NAT, which only knows that socket, lets it through.
+func (f *Interface) sendRecvError(via ViaSender, index uint32) {
 	f.messageMetrics.Tx(header.RecvError, 0, 1)
 
 	b := header.Encode(make([]byte, header.Len), header.Version, header.RecvError, 0, index, 0)
-	_ = f.outside.WriteTo(b, endpoint)
+	_ = f.replyConn(via.Uplink).WriteTo(b, via.UdpAddr)
 	if f.l.Enabled(context.Background(), slog.LevelDebug) {
-		f.l.Debug("Recv error sent",
-			"index", index,
-			"udpAddr", endpoint,
-		)
+		fields := []any{"index", index, "udpAddr", via.UdpAddr}
+		if via.Uplink != 0 {
+			fields = append(fields, "uplink", via.Uplink)
+		}
+		f.l.Debug("Recv error sent", fields...)
 	}
 }
 

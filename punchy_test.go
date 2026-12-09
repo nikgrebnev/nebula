@@ -3,11 +3,14 @@ package nebula
 import (
 	"context"
 	"log/slog"
+	"net/netip"
 	"testing"
 	"time"
 
+	"github.com/rcrowley/go-metrics"
 	"github.com/slackhq/nebula/config"
 	"github.com/slackhq/nebula/test"
+	"github.com/slackhq/nebula/udp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -231,4 +234,59 @@ func TestPunchy_LogFormat_ReloadRespondDelay(t *testing.T) {
 	entry := findEntry(t, hook.entries, "punchy.respond_delay changed")
 	assert.Equal(t, slog.LevelInfo, entry.Level)
 	assert.Equal(t, map[string]any{"respond_delay": 15 * time.Second}, entry.Attrs)
+}
+
+type noLighthouses struct{}
+
+func (noLighthouses) IsAnyLighthouseAddr([]netip.Addr) bool { return false }
+
+// TestPunchyFromAllUplinks checks that each of the three punch writes leaves
+// from every uplink, and that the metrics count packets that actually left.
+func TestPunchyFromAllUplinks(t *testing.T) {
+	a := netip.MustParseAddrPort("1.0.0.1:4242")
+	tests := []struct {
+		name      string
+		allRemote bool
+		send      func(p *Punchy, hi *HostInfo)
+		holepunch bool
+	}{
+		{"SendPunch to the current remote", false, func(p *Punchy, hi *HostInfo) { p.SendPunch(hi) }, false},
+		{"SendPunch to all remotes", true, func(p *Punchy, hi *HostInfo) { p.SendPunch(hi) }, false},
+		{"SendPunchToAll", true, func(p *Punchy, hi *HostInfo) { p.SendPunchToAll(hi) }, false},
+		{"scheduled holepunch", false, func(p *Punchy, _ *HostInfo) { p.runJob(holepunchJob{target: a}, nil, nil) }, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			l := test.NewLogger()
+			c := config.NewC(l)
+			c.Settings["punchy"] = map[string]any{"punch": true, "target_all_remotes": tt.allRemote}
+			c0, c1 := &writeRecConn{}, &writeRecConn{}
+			p := NewPunchyFromConfig(l, c, c0)
+			p.SetUplinkConns([]udp.Conn{c0, c1})
+			p.hm, p.lh = testHostMapNoRanges(l), noLighthouses{}
+			p.metricPunchyTx, p.metricHolepunchTx = metrics.NewCounter(), metrics.NewCounter()
+
+			hi := &HostInfo{vpnAddrs: []netip.Addr{netip.MustParseAddr("10.128.0.2")}, remotes: remotesOf(t, a)}
+			hi.SetRemoteVia(a, 0)
+			tt.send(p, hi)
+
+			assert.Equal(t, []netip.AddrPort{a}, c0.to, "uplink 0")
+			assert.Equal(t, []netip.AddrPort{a}, c1.to, "uplink 1")
+			got := p.metricPunchyTx.Count()
+			if tt.holepunch {
+				got = p.metricHolepunchTx.Count()
+			}
+			assert.Equal(t, int64(2), got, "one count per packet that left")
+		})
+	}
+}
+
+func TestPunchyNilConnDoesNotPanic(t *testing.T) {
+	l := test.NewLogger()
+	p := NewPunchyFromConfig(l, config.NewC(l), nil)
+	p.metricHolepunchTx = metrics.NewCounter()
+	assert.NotPanics(t, func() {
+		p.runJob(holepunchJob{target: netip.MustParseAddrPort("1.0.0.1:4242")}, nil, nil)
+	})
+	assert.Equal(t, int64(0), p.metricHolepunchTx.Count())
 }

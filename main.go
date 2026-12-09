@@ -274,6 +274,11 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		ifce.reloadAcceptRecvError(c)
 
 		handshakeManager.f = ifce
+		if len(uplinks) > 0 {
+			conns := uplinkConnList(uplinks)
+			handshakeManager.SetUplinkConns(conns)
+			punchy.SetUplinkConns(conns)
+		}
 		go handshakeManager.Run(ctx)
 
 		punchy.Start(ctx, ifce, hostMap, lightHouse)
@@ -404,6 +409,16 @@ func moduleVersion() string {
 	}
 
 	return ""
+}
+
+// uplinkConnList is the sockets of uplinks in config order, for the senders
+// that write from every uplink: stage 0 and punchy (Р21).
+func uplinkConnList(uplinks []UplinkConn) []udp.Conn {
+	conns := make([]udp.Conn, len(uplinks))
+	for i, u := range uplinks {
+		conns[i] = u.Conn
+	}
+	return conns
 }
 
 // openSockets opens the node's UDP sockets: one per queue on
