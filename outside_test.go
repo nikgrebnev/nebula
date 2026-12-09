@@ -12,6 +12,7 @@ import (
 	"github.com/slackhq/nebula/iputil"
 
 	"github.com/slackhq/nebula/firewall"
+	"github.com/slackhq/nebula/header"
 	"github.com/slackhq/nebula/test"
 	"github.com/slackhq/nebula/udp"
 	"github.com/stretchr/testify/assert"
@@ -875,6 +876,42 @@ func TestHandleHostRoaming_Uplinks(t *testing.T) {
 			addr, uplink := hi.GetRemoteVia()
 			assert.Equal(t, tt.wantAddr, addr)
 			assert.Equal(t, tt.wantUplink, uplink)
+		})
+	}
+}
+
+// TestRoamUnlessSkipped_whoami: a whoami from the node's other uplink arrives
+// from a new address and must leave the tunnel where it is (Р22), while any
+// other lighthouse message from that address still roams as before.
+func TestRoamUnlessSkipped_whoami(t *testing.T) {
+	oldAddr := netip.MustParseAddrPort("203.0.113.1:4242")
+	newAddr := netip.MustParseAddrPort("198.51.100.7:4243")
+	marshal := func(typ NebulaMeta_MessageType) []byte {
+		b, err := (&NebulaMeta{Type: typ, Details: &NebulaMetaDetails{}}).Marshal()
+		require.NoError(t, err)
+		return b
+	}
+	tests := []struct {
+		name string
+		p    []byte
+		want netip.AddrPort
+	}{
+		{"whoami", marshal(NebulaMeta_HostWhoami), oldAddr},
+		{"whoami reply", marshal(NebulaMeta_HostWhoamiReply), oldAddr},
+		{"host query", marshal(NebulaMeta_HostQuery), newAddr},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lh := newTestLighthouse()
+			lh.remoteAllowList.Store(&RemoteAllowList{})
+			f := &Interface{l: test.NewLogger(), lightHouse: lh}
+			vpnAddrs := []netip.Addr{netip.MustParseAddr("10.128.0.2")}
+			hi := &HostInfo{vpnAddrs: vpnAddrs, remotes: NewRemoteList(vpnAddrs, nil)}
+			hi.SetRemoteVia(oldAddr, 0)
+
+			f.roamUnlessSkipped(hi, ViaSender{UdpAddr: newAddr, Uplink: 1}, &header.H{Type: header.LightHouse}, tt.p)
+
+			assert.Equal(t, tt.want, hi.GetRemote())
 		})
 	}
 }

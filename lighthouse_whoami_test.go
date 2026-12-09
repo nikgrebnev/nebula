@@ -56,6 +56,7 @@ type whoamiWriter struct {
 	testEncWriter
 	hosts map[netip.Addr]*HostInfo
 	sent  []whoamiSend
+	msgs  []*NebulaMeta
 }
 
 type whoamiSend struct {
@@ -75,6 +76,7 @@ func (w *whoamiWriter) SendMessageToRemote(_ header.MessageType, _ header.Messag
 		panic(err)
 	}
 	w.sent = append(w.sent, whoamiSend{hi.vpnAddrs[0], remote, uplink, msg.Type})
+	w.msgs = append(w.msgs, msg)
 }
 
 func whoamiHost(vpnAddr netip.Addr, remote string) *HostInfo {
@@ -227,4 +229,113 @@ func Test_appendObserved(t *testing.T) {
 	assertIp4InArray(t, gotV4, known, whoPub)
 	require.Len(t, gotV6, 1)
 	assert.Equal(t, pubV6, protoV6AddrPortToNetAddrPort(gotV6[0]))
+}
+
+func Test_isWhoamiMeta(t *testing.T) {
+	marshal := func(typ NebulaMeta_MessageType) []byte {
+		b, err := (&NebulaMeta{Type: typ, Details: &NebulaMetaDetails{}}).Marshal()
+		require.NoError(t, err)
+		return b
+	}
+	tests := []struct {
+		name string
+		p    []byte
+		want bool
+	}{
+		{"HostWhoami", marshal(NebulaMeta_HostWhoami), true},
+		{"HostWhoamiReply", marshal(NebulaMeta_HostWhoamiReply), true},
+		{"HostWhoamiReply with an address", func() []byte {
+			b, err := whoamiReply(whoPub).Marshal()
+			require.NoError(t, err)
+			return b
+		}(), true},
+		{"HostQuery", marshal(NebulaMeta_HostQuery), false},
+		{"HostQueryReply", marshal(NebulaMeta_HostQueryReply), false},
+		{"HostUpdateNotification", marshal(NebulaMeta_HostUpdateNotification), false},
+		{"LinkReport", marshal(NebulaMeta_LinkReport), false},
+		{"empty", []byte{}, false},
+		{"one byte", []byte{0x08}, false},
+		{"multi-byte varint", []byte{0x08, 0x86, 0x01}, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, isWhoamiMeta(tc.p))
+		})
+	}
+}
+
+func Test_skipRoam(t *testing.T) {
+	who, err := (&NebulaMeta{Type: NebulaMeta_HostWhoami, Details: &NebulaMetaDetails{}}).Marshal()
+	require.NoError(t, err)
+	query, err := (&NebulaMeta{Type: NebulaMeta_HostQuery, Details: &NebulaMetaDetails{}}).Marshal()
+	require.NoError(t, err)
+	tests := []struct {
+		name string
+		typ  header.MessageType
+		p    []byte
+		want bool
+	}{
+		{"lighthouse whoami", header.LightHouse, who, true},
+		{"lighthouse HostQuery", header.LightHouse, query, false},
+		{"message with whoami bytes", header.Message, who, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, skipRoam(&header.H{Type: tc.typ}, tc.p))
+		})
+	}
+}
+
+func Test_handleHostWhoami(t *testing.T) {
+	node := netip.MustParseAddr("10.128.0.50")
+	v4 := netip.MustParseAddrPort("203.0.113.9:4243")
+	mapped := netip.AddrPortFrom(netip.AddrFrom16(v4.Addr().As16()), v4.Port())
+	v6 := netip.MustParseAddrPort("[2001:db8::9]:4243")
+	tests := []struct {
+		name     string
+		amLH     bool
+		tunnel   bool
+		rAddr    netip.AddrPort
+		observed netip.AddrPort
+	}{
+		{"v4", true, true, v4, v4},
+		{"v4 mapped into v6", true, true, mapped, v4},
+		{"v6", true, true, v6, v6},
+		{"not a lighthouse", false, true, v4, netip.AddrPort{}},
+		{"no tunnel", true, false, v4, netip.AddrPort{}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			lh := newWhoamiLighthouse(0)
+			lh.amLighthouse = tc.amLH
+			w := &whoamiWriter{hosts: map[netip.Addr]*HostInfo{}}
+			if tc.tunnel {
+				w.hosts[node] = whoamiHost(node, "192.0.2.50:4242")
+			}
+			lh.NewRequestHandler().handleHostWhoami(tc.rAddr, 1, []netip.Addr{node}, w)
+			if !tc.observed.IsValid() {
+				assert.Empty(t, w.sent)
+				return
+			}
+			require.Len(t, w.sent, 1)
+			assert.Equal(t, whoamiSend{node, tc.rAddr, 1, NebulaMeta_HostWhoamiReply}, w.sent[0],
+				"the reply goes to the request's address and uplink, not the tunnel's remote")
+			assert.Equal(t, tc.observed, observedOf(w.msgs[0].Details))
+			assert.Equal(t, tc.observed.Addr().Is4(), w.msgs[0].Details.ObservedV4 != nil)
+		})
+	}
+}
+
+// Test_HandleRequest_whoami goes through HandleRequest so the switch reaches
+// the lighthouse side.
+func Test_HandleRequest_whoami(t *testing.T) {
+	node := netip.MustParseAddr("10.128.0.50")
+	lh := newWhoamiLighthouse(0)
+	lh.amLighthouse = true
+	w := &whoamiWriter{hosts: map[netip.Addr]*HostInfo{node: whoamiHost(node, "192.0.2.50:4242")}}
+	b, err := (&NebulaMeta{Type: NebulaMeta_HostWhoami, Details: &NebulaMetaDetails{}}).Marshal()
+	require.NoError(t, err)
+	lh.NewRequestHandler().HandleRequest(whoPub, 1, []netip.Addr{node}, b, w)
+	require.Len(t, w.sent, 1)
+	assert.Equal(t, whoPub, observedOf(w.msgs[0].Details))
 }

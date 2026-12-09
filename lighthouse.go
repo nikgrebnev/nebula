@@ -1271,7 +1271,7 @@ func (lhh *LightHouseHandler) HandleRequest(rAddr netip.AddrPort, uplink uint8, 
 		lhh.handleMapPush(n, fromVpnAddrs, time.Now())
 
 	case NebulaMeta_HostWhoami:
-		// A node does not answer whoami; the lighthouse side is phase 088.
+		lhh.handleHostWhoami(rAddr, uplink, fromVpnAddrs, w)
 
 	case NebulaMeta_HostWhoamiReply:
 		lhh.handleHostWhoamiReply(n, fromVpnAddrs, uplink, time.Now())

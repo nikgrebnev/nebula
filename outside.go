@@ -138,7 +138,7 @@ func (f *Interface) readOutsidePackets(via ViaSender, packet []byte, rxc *rxCont
 	}
 
 	// Roam before we respond
-	f.handleHostRoaming(hostinfo, via)
+	f.roamUnlessSkipped(hostinfo, via, h, out)
 	f.connectionManager.In(hostinfo)
 
 	switch h.Type {
@@ -280,6 +280,25 @@ func (f *Interface) closeTunnel(hostInfo *HostInfo) {
 // sendCloseTunnel is a helper function to send a proper close tunnel packet to a remote
 func (f *Interface) sendCloseTunnel(h *HostInfo) {
 	f.send(header.CloseTunnel, 0, h.ConnectionState, h, []byte{}, make([]byte, 12, 12), make([]byte, mtu))
+}
+
+// skipRoam reports whether a decrypted packet must not move the tunnel.
+// A whoami is sent from every uplink on purpose (plan-mesh Р22): if the
+// lighthouse roamed on it, the tunnel would jump to the second uplink each
+// lighthouse interval and RoamingSuppressSeconds would then keep it from
+// coming back. The check reads two bytes, never the whole protobuf, because
+// it runs on every lighthouse packet.
+func skipRoam(h *header.H, out []byte) bool {
+	return h.Type == header.LightHouse && isWhoamiMeta(out)
+}
+
+// roamUnlessSkipped roams on a decrypted packet unless skipRoam says the
+// packet carries no information about where the tunnel should run.
+func (f *Interface) roamUnlessSkipped(hostinfo *HostInfo, via ViaSender, h *header.H, out []byte) {
+	if skipRoam(h, out) {
+		return
+	}
+	f.handleHostRoaming(hostinfo, via)
 }
 
 // handleHostRoaming moves the tunnel to a new peer address. Only the address

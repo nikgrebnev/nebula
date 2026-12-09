@@ -213,3 +213,66 @@ func appendObserved(v4 []*V4AddrPort, v6 []*V6AddrPort, list []netip.AddrPort, l
 	}
 	return v4, v6
 }
+
+// isWhoamiMeta reports whether a decrypted lighthouse payload is a
+// HostWhoami or HostWhoamiReply without unmarshalling it.
+//
+// Roaming runs before the lighthouse handler parses the message, and a
+// whoami is sent from every uplink on purpose: the tunnel must not
+// follow it. gogo writes field 1 (Type, varint) first and both values fit
+// in one byte, so the first two bytes decide. A sender that orders
+// fields differently only costs a roam, never a wrong answer.
+func isWhoamiMeta(p []byte) bool {
+	return len(p) >= 2 && p[0] == 0x08 &&
+		(p[1] == byte(NebulaMeta_HostWhoami) || p[1] == byte(NebulaMeta_HostWhoamiReply))
+}
+
+// handleHostWhoami answers a node's whoami with the address it came from,
+// sent back to that address through the uplink it arrived on: the NAT of the
+// node's second channel lets in only replies from where it sent to, so the
+// tunnel's current remote (SendMessageToVpnAddr) would never reach it.
+//
+// Compatibility: an lm8 lighthouse does not answer whoami and roams the
+// tunnel to the second uplink's address on it. Lighthouses therefore move to
+// lm11 before any node turns uplinks on (plan-mesh 094 orders the rollout).
+func (lhh *LightHouseHandler) handleHostWhoami(rAddr netip.AddrPort, uplink uint8, fromVpnAddrs []netip.Addr, w EncWriter) {
+	debug := lhh.l.Enabled(context.Background(), slog.LevelDebug)
+	if !lhh.lh.amLighthouse {
+		if debug {
+			lhh.l.Debug("I don't answer whoami, but received one", "from", rAddr)
+		}
+		return
+	}
+	hi := w.GetHostInfo(fromVpnAddrs[0])
+	if hi == nil {
+		if debug {
+			lhh.l.Debug("HostWhoami without a tunnel", "vpnAddrs", fromVpnAddrs)
+		}
+		return
+	}
+	ln, err := lhh.whoamiReply(rAddr).MarshalTo(lhh.pb)
+	if err != nil {
+		lhh.l.Error("Failed to marshal HostWhoamiReply", "error", err, "vpnAddrs", fromVpnAddrs)
+		return
+	}
+	lhh.lh.metricTx(NebulaMeta_HostWhoamiReply, 1)
+	w.SendMessageToRemote(header.LightHouse, 0, hi, rAddr, uplink, lhh.pb[:ln], lhh.nb, lhh.out[:0])
+	if debug {
+		lhh.l.Debug("Answered HostWhoami", "vpnAddrs", fromVpnAddrs, "observed", rAddr, "uplink", uplink)
+	}
+}
+
+// whoamiReply builds, in lhh.meta, a HostWhoamiReply carrying rAddr. A v4
+// peer behind a dual-stack socket arrives as ::ffff:a.b.c.d and goes into
+// ObservedV4.
+func (lhh *LightHouseHandler) whoamiReply(rAddr netip.AddrPort) *NebulaMeta {
+	n := lhh.resetMeta()
+	n.Type = NebulaMeta_HostWhoamiReply
+	a := rAddr.Addr().Unmap()
+	if a.Is4() {
+		n.Details.ObservedV4 = netAddrToProtoV4AddrPort(a, rAddr.Port())
+	} else {
+		n.Details.ObservedV6 = netAddrToProtoV6AddrPort(a, rAddr.Port())
+	}
+	return n
+}
