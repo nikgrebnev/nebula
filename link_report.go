@@ -201,58 +201,68 @@ func (r *linkReporter) Nudge() {
 	}
 }
 
+// reportTimers holds the loop's two timers: the periodic ticker and the
+// one-shot timer for a nudged report the gate deferred.
+type reportTimers struct {
+	ticker  *time.Ticker
+	tick    <-chan time.Time
+	delayed *time.Timer
+	late    <-chan time.Time
+}
+
+func (t *reportTimers) stopDelayed() {
+	if t.delayed != nil {
+		t.delayed.Stop()
+		t.delayed, t.late = nil, nil
+	}
+}
+
+// resetTicker (re)creates the ticker from the current interval; zero leaves
+// it off.
+func (t *reportTimers) resetTicker(interval time.Duration) {
+	if t.ticker != nil {
+		t.ticker.Stop()
+		t.ticker, t.tick = nil, nil
+	}
+	if interval > 0 {
+		t.ticker = time.NewTicker(interval)
+		t.tick = t.ticker.C
+	}
+}
+
+func (t *reportTimers) stopAll() {
+	t.stopDelayed()
+	if t.ticker != nil {
+		t.ticker.Stop()
+	}
+}
+
 // Start runs the report loop until ctx ends.
 func (r *linkReporter) Start(ctx context.Context) {
-	var (
-		ticker  *time.Ticker
-		tick    <-chan time.Time
-		delayed *time.Timer
-		late    <-chan time.Time
-	)
-	stopDelayed := func() {
-		if delayed != nil {
-			delayed.Stop()
-			delayed, late = nil, nil
-		}
-	}
-	setTicker := func() {
-		if ticker != nil {
-			ticker.Stop()
-			ticker, tick = nil, nil
-		}
-		if d := time.Duration(r.interval.Load()); d > 0 {
-			ticker = time.NewTicker(d)
-			tick = ticker.C
-		}
-	}
-	defer func() {
-		stopDelayed()
-		if ticker != nil {
-			ticker.Stop()
-		}
-	}()
-	setTicker()
+	var t reportTimers
+	defer t.stopAll()
+	t.resetTicker(time.Duration(r.interval.Load()))
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-r.reloaded:
-			setTicker()
-			if tick == nil {
-				stopDelayed()
+			t.resetTicker(time.Duration(r.interval.Load()))
+			if t.tick == nil {
+				t.stopDelayed()
 			}
-		case now := <-tick:
-			stopDelayed()
+		case now := <-t.tick:
+			t.stopDelayed()
 			r.sendNow(now)
-		case <-late:
-			delayed, late = nil, nil
+		case <-t.late:
+			t.delayed, t.late = nil, nil
 			r.sendNow(time.Now())
 		case <-r.trigger:
-			if tick == nil || delayed != nil {
+			if t.tick == nil || t.delayed != nil {
 				continue
 			}
-			delayed, late = r.onNudge(time.Now())
+			t.delayed, t.late = r.onNudge(time.Now())
 		}
 	}
 }
