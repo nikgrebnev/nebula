@@ -204,7 +204,7 @@ func Test_LightHouseHandler_LinkReport(t *testing.T) {
 
 	lh := lmHandler(t, true)
 	lhh := lh.NewRequestHandler()
-	lhh.HandleRequest(rAddr, []netip.Addr{lmFrom}, report(nil), &mockEncWriter{})
+	lhh.HandleRequest(rAddr, 0, []netip.Addr{lmFrom}, report(nil), &mockEncWriter{})
 	rows := lh.linkMap.snapshot(time.Now())
 	require.Len(t, rows, 1)
 	assert.Equal(t, lmFrom, rows[0].Origin)
@@ -213,14 +213,14 @@ func Test_LightHouseHandler_LinkReport(t *testing.T) {
 	lh = lmHandler(t, true)
 	lhh = lh.NewRequestHandler()
 	spoof := netAddrToProtoAddr(netip.MustParseAddr("10.128.0.9"))
-	lhh.HandleRequest(rAddr, []netip.Addr{lmFrom}, report(spoof), &mockEncWriter{})
+	lhh.HandleRequest(rAddr, 0, []netip.Addr{lmFrom}, report(spoof), &mockEncWriter{})
 	rows = lh.linkMap.snapshot(time.Now())
 	require.Len(t, rows, 1)
 	assert.Equal(t, lmFrom, rows[0].Origin)
 
 	node := lmHandler(t, false)
 	assert.Nil(t, node.linkMap)
-	node.NewRequestHandler().HandleRequest(rAddr, []netip.Addr{lmFrom}, report(nil), &mockEncWriter{})
+	node.NewRequestHandler().HandleRequest(rAddr, 0, []netip.Addr{lmFrom}, report(nil), &mockEncWriter{})
 	assert.Nil(t, node.linkMap.snapshot(time.Now()))
 }
 

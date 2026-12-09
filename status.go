@@ -196,6 +196,8 @@ type statusUplink struct {
 	Name  string `json:"name"`
 	Local string `json:"local"` // LocalAddr of the socket
 	Mark  string `json:"mark"`  // "0x5b"; "" when the socket has none
+	// Observed are the live addresses lighthouses see this uplink at.
+	Observed []string `json:"observed,omitempty"`
 }
 
 func statusUplinksOf(ups []ControlUplink) []statusUplink {
@@ -207,6 +209,9 @@ func statusUplinksOf(ups []ControlUplink) []statusUplink {
 		}
 		if u.Mark != 0 {
 			su.Mark = fmt.Sprintf("%#x", u.Mark)
+		}
+		for _, a := range u.Observed {
+			su.Observed = append(su.Observed, a.String())
 		}
 		out = append(out, su)
 	}

@@ -1,0 +1,230 @@
+package nebula
+
+import (
+	"net/netip"
+	"testing"
+	"time"
+
+	"github.com/slackhq/nebula/config"
+	"github.com/slackhq/nebula/header"
+	"github.com/slackhq/nebula/test"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+var (
+	whoLH1 = netip.MustParseAddr("10.128.0.1")
+	whoLH2 = netip.MustParseAddr("10.128.0.2")
+	whoPub = netip.MustParseAddrPort("203.0.113.7:4243")
+)
+
+func Test_observedAddrs(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	ttl := 30 * time.Second
+	other := netip.MustParseAddrPort("198.51.100.9:4243")
+	steps := []struct {
+		name    string
+		uplink  uint8
+		from    netip.Addr
+		addr    netip.AddrPort
+		at      time.Duration
+		changed bool
+		list    []netip.AddrPort
+	}{
+		{"new address", 1, whoLH1, whoPub, 0, true, []netip.AddrPort{whoPub}},
+		{"same address again", 1, whoLH1, whoPub, time.Second, false, []netip.AddrPort{whoPub}},
+		{"other lighthouse, same address", 1, whoLH2, whoPub, 2 * time.Second, false, []netip.AddrPort{whoPub}},
+		{"lighthouse sees it move", 1, whoLH1, other, 3 * time.Second, true, []netip.AddrPort{whoPub, other}},
+		{"uplink 0 comes first", 0, whoLH1, other, 4 * time.Second, true, []netip.AddrPort{other, whoPub}},
+	}
+	var o observedAddrs
+	for _, s := range steps {
+		now := t0.Add(s.at)
+		assert.Equal(t, s.changed, o.note(s.uplink, s.from, s.addr, now), s.name)
+		assert.Equal(t, s.list, o.list(now, ttl), s.name)
+	}
+
+	// Uplink 1 last heard whoPub at +2s and other at +3s; uplink 0 at +4s.
+	assert.Equal(t, []netip.AddrPort{other}, o.list(t0.Add(33*time.Second), ttl), "expired entries drop out")
+	assert.Empty(t, o.list(t0.Add(34*time.Second), ttl))
+	assert.Empty(t, o.byUp, "expired uplinks are forgotten")
+	assert.True(t, o.note(1, whoLH1, whoPub, t0.Add(40*time.Second)), "after expiry the address is new again")
+}
+
+// whoamiWriter records SendMessageToRemote and knows tunnels to some hosts.
+type whoamiWriter struct {
+	testEncWriter
+	hosts map[netip.Addr]*HostInfo
+	sent  []whoamiSend
+}
+
+type whoamiSend struct {
+	to     netip.Addr
+	remote netip.AddrPort
+	uplink uint8
+	typ    NebulaMeta_MessageType
+}
+
+func (w *whoamiWriter) GetHostInfo(vpnAddr netip.Addr) *HostInfo {
+	return w.hosts[vpnAddr]
+}
+
+func (w *whoamiWriter) SendMessageToRemote(_ header.MessageType, _ header.MessageSubType, hi *HostInfo, remote netip.AddrPort, uplink uint8, p, _, _ []byte) {
+	msg := &NebulaMeta{}
+	if err := msg.Unmarshal(p); err != nil {
+		panic(err)
+	}
+	w.sent = append(w.sent, whoamiSend{hi.vpnAddrs[0], remote, uplink, msg.Type})
+}
+
+func whoamiHost(vpnAddr netip.Addr, remote string) *HostInfo {
+	hi := &HostInfo{vpnAddrs: []netip.Addr{vpnAddr}, remotes: NewRemoteList([]netip.Addr{vpnAddr}, nil)}
+	if remote != "" {
+		hi.SetRemote(netip.MustParseAddrPort(remote))
+	}
+	return hi
+}
+
+func newWhoamiLighthouse(uplinks int, lighthouses ...netip.Addr) *LightHouse {
+	lh := newTestLighthouse()
+	lh.lighthouses.Store(&lighthouses)
+	lh.updateTrigger = make(chan struct{}, 1)
+	lh.interval.Store(10)
+	lh.SetUplinkCount(uplinks)
+	return lh
+}
+
+func Test_sendWhoami(t *testing.T) {
+	lh3 := netip.MustParseAddr("10.128.0.3")
+	lh4 := netip.MustParseAddr("10.128.0.4")
+	hosts := map[netip.Addr]*HostInfo{
+		whoLH1: whoamiHost(whoLH1, "192.0.2.1:4242"),
+		whoLH2: whoamiHost(whoLH2, "192.0.2.2:4242"),
+		lh4:    whoamiHost(lh4, ""), // through a relay: no remote
+	}
+	tests := []struct {
+		name    string
+		uplinks int
+		want    int
+	}{
+		{"two lighthouses by two uplinks", 2, 4},
+		{"one uplink sends nothing", 1, 0},
+		{"no uplinks sends nothing", 0, 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			lh := newWhoamiLighthouse(tc.uplinks, whoLH1, lh3, whoLH2, lh4)
+			w := &whoamiWriter{hosts: hosts}
+			lh.ifce = w
+			lh.sendWhoami(make([]byte, 12), make([]byte, mtu))
+			require.Len(t, w.sent, tc.want)
+			if tc.want == 0 {
+				return
+			}
+			assert.Equal(t, []whoamiSend{
+				{whoLH1, netip.MustParseAddrPort("192.0.2.1:4242"), 0, NebulaMeta_HostWhoami},
+				{whoLH1, netip.MustParseAddrPort("192.0.2.1:4242"), 1, NebulaMeta_HostWhoami},
+				{whoLH2, netip.MustParseAddrPort("192.0.2.2:4242"), 0, NebulaMeta_HostWhoami},
+				{whoLH2, netip.MustParseAddrPort("192.0.2.2:4242"), 1, NebulaMeta_HostWhoami},
+			}, w.sent, "the lighthouse without a tunnel and the relayed one are skipped")
+		})
+	}
+}
+
+func whoamiReply(ap netip.AddrPort) *NebulaMeta {
+	d := &NebulaMetaDetails{}
+	if ap.Addr().Is4() {
+		d.ObservedV4 = netAddrToProtoV4AddrPort(ap.Addr(), ap.Port())
+	} else if ap.IsValid() {
+		d.ObservedV6 = netAddrToProtoV6AddrPort(ap.Addr(), ap.Port())
+	}
+	return &NebulaMeta{Type: NebulaMeta_HostWhoamiReply, Details: d}
+}
+
+func triggered(lh *LightHouse) bool {
+	select {
+	case <-lh.updateTrigger:
+		return true
+	default:
+		return false
+	}
+}
+
+func Test_handleHostWhoamiReply(t *testing.T) {
+	v6 := netip.MustParseAddrPort("[2001:db8::7]:4243")
+	tests := []struct {
+		name    string
+		uplinks int
+		from    netip.Addr
+		addr    netip.AddrPort
+		want    []netip.AddrPort
+	}{
+		{"from a lighthouse", 2, whoLH1, whoPub, []netip.AddrPort{whoPub}},
+		{"v6 from a lighthouse", 2, whoLH1, v6, []netip.AddrPort{v6}},
+		{"from a non-lighthouse", 2, netip.MustParseAddr("10.128.0.50"), whoPub, nil},
+		{"one uplink", 1, whoLH1, whoPub, nil},
+		{"no observed address", 2, whoLH1, netip.AddrPort{}, nil},
+	}
+	now := time.Unix(1000, 0)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			lh := newWhoamiLighthouse(tc.uplinks, whoLH1, whoLH2)
+			lhh := lh.NewRequestHandler()
+			lhh.handleHostWhoamiReply(whoamiReply(tc.addr), []netip.Addr{tc.from}, 1, now)
+			assert.Equal(t, tc.want, lh.ObservedAddrs(1, now))
+			assert.Equal(t, tc.want != nil, triggered(lh))
+		})
+	}
+}
+
+// Test_whoamiRepeatDoesNotRetrigger: the triggered round sends whoami again;
+// the same answer must not trigger yet another round, or the worker would
+// spin as fast as replies come back.
+func Test_whoamiRepeatDoesNotRetrigger(t *testing.T) {
+	lh := newWhoamiLighthouse(2, whoLH1)
+	lh.ifce = &whoamiWriter{hosts: map[netip.Addr]*HostInfo{whoLH1: whoamiHost(whoLH1, "192.0.2.1:4242")}}
+	lhh := lh.NewRequestHandler()
+	now := time.Unix(1000, 0)
+
+	lhh.handleHostWhoamiReply(whoamiReply(whoPub), []netip.Addr{whoLH1}, 1, now)
+	require.True(t, triggered(lh))
+
+	lh.sendWhoami(make([]byte, 12), make([]byte, mtu))
+	lhh.handleHostWhoamiReply(whoamiReply(whoPub), []netip.Addr{whoLH1}, 1, now.Add(time.Second))
+	assert.False(t, triggered(lh), "a repeated answer gives no new push")
+}
+
+// Test_HandleRequest_whoamiReplyUplink checks the uplink the packet came in on
+// reaches the observed table.
+func Test_HandleRequest_whoamiReplyUplink(t *testing.T) {
+	lh := newWhoamiLighthouse(2, whoLH1)
+	b, err := whoamiReply(whoPub).Marshal()
+	require.NoError(t, err)
+	lh.NewRequestHandler().HandleRequest(netip.MustParseAddrPort("192.0.2.1:4242"), 1, []netip.Addr{whoLH1}, b, &testEncWriter{})
+	assert.Equal(t, []netip.AddrPort{whoPub}, lh.ObservedAddrs(1, time.Now()))
+	assert.Empty(t, lh.ObservedAddrs(0, time.Now()))
+}
+
+func Test_appendObserved(t *testing.T) {
+	c := config.NewC(test.NewLogger())
+	c.Settings["lal"] = map[string]any{"198.51.100.0/24": false}
+	lal, err := NewLocalAllowListFromConfig(c, "lal")
+	require.NoError(t, err)
+
+	known := netip.MustParseAddrPort("203.0.113.1:4242")
+	v4 := []*V4AddrPort{netAddrToProtoV4AddrPort(known.Addr(), known.Port())}
+	pubV6 := netip.MustParseAddrPort("[2001:db8::7]:4243")
+	list := []netip.AddrPort{
+		known, // repeat
+		netip.MustParseAddrPort("192.168.0.50:4243"), // private
+		netip.MustParseAddrPort("127.0.0.1:4243"),    // loopback
+		netip.MustParseAddrPort("198.51.100.9:4243"), // local_allow_list says no
+		netip.MustParseAddrPort("[fe80::1]:4243"),    // link-local
+		whoPub,
+		pubV6,
+	}
+	gotV4, gotV6 := appendObserved(v4, nil, list, lal)
+	assertIp4InArray(t, gotV4, known, whoPub)
+	require.Len(t, gotV6, 1)
+	assert.Equal(t, pubV6, protoV6AddrPortToNetAddrPort(gotV6[0]))
+}

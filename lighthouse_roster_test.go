@@ -287,7 +287,7 @@ func Test_LightHouseHandler_AckCarriesRoster(t *testing.T) {
 			lhh := lh.NewRequestHandler()
 			node := netip.MustParseAddr("10.1.0.50")
 			w := ackWriter()
-			lhh.HandleRequest(netip.MustParseAddrPort("192.0.2.50:4242"), []netip.Addr{node}, rosterUpdate(v1, node, nil), w)
+			lhh.HandleRequest(netip.MustParseAddrPort("192.0.2.50:4242"), 0, []netip.Addr{node}, rosterUpdate(v1, node, nil), w)
 			require.NotNil(t, w.lastReply.msg)
 			assert.Equal(t, *lh.rosterOut.Load(), w.lastReply.msg.Details.Roster)
 			assert.Len(t, w.lastReply.msg.Details.Roster, 2)
@@ -300,7 +300,7 @@ func Test_LightHouseHandler_AckWithoutRoster(t *testing.T) {
 	lhh := lh.NewRequestHandler()
 	node := netip.MustParseAddr("10.1.0.50")
 	w := ackWriter()
-	lhh.HandleRequest(netip.MustParseAddrPort("192.0.2.50:4242"), []netip.Addr{node}, rosterUpdate(true, node, nil), w)
+	lhh.HandleRequest(netip.MustParseAddrPort("192.0.2.50:4242"), 0, []netip.Addr{node}, rosterUpdate(true, node, nil), w)
 	require.NotNil(t, w.lastReply.msg)
 	got, err := w.lastReply.msg.Marshal()
 	require.NoError(t, err)
@@ -319,7 +319,7 @@ func Test_LightHouseHandler_RosterNotCorrupted(t *testing.T) {
 	want := append([]*LighthouseEntry(nil), before...)
 
 	w := ackWriter()
-	lhh.HandleRequest(from, []netip.Addr{node}, rosterUpdate(false, node, nil), w)
+	lhh.HandleRequest(from, 0, []netip.Addr{node}, rosterUpdate(false, node, nil), w)
 	assert.Len(t, w.lastReply.msg.Details.Roster, 2)
 
 	alien := []*LighthouseEntry{
@@ -327,10 +327,10 @@ func Test_LightHouseHandler_RosterNotCorrupted(t *testing.T) {
 		testRosterEntry("10.1.0.92", []string{"198.51.100.2:1"}, nil),
 		testRosterEntry("10.1.0.93", []string{"198.51.100.3:1"}, nil),
 	}
-	lhh.HandleRequest(from, []netip.Addr{node}, rosterUpdate(false, node, alien), ackWriter())
+	lhh.HandleRequest(from, 0, []netip.Addr{node}, rosterUpdate(false, node, alien), ackWriter())
 
 	w = ackWriter()
-	lhh.HandleRequest(from, []netip.Addr{node}, rosterUpdate(false, node, nil), w)
+	lhh.HandleRequest(from, 0, []netip.Addr{node}, rosterUpdate(false, node, nil), w)
 	require.Len(t, w.lastReply.msg.Details.Roster, 2)
 	assert.Equal(t, want, w.lastReply.msg.Details.Roster)
 	assert.Equal(t, want, *lh.rosterOut.Load())
@@ -372,7 +372,7 @@ func sendRoster(lh *LightHouse, from string, entries ...*LighthouseEntry) {
 	if err != nil {
 		panic(err)
 	}
-	lh.NewRequestHandler().HandleRequest(netip.MustParseAddrPort("192.0.2.9:4242"), []netip.Addr{netip.MustParseAddr(from)}, b, &testEncWriter{})
+	lh.NewRequestHandler().HandleRequest(netip.MustParseAddrPort("192.0.2.9:4242"), 0, []netip.Addr{netip.MustParseAddr(from)}, b, &testEncWriter{})
 }
 
 // rosterAddrs lists what the node would dial for vpn, sorted.
@@ -486,7 +486,7 @@ func Test_Roster_QueryReplyDoesNotClobber(t *testing.T) {
 	reply := &NebulaMeta{Type: NebulaMeta_HostQueryReply, Details: &NebulaMetaDetails{VpnAddr: netAddrToProtoAddr(netip.MustParseAddr(rosL2))}}
 	b, err := reply.Marshal()
 	require.NoError(t, err)
-	lh.NewRequestHandler().HandleRequest(netip.MustParseAddrPort("192.0.2.9:4242"), []netip.Addr{netip.MustParseAddr(rosL1)}, b, &testEncWriter{})
+	lh.NewRequestHandler().HandleRequest(netip.MustParseAddrPort("192.0.2.9:4242"), 0, []netip.Addr{netip.MustParseAddr(rosL1)}, b, &testEncWriter{})
 	assert.Equal(t, []string{"203.0.113.3:4242"}, rosterAddrs(lh, rosL2))
 }
 

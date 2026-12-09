@@ -89,7 +89,7 @@ func Test_LightHouseHandler_MapPush(t *testing.T) {
 			}
 			lh, _, _ := syncLighthouse(t, tc.amLh, extra)
 			p := nodeMapPush(t, tc.origin, 5, linkEntry(nmB, "", 1000, 0))
-			lh.NewRequestHandler().HandleRequest(syncRAddr, []netip.Addr{tc.from}, p, &testEncWriter{})
+			lh.NewRequestHandler().HandleRequest(syncRAddr, 0, []netip.Addr{tc.from}, p, &testEncWriter{})
 
 			if tc.amLh {
 				assert.Nil(t, lh.nodeMap)
@@ -103,8 +103,8 @@ func Test_LightHouseHandler_MapPush(t *testing.T) {
 	t.Run("meta is reused between messages", func(t *testing.T) {
 		lh, _, _ := syncLighthouse(t, false, hosts)
 		lhh := lh.NewRequestHandler()
-		lhh.HandleRequest(syncRAddr, []netip.Addr{syncB}, nodeMapPush(t, nmX, 5, linkEntry(nmB, "", 1000, 0)), &testEncWriter{})
-		lhh.HandleRequest(syncRAddr, []netip.Addr{syncB}, nodeMapPush(t, nmC, 5), &testEncWriter{})
+		lhh.HandleRequest(syncRAddr, 0, []netip.Addr{syncB}, nodeMapPush(t, nmX, 5, linkEntry(nmB, "", 1000, 0)), &testEncWriter{})
+		lhh.HandleRequest(syncRAddr, 0, []netip.Addr{syncB}, nodeMapPush(t, nmC, 5), &testEncWriter{})
 
 		now := time.Now()
 		assert.Len(t, rowEntries(lh.nodeMap, nmX, now), 1)

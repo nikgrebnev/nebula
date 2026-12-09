@@ -241,7 +241,8 @@ func Test_StatusReport_Uplinks(t *testing.T) {
 
 	ups := []ControlUplink{
 		{Index: 0, Name: "wan1", Local: netip.MustParseAddrPort("0.0.0.0:4242")},
-		{Index: 1, Name: "wan2", Local: netip.MustParseAddrPort("0.0.0.0:4243"), Mark: 0x5b},
+		{Index: 1, Name: "wan2", Local: netip.MustParseAddrPort("0.0.0.0:4243"), Mark: 0x5b,
+			Observed: []netip.AddrPort{netip.MustParseAddrPort("203.0.113.7:4243")}},
 	}
 	with, err := json.Marshal(buildStatusReport(nil, "v", "1s", false, false, nil, nil, ups))
 	require.NoError(t, err)
@@ -251,6 +252,7 @@ func Test_StatusReport_Uplinks(t *testing.T) {
 	require.NoError(t, json.Unmarshal(with, &back))
 	assert.Equal(t, []statusUplink{
 		{Index: 0, Name: "wan1", Local: "0.0.0.0:4242", Mark: ""},
-		{Index: 1, Name: "wan2", Local: "0.0.0.0:4243", Mark: "0x5b"},
+		{Index: 1, Name: "wan2", Local: "0.0.0.0:4243", Mark: "0x5b", Observed: []string{"203.0.113.7:4243"}},
 	}, back.Uplinks)
+	assert.Equal(t, 1, strings.Count(string(with), `"observed"`), "an uplink nobody observed shows no key")
 }

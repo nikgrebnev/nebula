@@ -309,6 +309,9 @@ type ControlUplink struct {
 	Name  string
 	Local netip.AddrPort
 	Mark  int
+	// Observed are the live addresses lighthouses saw this uplink's whoami
+	// come from (plan-mesh Р22).
+	Observed []netip.AddrPort
 }
 
 // ListUplinks returns the uplink sockets in config order, nil without
@@ -318,9 +321,14 @@ func (c *Control) ListUplinks() []ControlUplink {
 		return nil
 	}
 	out := make([]ControlUplink, 0, len(c.f.uplinks))
+	now := time.Now()
 	for i, u := range c.f.uplinks {
 		local, _ := u.Conn.LocalAddr()
-		out = append(out, ControlUplink{Index: i, Name: u.Name, Local: local, Mark: u.Mark})
+		var obs []netip.AddrPort
+		if c.f.lightHouse != nil {
+			obs = c.f.lightHouse.ObservedAddrs(uint8(i), now)
+		}
+		out = append(out, ControlUplink{Index: i, Name: u.Name, Local: local, Mark: u.Mark, Observed: obs})
 	}
 	return out
 }

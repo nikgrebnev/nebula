@@ -115,7 +115,7 @@ func Test_LightHouseHandler_ForwardsDirectReport(t *testing.T) {
 	lh, _, _ := syncLighthouse(t, true, syncList("10.128.0.2", "10.128.0.3"))
 	w := &linkTestWriter{}
 	lhh := lh.NewRequestHandler()
-	lhh.HandleRequest(syncRAddr, []netip.Addr{syncN}, syncReportBytes(t, 7, nil), w)
+	lhh.HandleRequest(syncRAddr, 0, []netip.Addr{syncN}, syncReportBytes(t, 7, nil), w)
 
 	require.Len(t, lh.linkMap.snapshot(time.Now()), 1)
 	assert.Equal(t, syncN, lh.linkMap.snapshot(time.Now())[0].Origin)
@@ -136,9 +136,9 @@ func Test_LightHouseHandler_StaleReportNotForwarded(t *testing.T) {
 	lh, _, _ := syncLighthouse(t, true, syncList("10.128.0.2"))
 	w := &linkTestWriter{}
 	lhh := lh.NewRequestHandler()
-	lhh.HandleRequest(syncRAddr, []netip.Addr{syncN}, syncReportBytes(t, 7, nil), w)
+	lhh.HandleRequest(syncRAddr, 0, []netip.Addr{syncN}, syncReportBytes(t, 7, nil), w)
 	require.Len(t, w.sent, 1)
-	lhh.HandleRequest(syncRAddr, []netip.Addr{syncN}, syncReportBytes(t, 3, nil), w)
+	lhh.HandleRequest(syncRAddr, 0, []netip.Addr{syncN}, syncReportBytes(t, 3, nil), w)
 	assert.Len(t, w.sent, 1)
 }
 
@@ -165,7 +165,7 @@ func Test_LightHouseHandler_ForwardAcceptedOnlyFromSyncWith(t *testing.T) {
 			}}
 			p, err := msg.Marshal()
 			require.NoError(t, err)
-			lh.NewRequestHandler().HandleRequest(syncRAddr, []netip.Addr{tc.from}, p, w)
+			lh.NewRequestHandler().HandleRequest(syncRAddr, 0, []netip.Addr{tc.from}, p, w)
 			rows := lh.linkMap.snapshot(time.Now())
 			if tc.stored {
 				require.Len(t, rows, 1)

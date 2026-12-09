@@ -125,6 +125,15 @@ type LightHouse struct {
 	// mapPushInterval is lighthouse.map_push_interval in nanoseconds; 0 = off.
 	mapPushInterval atomic.Int64
 
+	// uplinkCount is the number of listen.uplinks sockets, 0 without the
+	// key. Set once by main before the workers start; atomic because the
+	// reply handlers read it from the receive goroutines.
+	uplinkCount atomic.Int32
+
+	// observed holds the addresses lighthouses saw our whoami come from,
+	// per uplink (plan-mesh Р22).
+	observed observedAddrs
+
 	l *slog.Logger
 }
 
@@ -986,8 +995,13 @@ func (lh *LightHouse) StartUpdateWorker() {
 
 	go func() {
 		defer clockSource.Stop()
+		nb := make([]byte, 12, 12)
+		out := make([]byte, mtu)
 
 		for {
+			// Replies come later; a new address triggers another round,
+			// whose SendUpdate carries it.
+			lh.sendWhoami(nb, out)
 			lh.SendUpdate()
 
 			select {
@@ -1038,6 +1052,7 @@ func (lh *LightHouse) SendUpdate() {
 			v6 = append(v6, netAddrToProtoV6AddrPort(e, uint16(lh.nebulaPort)))
 		}
 	}
+	v4, v6 = appendObserved(v4, v6, lh.observed.list(time.Now(), lh.observedTTL()), lal)
 
 	nb := make([]byte, 12, 12)
 	out := make([]byte, mtu)
@@ -1204,7 +1219,7 @@ func (lhh *LightHouseHandler) resetMeta() *NebulaMeta {
 	return lhh.meta
 }
 
-func (lhh *LightHouseHandler) HandleRequest(rAddr netip.AddrPort, fromVpnAddrs []netip.Addr, p []byte, w EncWriter) {
+func (lhh *LightHouseHandler) HandleRequest(rAddr netip.AddrPort, uplink uint8, fromVpnAddrs []netip.Addr, p []byte, w EncWriter) {
 	n := lhh.resetMeta()
 	err := n.Unmarshal(p)
 	if err != nil {
@@ -1254,6 +1269,12 @@ func (lhh *LightHouseHandler) HandleRequest(rAddr netip.AddrPort, fromVpnAddrs [
 
 	case NebulaMeta_MapPush:
 		lhh.handleMapPush(n, fromVpnAddrs, time.Now())
+
+	case NebulaMeta_HostWhoami:
+		// A node does not answer whoami; the lighthouse side is phase 088.
+
+	case NebulaMeta_HostWhoamiReply:
+		lhh.handleHostWhoamiReply(n, fromVpnAddrs, uplink, time.Now())
 	}
 }
 

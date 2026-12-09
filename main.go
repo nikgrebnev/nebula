@@ -278,6 +278,7 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 			conns := uplinkConnList(uplinks)
 			handshakeManager.SetUplinkConns(conns)
 			punchy.SetUplinkConns(conns)
+			lightHouse.SetUplinkCount(len(uplinks))
 		}
 		go handshakeManager.Run(ctx)
 
