@@ -107,6 +107,36 @@ func (i *HostInfo) notePathRound(p *pathProbeState) {
 	}
 }
 
+// copyPathStats returns a copy of the statistics. pathStat holds no
+// slices, so copying the map values is a deep copy.
+func (i *HostInfo) copyPathStats() map[pathKey]pathStat {
+	i.probeMu.Lock()
+	defer i.probeMu.Unlock()
+	if len(i.pathStats) == 0 {
+		return nil
+	}
+	out := make(map[pathKey]pathStat, len(i.pathStats))
+	for k, s := range i.pathStats {
+		out[k] = s
+	}
+	return out
+}
+
+// adoptPathStats installs stats carried from a previous tunnel, unless
+// this tunnel has already measured something of its own: its own numbers
+// are newer than anything the old tunnel knew.
+func (i *HostInfo) adoptPathStats(stats map[pathKey]pathStat) {
+	if len(stats) == 0 {
+		return
+	}
+	i.probeMu.Lock()
+	defer i.probeMu.Unlock()
+	if len(i.pathStats) > 0 {
+		return
+	}
+	i.pathStats = stats
+}
+
 // pathTypical returns what the path usually costs. It takes probeMu, so it
 // must not be called with the lock already held.
 func (i *HostInfo) pathTypical(k pathKey) (time.Duration, bool) {

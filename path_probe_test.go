@@ -491,3 +491,86 @@ func Test_ConnectionManager_JudgePathProbe(t *testing.T) {
 	}
 	assert.Equal(t, relay, hi.PinnedRelay(), "a difference that holds up over rounds is a real one")
 }
+
+func Test_PathProbe_StatsSurviveRehandshake(t *testing.T) {
+	relay := netip.MustParseAddr("172.1.1.2")
+	direct := pathKey{}
+	viaA := pathKey{relay: relay}
+	at := time.Now()
+	stat := func(rtt time.Duration) pathStat {
+		var s pathStat
+		s.record(rtt, true, at)
+		return s
+	}
+	ms := time.Millisecond
+
+	tests := []struct {
+		name string
+		prev map[pathKey]pathStat
+		next map[pathKey]pathStat
+		want map[pathKey]time.Duration
+	}{
+		{"nothing measured", nil, nil, nil},
+		{"carried", map[pathKey]pathStat{direct: stat(5 * ms), viaA: stat(20 * ms)}, nil,
+			map[pathKey]time.Duration{direct: 5 * ms, viaA: 20 * ms}},
+		{"next measured its own", map[pathKey]pathStat{direct: stat(5 * ms)},
+			map[pathKey]pathStat{direct: stat(7 * ms)}, map[pathKey]time.Duration{direct: 7 * ms}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			prev := probePeer(t, "172.1.1.9", "172.1.1.2")
+			next := probePeer(t, "172.1.1.9", "172.1.1.2")
+			prev.pathStats, next.pathStats = tc.prev, tc.next
+			carryPathPreference(prev, next)
+			assert.Len(t, next.pathStats, len(tc.want))
+			for k, w := range tc.want {
+				got, ok := next.pathTypical(k)
+				assert.True(t, ok)
+				assert.Equal(t, w, got)
+			}
+		})
+	}
+
+	t.Run("copy is independent", func(t *testing.T) {
+		prev := probePeer(t, "172.1.1.9", "172.1.1.2")
+		next := probePeer(t, "172.1.1.9", "172.1.1.2")
+		prev.pathStats = map[pathKey]pathStat{direct: stat(5 * ms)}
+		carryPathPreference(prev, next)
+		prev.pathStats[viaA] = stat(20 * ms)
+		assert.Len(t, next.pathStats, 1)
+	})
+
+	t.Run("guards", func(t *testing.T) {
+		next := probePeer(t, "172.1.1.9", "172.1.1.2")
+		next.pathStats = map[pathKey]pathStat{direct: stat(7 * ms)}
+		carryPathPreference(nil, next)
+		carryPathPreference(next, next)
+		got, ok := next.pathTypical(direct)
+		assert.True(t, ok)
+		assert.Equal(t, 7*ms, got)
+		assert.Len(t, next.pathStats, 1)
+	})
+}
+
+// Test_PathProbe_CarryDuringARound is for -race: a round finishing on the old
+// tunnel while the new one adopts its statistics.
+func Test_PathProbe_CarryDuringARound(t *testing.T) {
+	prev := probePeer(t, "172.1.1.9", "172.1.1.2")
+	round := &pathProbeState{started: time.Now(), legs: []probeLeg{
+		{rtt: time.Millisecond, got: true},
+		{relay: netip.MustParseAddr("172.1.1.2"), rtt: 2 * time.Millisecond, got: true},
+	}}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 200; i++ {
+			prev.notePathRound(round)
+		}
+	}()
+	for i := 0; i < 200; i++ {
+		next := probePeer(t, "172.1.1.9", "172.1.1.2")
+		carryPathPreference(prev, next)
+		next.pathTypical(pathKey{})
+	}
+	<-done
+}

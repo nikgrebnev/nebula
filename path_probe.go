@@ -219,6 +219,15 @@ func (p *pathProbeState) best() (probeLeg, bool) {
 //
 // A pin that no longer fits the new tunnel is harmless: the send path drops a
 // pin whose relay is gone, and the next round judges it afresh.
+//
+// The path statistics move for the same reason: how fast a path is and how
+// much it loses is a property of the peer. Without them every rehandshake
+// leaves the peer "not measured" for a few rounds, and the first round alone
+// (one sample, its own median) decides where to pin traffic. The round in
+// flight (probe) and lastProbeAt stay behind: the answers to that round come
+// back on the old tunnel's indexes, and the new tunnel should run a fresh round.
+//
+// Only one probeMu is held at a time, so two opposite carries cannot deadlock.
 func carryPathPreference(prev, next *HostInfo) {
 	if prev == nil || next == nil || prev == next {
 		return
@@ -226,6 +235,7 @@ func carryPathPreference(prev, next *HostInfo) {
 	if pin := prev.PinnedRelay(); pin.IsValid() {
 		next.pinRelay(pin)
 	}
+	next.adoptPathStats(prev.copyPathStats())
 }
 
 // carries reports whether the named path was part of this round at all,
