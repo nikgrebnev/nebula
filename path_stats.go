@@ -1,6 +1,7 @@
 package nebula
 
 import (
+	"cmp"
 	"math/bits"
 	"net/netip"
 	"slices"
@@ -18,6 +19,12 @@ type pathKey struct {
 	// A chain and a one-hop path through the same first relay are two paths,
 	// so their numbers are kept apart.
 	chainNext netip.Addr
+	// uplink is the listen.uplinks socket a direct path leaves from, and is
+	// set for the direct path only. A path through a relay rides the tunnel to
+	// that relay, whose own probe picks its uplink; keying the relay path by
+	// that uplink would wipe its numbers every time the tunnel to the relay
+	// changed channel, so relay keys always carry uplink 0.
+	uplink uint8
 }
 
 // pathOutcomeRounds is how many rounds the loss ratio looks back over.
@@ -82,9 +89,13 @@ func (s pathStat) lossRatio() float64 {
 	return float64(bits.OnesCount16(s.outcomes)) / float64(s.rounds)
 }
 
-// key returns the path this leg measured.
+// key returns the path this leg measured. The uplink is part of the key only
+// for a direct leg; see pathKey.uplink.
 func (l probeLeg) key() pathKey {
-	return pathKey{relay: l.relay, chainNext: l.chainNext}
+	if l.relay.IsValid() {
+		return pathKey{relay: l.relay, chainNext: l.chainNext}
+	}
+	return pathKey{uplink: l.uplink}
 }
 
 // notePathRound files a finished round under each path it measured and forgets
@@ -184,9 +195,9 @@ type pathSnapshot struct {
 	age         time.Duration
 }
 
-// pathSnapshots copies every remembered path. The direct path comes first and
-// relays follow by address, so that status.json does not reorder itself
-// between two requests.
+// pathSnapshots copies every remembered path. Direct paths come first by
+// uplink and relays follow by address, so that status.json does not reorder
+// itself between two requests.
 func (i *HostInfo) pathSnapshots(now time.Time) []pathSnapshot {
 	i.probeMu.Lock()
 	out := make([]pathSnapshot, 0, len(i.pathStats))
@@ -204,7 +215,10 @@ func (i *HostInfo) pathSnapshots(now time.Time) []pathSnapshot {
 		if c := a.key.relay.Compare(b.key.relay); c != 0 {
 			return c
 		}
-		return a.key.chainNext.Compare(b.key.chainNext)
+		if c := a.key.chainNext.Compare(b.key.chainNext); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.key.uplink, b.key.uplink)
 	})
 	return out
 }
@@ -216,8 +230,8 @@ func (i *HostInfo) currentPathKey() (pathKey, bool) {
 	if pin := i.PinnedRelay(); pin.IsValid() {
 		return pathKey{relay: pin, chainNext: i.PinnedChainNext()}, true
 	}
-	if i.GetRemote().IsValid() {
-		return pathKey{}, true
+	if remote, uplink := i.GetRemoteVia(); remote.IsValid() {
+		return pathKey{uplink: uplink}, true
 	}
 	if ips := i.relayState.CopyRelayIps(); len(ips) > 0 {
 		return pathKey{relay: ips[0]}, true

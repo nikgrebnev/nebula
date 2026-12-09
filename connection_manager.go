@@ -660,7 +660,7 @@ func (cm *connectionManager) maybePathProbe(hostinfo *HostInfo, nb, out []byte, 
 
 	round := cm.probeRound.Add(1)
 	relays := cm.probeCandidates(hostinfo, now)
-	legs := hostinfo.startPathProbeChains(round, now, relays, cm.chainLegs(hostinfo, relays))
+	legs := hostinfo.startPathProbeChains(round, now, relays, cm.chainLegs(hostinfo, relays), len(cm.intf.uplinks))
 	if len(legs) == 0 {
 		// No path at all is the case chains exist for.
 		hostinfo.wantChain.Store(true)
@@ -684,10 +684,9 @@ func (cm *connectionManager) maybePathProbe(hostinfo *HostInfo, nb, out []byte, 
 		remote, via := remoteVia{}, l.relay
 		if !l.relay.IsValid() {
 			// Naming the remote explicitly keeps this leg direct even when a pin
-			// from an earlier round is in force. It goes out on the tunnel's own
-			// uplink; legs per uplink come with 089.
-			addr, uplink := hostinfo.GetRemoteVia()
-			remote, via = remoteVia{addr: addr, uplink: uplink}, netip.Addr{}
+			// from an earlier round is in force, and sends it from the leg's
+			// own uplink whichever one the tunnel is on.
+			remote = remoteVia{addr: hostinfo.GetRemote(), uplink: l.uplink}
 		}
 		cm.intf.sendNoMetricsVia(header.Test, header.TestRequest, hostinfo.ConnectionState,
 			hostinfo, remote, via, payload, nb, out, 0)
@@ -972,7 +971,7 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 	// The path in use is judged on this round for silence — a path that just
 	// went quiet must hand over now, not in three rounds — but on its typical
 	// cost when it is answering.
-	current, haveCurrent := p.leg(pinned)
+	current, haveCurrent := p.leg(pathKey{relay: pinned})
 	if haveCurrent {
 		if typ, ok := hostinfo.pathTypical(current.key()); ok {
 			current.rtt = typ
@@ -1010,7 +1009,7 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 		case !pinned.IsValid():
 			// First decision for this peer. Not a failover.
 			reason = "no path was in use"
-		case p.carries(pinned):
+		case p.carries(pathKey{relay: pinned}):
 			// The path was measured this round and did not answer.
 			reason = "path in use stopped answering"
 		default:

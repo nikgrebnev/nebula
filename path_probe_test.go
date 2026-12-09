@@ -37,29 +37,29 @@ func Test_PathProbe_LegsCoverEveryPath(t *testing.T) {
 	hi := probePeer(t, "172.1.1.9", "172.1.1.2", "172.1.1.3")
 	now := time.Now()
 
-	legs := hi.startPathProbe(7, now, two)
+	legs := hi.startPathProbe(7, now, two, 1)
 	assert.Len(t, legs, 3, "one leg for the direct remote and one per relay")
 	assert.False(t, legs[0].relay.IsValid(), "leg 0 is always the direct remote")
 	assert.Equal(t, two[0], legs[1].relay)
 	assert.Equal(t, two[1], legs[2].relay)
 
 	// A peer with one path is measured, not compared: the numbers feed the link map.
-	single := probePeer(t, "172.1.1.9").startPathProbe(8, now, nil)
+	single := probePeer(t, "172.1.1.9").startPathProbe(8, now, nil, 1)
 	assert.Len(t, single, 1, "a direct peer with no relay has one path to measure")
 	assert.False(t, single[0].relay.IsValid(), "the one leg is the direct remote")
 
 	relayOnly := &HostInfo{vpnAddrs: []netip.Addr{netip.MustParseAddr("172.1.1.9")}}
-	oneRelayLeg := relayOnly.startPathProbe(9, now, one)
+	oneRelayLeg := relayOnly.startPathProbe(9, now, one, 1)
 	assert.Len(t, oneRelayLeg, 1, "one relay and no direct remote is one path to measure")
 	assert.Equal(t, one[0], oneRelayLeg[0].relay)
 	assert.True(t, relayOnly.probe.measureOnly, "a single path is never judged")
 
 	// No path at all: nothing to measure.
-	assert.Nil(t, relayOnly.startPathProbe(11, now, nil), "no remote and no relay means no round")
+	assert.Nil(t, relayOnly.startPathProbe(11, now, nil, 1), "no remote and no relay means no round")
 
 	// Two relays and no direct remote is a choice worth measuring: the send
 	// path otherwise just takes the first relay in the list.
-	legs = relayOnly.startPathProbe(10, now, two)
+	legs = relayOnly.startPathProbe(10, now, two, 1)
 	assert.Len(t, legs, 2, "relay against relay is a comparison too")
 	assert.Equal(t, two[0], legs[0].relay, "with no direct remote there is no leg 0 to skip")
 }
@@ -67,7 +67,7 @@ func Test_PathProbe_LegsCoverEveryPath(t *testing.T) {
 func Test_PathProbe_MatchesReplyToLeg(t *testing.T) {
 	hi := probePeer(t, "172.1.1.9", "172.1.1.2")
 	now := time.Now()
-	hi.startPathProbe(7, now, oneRelay)
+	hi.startPathProbe(7, now, oneRelay, 1)
 
 	hi.notePathProbeReply(pathProbePayload(7, 1), now.Add(5*time.Millisecond))
 	hi.notePathProbeReply(pathProbePayload(7, 0), now.Add(80*time.Millisecond))
@@ -81,7 +81,7 @@ func Test_PathProbe_MatchesReplyToLeg(t *testing.T) {
 
 	p := hi.takePathProbe(now.Add(100 * time.Millisecond))
 	if assert.NotNil(t, p, "every leg answered, so the round is finished") {
-		direct, ok := p.leg(netip.Addr{})
+		direct, ok := p.leg(pathKey{})
 		assert.True(t, ok, "the direct leg is named by the zero address")
 		assert.Equal(t, 80*time.Millisecond, direct.rtt)
 
@@ -97,7 +97,7 @@ func Test_PathProbe_MatchesReplyToLeg(t *testing.T) {
 func Test_PathProbe_FirstReplyIsTheMeasurement(t *testing.T) {
 	hi := probePeer(t, "172.1.1.9", "172.1.1.2")
 	now := time.Now()
-	hi.startPathProbe(7, now, oneRelay)
+	hi.startPathProbe(7, now, oneRelay, 1)
 
 	hi.notePathProbeReply(pathProbePayload(7, 1), now.Add(5*time.Millisecond))
 	hi.notePathProbeReply(pathProbePayload(7, 1), now.Add(500*time.Millisecond))
@@ -111,7 +111,7 @@ func Test_PathProbe_FirstReplyIsTheMeasurement(t *testing.T) {
 func Test_PathProbe_RoundStaysOpenUntilAnsweredOrTimedOut(t *testing.T) {
 	hi := probePeer(t, "172.1.1.9", "172.1.1.2")
 	now := time.Now()
-	hi.startPathProbe(7, now, oneRelay)
+	hi.startPathProbe(7, now, oneRelay, 1)
 
 	hi.notePathProbeReply(pathProbePayload(7, 0), now.Add(time.Millisecond))
 	assert.Nil(t, hi.takePathProbe(now.Add(time.Second)),
@@ -131,7 +131,7 @@ func Test_PathProbe_DueGating(t *testing.T) {
 	assert.True(t, hi.probeDue(now, time.Minute), "the first round is always due")
 	assert.False(t, hi.probeDue(now.Add(time.Second), time.Minute), "not due again yet")
 
-	hi.startPathProbe(1, now, oneRelay)
+	hi.startPathProbe(1, now, oneRelay, 1)
 	assert.False(t, hi.probeDue(now.Add(time.Hour), time.Minute),
 		"a round in flight must not be joined by another")
 
@@ -612,9 +612,9 @@ func Test_ConnectionManager_MeasureOnlyNeverPins(t *testing.T) {
 			var legs []probeLeg
 			if tc.leg.relay.IsValid() {
 				hi.remote.Store(nil)
-				legs = hi.startPathProbe(1, now, []netip.Addr{tc.leg.relay})
+				legs = hi.startPathProbe(1, now, []netip.Addr{tc.leg.relay}, 1)
 			} else {
-				legs = hi.startPathProbe(1, now, nil)
+				legs = hi.startPathProbe(1, now, nil, 1)
 			}
 			require.Len(t, legs, 1)
 			p := hi.probe
@@ -837,4 +837,42 @@ func Test_MaybePathProbe_EarlyWarning(t *testing.T) {
 	fx.cm.maybePathProbe(fx.peer, make([]byte, 2048), make([]byte, 2048), now)
 	require.NotNil(t, fx.peer.probe, "a round was opened in the same pass")
 	assert.Equal(t, now, fx.peer.mapWarnAt)
+}
+
+func TestStartPathProbeUplinks(t *testing.T) {
+	now := time.Now()
+	hi := probePeer(t, "172.1.1.9")
+	legs := hi.startPathProbe(1, now, nil, 2)
+	require.Len(t, legs, 2, "two uplinks and no relay are two direct paths")
+	assert.Equal(t, probeLeg{uplink: 0}, legs[0])
+	assert.Equal(t, probeLeg{uplink: 1}, legs[1])
+	assert.False(t, hi.probe.measureOnly, "two channels are a choice")
+
+	hi.probe.legs[0].rtt, hi.probe.legs[0].got = 12300*time.Microsecond, true
+	assert.Equal(t, "direct@0=12.3ms direct@1=no reply", hi.probe.describe())
+
+	// Without uplinks the round is what it always was: one measure-only leg.
+	single := probePeer(t, "172.1.1.9")
+	legs = single.startPathProbe(2, now, nil, 1)
+	require.Len(t, legs, 1)
+	assert.True(t, single.probe.measureOnly)
+	single.probe.legs[0].rtt, single.probe.legs[0].got = 12300*time.Microsecond, true
+	assert.Equal(t, "direct=12.3ms", single.probe.describe())
+
+	// A count of zero (no listen.uplinks) is the same as one.
+	assert.Len(t, probePeer(t, "172.1.1.9").startPathProbe(3, now, nil, 0), 1)
+}
+
+func TestPathProbeLegMatchesUplink(t *testing.T) {
+	relay := netip.MustParseAddr("172.1.1.2")
+	p := &pathProbeState{legs: []probeLeg{
+		{uplink: 0, rtt: time.Millisecond, got: true},
+		{uplink: 1, rtt: 2 * time.Millisecond, got: true},
+		{relay: relay, chainNext: netip.MustParseAddr("172.1.1.3"), got: true},
+	}}
+	l, ok := p.leg(pathKey{uplink: 1})
+	require.True(t, ok)
+	assert.Equal(t, 2*time.Millisecond, l.rtt)
+	assert.True(t, p.carries(pathKey{relay: relay}), "a relay key finds a chain through that relay, as before")
+	assert.False(t, p.carries(pathKey{uplink: 2}))
 }

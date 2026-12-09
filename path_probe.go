@@ -2,6 +2,7 @@ package nebula
 
 import (
 	"encoding/binary"
+	"fmt"
 	"net/netip"
 	"slices"
 	"sort"
@@ -47,8 +48,11 @@ type probeLeg struct {
 	relay netip.Addr
 	// chainNext is the second relay when this leg is a chain through relay.
 	chainNext netip.Addr
-	rtt       time.Duration
-	got       bool
+	// uplink is the listen.uplinks socket a direct leg leaves from; a relay
+	// leg ignores it (see pathKey.uplink).
+	uplink uint8
+	rtt    time.Duration
+	got    bool
 }
 
 // pathProbeState is the round in flight for one peer.
@@ -148,17 +152,25 @@ func (i *HostInfo) probeDue(now time.Time, interval time.Duration) bool {
 // through. A tunnel that handshook directly holds an empty list even when
 // relays are configured, reachable, and faster — which is the very case worth
 // finding.
-func (i *HostInfo) startPathProbe(round uint64, now time.Time, relays []netip.Addr) []probeLeg {
-	return i.startPathProbeChains(round, now, relays, nil)
+//
+// uplinks is how many listen.uplinks sockets there are, at least 1. The direct
+// remote is measured from each of them, so a peer reached over two channels
+// gets two direct legs and a choice between them even with no relay at all.
+func (i *HostInfo) startPathProbe(round uint64, now time.Time, relays []netip.Addr, uplinks int) []probeLeg {
+	return i.startPathProbeChains(round, now, relays, nil, uplinks)
 }
 
 // startPathProbeChains is startPathProbe where some of the relays are first
 // relays of chains: chains maps such a relay to the second one.
-func (i *HostInfo) startPathProbeChains(round uint64, now time.Time, relays []netip.Addr, chains map[netip.Addr]netip.Addr) []probeLeg {
-	legs := make([]probeLeg, 0, len(relays)+1)
+func (i *HostInfo) startPathProbeChains(round uint64, now time.Time, relays []netip.Addr, chains map[netip.Addr]netip.Addr, uplinks int) []probeLeg {
+	uplinks = max(uplinks, 1)
+	legs := make([]probeLeg, 0, len(relays)+uplinks)
 	if i.GetRemote().IsValid() {
-		// The direct remote is always leg 0 when there is one.
-		legs = append(legs, probeLeg{})
+		// The direct remote is always leg 0 when there is one, and the direct
+		// legs come first in uplink order.
+		for k := range uplinks {
+			legs = append(legs, probeLeg{uplink: uint8(k)})
+		}
 	}
 	for _, r := range relays {
 		legs = append(legs, probeLeg{relay: r, chainNext: chains[r]})
@@ -284,21 +296,32 @@ func carryPathPreference(prev, next *HostInfo) {
 // answered or not. It is what separates "the path in use went quiet" from
 // "there was no path in use", which read the same in the measurement but are
 // different events.
-func (p *pathProbeState) carries(relay netip.Addr) bool {
+func (p *pathProbeState) carries(k pathKey) bool {
 	for _, l := range p.legs {
-		if l.relay == relay {
+		if l.matches(k) {
 			return true
 		}
 	}
 	return false
 }
 
+// matches reports whether the leg is the named path. A relay is matched on
+// the relay alone, as before uplinks: a pin names its first relay, and a chain
+// and a one-hop leg through it both answer to it. A direct path is matched on
+// its uplink.
+func (l probeLeg) matches(k pathKey) bool {
+	if l.relay != k.relay {
+		return false
+	}
+	return k.relay.IsValid() || l.uplink == k.uplink
+}
+
 // leg returns what the named path measured this round: the relay's leg, or the
-// direct leg when the address is the zero value. It reports false when that path
-// is not in this round or did not answer.
-func (p *pathProbeState) leg(relay netip.Addr) (probeLeg, bool) {
+// direct leg of the key's uplink when the relay is the zero value. It reports
+// false when that path is not in this round or did not answer.
+func (p *pathProbeState) leg(k pathKey) (probeLeg, bool) {
 	for _, l := range p.legs {
-		if l.relay == relay {
+		if l.matches(k) {
 			if !l.got {
 				return probeLeg{}, false
 			}
@@ -309,13 +332,19 @@ func (p *pathProbeState) leg(relay netip.Addr) (probeLeg, bool) {
 }
 
 // describe renders the round for the log: what each path cost, in leg order.
+// A round with more than one direct leg names each by its uplink
+// (direct@1=...); a round with one keeps the plain "direct" it always had.
 func (p *pathProbeState) describe() string {
+	perUplink := p.directLegs() > 1
 	s := ""
 	for _, l := range p.legs {
 		if s != "" {
 			s += " "
 		}
 		name := "direct"
+		if perUplink {
+			name = fmt.Sprintf("direct@%d", l.uplink)
+		}
 		if l.relay.IsValid() {
 			name = "relay " + l.relay.String()
 		}
@@ -326,6 +355,17 @@ func (p *pathProbeState) describe() string {
 		s += name + "=" + l.rtt.Round(time.Millisecond/10).String()
 	}
 	return s
+}
+
+// directLegs counts the direct legs of the round: one per uplink.
+func (p *pathProbeState) directLegs() int {
+	n := 0
+	for _, l := range p.legs {
+		if !l.relay.IsValid() {
+			n++
+		}
+	}
+	return n
 }
 
 // chooseLeg picks which measured path to pin.

@@ -233,3 +233,53 @@ func Test_PathStats_SafeToCopyDuringARound(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestProbeLegKeyUplink(t *testing.T) {
+	relay := netip.MustParseAddr("172.1.1.2")
+	tests := []struct {
+		name string
+		leg  probeLeg
+		want pathKey
+	}{
+		{"direct on uplink 1", probeLeg{uplink: 1}, pathKey{uplink: 1}},
+		{"direct without uplinks", probeLeg{}, pathKey{}},
+		{"relay ignores the uplink", probeLeg{relay: relay, uplink: 1}, pathKey{relay: relay}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, tt.leg.key())
+		})
+	}
+}
+
+func TestCurrentPathKeyUplink(t *testing.T) {
+	pin := netip.MustParseAddr("172.1.1.3")
+	direct := probePeer(t, "172.1.1.9", "172.1.1.2")
+	direct.SetRemoteVia(direct.GetRemote(), 1)
+	k, ok := direct.currentPathKey()
+	assert.True(t, ok)
+	assert.Equal(t, pathKey{uplink: 1}, k, "a direct tunnel on uplink 1 is the direct path of uplink 1")
+
+	pinned := probePeer(t, "172.1.1.9", "172.1.1.2")
+	pinned.SetRemoteVia(pinned.GetRemote(), 1)
+	pinned.pinRelay(pin)
+	k, ok = pinned.currentPathKey()
+	assert.True(t, ok)
+	assert.Equal(t, pathKey{relay: pin}, k, "a relay path carries uplink 0 whatever the tunnel's uplink")
+}
+
+func TestPathSnapshotsUplinkOrder(t *testing.T) {
+	at := time.Unix(100, 0)
+	r1, r2 := netip.MustParseAddr("172.1.1.2"), netip.MustParseAddr("172.1.1.3")
+	hi := &HostInfo{pathStats: map[pathKey]pathStat{
+		{relay: r2}: statWith(at, "."),
+		{uplink: 1}: statWith(at, "."),
+		{relay: r1}: statWith(at, "."),
+		{uplink: 0}: statWith(at, "."),
+	}}
+	var got []pathKey
+	for _, s := range hi.pathSnapshots(at) {
+		got = append(got, s.key)
+	}
+	assert.Equal(t, []pathKey{{uplink: 0}, {uplink: 1}, {relay: r1}, {relay: r2}}, got)
+}
