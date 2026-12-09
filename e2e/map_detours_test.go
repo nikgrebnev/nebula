@@ -4,6 +4,7 @@
 package e2e
 
 import (
+	"bytes"
 	"fmt"
 	"net/netip"
 	"testing"
@@ -194,7 +195,14 @@ func TestMapDetourLeadsToARelay(t *testing.T) {
 	deadline := time.Now().Add(15 * time.Second)
 	for p == nil && time.Now().Before(deadline) {
 		n.route(200 * time.Millisecond)
-		p = n.them.GetFromTun(false)
+		// The chatter that built the map may still be queued in them's tun
+		// (it comes from x, y and the lighthouse, never from me); only the
+		// packet we sent counts.
+		for q := n.them.GetFromTun(false); q != nil; q = n.them.GetFromTun(false) {
+			if bytes.Contains(q, []byte("via the map")) {
+				p = q
+			}
+		}
 	}
 	require.NotNil(t, p, "the packet never reached them\n%s", n.dump())
 	assertUdpPacket(t, []byte("via the map"), p, n.meA, n.themA, 80, 80)
