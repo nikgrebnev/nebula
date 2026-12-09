@@ -3,7 +3,6 @@ package nebula
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"fmt"
 	"hash/fnv"
 	"log/slog"
@@ -33,6 +32,9 @@ type connectionManager struct {
 	// relayUsed holds which relay localIndexs are in use
 	relayUsed     map[uint32]struct{}
 	relayUsedLock *sync.RWMutex
+
+	// sendControl replaces the tunnel send of a migration request in tests.
+	sendControl func(hi *HostInfo, msg []byte)
 
 	hostMap      *HostMap
 	trafficTimer *LockingTimerWheel[uint32]
@@ -285,113 +287,147 @@ func (cm *connectionManager) resetRelayTrafficCheck(hostinfo *HostInfo) {
 }
 
 func (cm *connectionManager) migrateRelayUsed(oldhostinfo, newhostinfo *HostInfo) {
-	relayFor := oldhostinfo.relayState.CopyAllRelayFor()
-
-	for _, r := range relayFor {
-		if r.InChain() {
-			continue // chains: phase 066
-		}
-		existing, ok := newhostinfo.relayState.QueryRelayForByIp(r.PeerAddr)
-
-		var index uint32
-		var relayFrom netip.Addr
-		var relayTo netip.Addr
-		switch {
-		case ok:
-			switch existing.State {
-			case Established, PeerRequested, Disestablished:
-				// This relay already exists in newhostinfo; only its pair may need repair.
-				cm.repairForwardingPair(r, newhostinfo, existing.LocalIndex)
-				continue
-			case Requested:
-				// The relay exists in a Requested state; re-send the request
-				index = existing.LocalIndex
-				cm.repairForwardingPair(r, newhostinfo, index)
-				switch r.Type {
-				case TerminalType:
-					relayFrom = cm.intf.myVpnAddrs[0]
-					relayTo = existing.PeerAddr
-				case ForwardingType:
-					relayFrom = existing.PeerAddr
-					relayTo = newhostinfo.vpnAddrs[0]
-				default:
-					// should never happen
-					panic(fmt.Sprintf("Migrating unknown relay type: %v", r.Type))
-				}
-			}
-		case !ok:
-			cm.relayUsedLock.RLock()
-			if _, relayUsed := cm.relayUsed[r.LocalIndex]; !relayUsed {
-				// The relay hasn't been used; don't migrate it.
-				cm.relayUsedLock.RUnlock()
-				continue
-			}
-			cm.relayUsedLock.RUnlock()
-			// The relay doesn't exist at all; create some relay state and send the request.
-			var err error
-			index, err = AddRelay(cm.l, newhostinfo, cm.hostMap, r.PeerAddr, nil, r.Type, Requested)
-			if err != nil {
-				cm.l.Error("failed to migrate relay to new hostinfo", "error", err)
-				continue
-			}
-			cm.repairForwardingPair(r, newhostinfo, index)
-			switch r.Type {
-			case TerminalType:
-				relayFrom = cm.intf.myVpnAddrs[0]
-				relayTo = r.PeerAddr
-			case ForwardingType:
-				relayFrom = r.PeerAddr
-				relayTo = newhostinfo.vpnAddrs[0]
-			default:
-				// should never happen
-				panic(fmt.Sprintf("Migrating unknown relay type: %v", r.Type))
-			}
-		}
-
-		// Send a CreateRelayRequest to the peer.
-		req := NebulaControl{
-			Type:                NebulaControl_CreateRelayRequest,
-			InitiatorRelayIndex: index,
-		}
-
-		switch newhostinfo.GetCert().Certificate.Version() {
-		case cert.Version1:
-			if !relayFrom.Is4() {
-				cm.l.Error("can not migrate v1 relay with a v6 network because the relay is not running a current nebula version")
-				continue
-			}
-
-			if !relayTo.Is4() {
-				cm.l.Error("can not migrate v1 relay with a v6 remote network because the relay is not running a current nebula version")
-				continue
-			}
-
-			b := relayFrom.As4()
-			req.OldRelayFromAddr = binary.BigEndian.Uint32(b[:])
-			b = relayTo.As4()
-			req.OldRelayToAddr = binary.BigEndian.Uint32(b[:])
-		case cert.Version2:
-			req.RelayFromAddr = netAddrToProtoAddr(relayFrom)
-			req.RelayToAddr = netAddrToProtoAddr(relayTo)
-		default:
-			newhostinfo.logger(cm.l).Error("Unknown certificate version found while attempting to migrate relay")
+	oldHost := oldhostinfo.vpnAddrs[0]
+	for _, r := range oldhostinfo.relayState.CopyAllRelayFor() {
+		switch chainMigration(r, oldHost) {
+		case migrateSkip:
 			continue
-		}
-
-		msg, err := req.Marshal()
-		if err != nil {
-			cm.l.Error("failed to marshal Control message to migrate relay", "error", err)
-		} else {
-			cm.intf.SendMessageToHostInfo(header.Control, 0, newhostinfo, msg, make([]byte, 12), make([]byte, mtu))
-			cm.l.Info("send CreateRelayRequest",
-				"relayFrom", relayFrom,
-				"relayTo", relayTo,
-				"initiatorRelayIndex", req.InitiatorRelayIndex,
-				"responderRelayIndex", req.ResponderRelayIndex,
-				"vpnAddrs", newhostinfo.vpnAddrs,
-			)
+		case migrateChainLink:
+			cm.migrateChainLink(r, newhostinfo)
+		default:
+			cm.migrateRelay(r, newhostinfo)
 		}
 	}
+}
+
+// migrateRelay moves one relay record of the old tunnel to the new one: a
+// plain lm8 relay, the far half of a chain (a plain request to B), or the
+// terminal record of an endpoint that ordered a chain.
+func (cm *connectionManager) migrateRelay(r *Relay, newhostinfo *HostInfo) {
+	chainNext, ok := cm.migratedChainNext(r, newhostinfo)
+	if !ok {
+		return
+	}
+	existing, found := newhostinfo.relayState.QueryRelayForByIp(r.PeerAddr)
+	var index uint32
+	if found {
+		if existing.Chain != r.Chain {
+			// The slot on the new tunnel belongs to another chain, or to a
+			// plain relay where a chain half stood: leave it alone.
+			return
+		}
+		index = existing.LocalIndex
+		cm.repairForwardingPair(r, newhostinfo, index)
+		if existing.State != Requested {
+			// This relay already exists in newhostinfo; only its pair may need repair.
+			return
+		}
+		// The relay exists in a Requested state; re-send the request
+	} else {
+		var ok bool
+		if index, ok = cm.addMigratedRelay(r, newhostinfo, chainNext); !ok {
+			return
+		}
+	}
+	relayFrom, relayTo := cm.migratedEnds(r, newhostinfo)
+	cm.sendMigrationRequest(newhostinfo, index, relayFrom, relayTo, chainNext, 0)
+}
+
+// addMigratedRelay creates the record on the new tunnel for a relay that was
+// in use, and reports whether the request has to go out.
+func (cm *connectionManager) addMigratedRelay(r *Relay, newhostinfo *HostInfo, chainNext netip.Addr) (uint32, bool) {
+	if !cm.relayWasUsed(r) {
+		// The relay hasn't been used; don't migrate it.
+		return 0, false
+	}
+	// The relay doesn't exist at all; create some relay state and send the request.
+	index, err := AddRelay(cm.l, newhostinfo, cm.hostMap, r.PeerAddr, nil, r.Type, Requested)
+	if err != nil {
+		cm.l.Error("failed to migrate relay to new hostinfo", "error", err)
+		return 0, false
+	}
+	if r.InChain() {
+		newhostinfo.relayState.SetChain(index, r.Chain)
+	}
+	if chainNext.IsValid() {
+		newhostinfo.relayState.SetChainNext(r.PeerAddr, chainNext)
+	}
+	cm.repairForwardingPair(r, newhostinfo, index)
+	return index, true
+}
+
+// relayWasUsed says whether traffic crossed the relay since the last check.
+// A chain half also counts when the other half of its pair was used: the
+// traffic of one direction may enter on one half and leave on the other.
+func (cm *connectionManager) relayWasUsed(r *Relay) bool {
+	cm.relayUsedLock.RLock()
+	defer cm.relayUsedLock.RUnlock()
+	if _, used := cm.relayUsed[r.LocalIndex]; used {
+		return true
+	}
+	if r.InChain() && r.HasPair {
+		_, used := cm.relayUsed[r.PairIdx]
+		return used
+	}
+	return false
+}
+
+// migratedChainNext is what the re-sent request of a terminal record carries.
+// An order for a chain is renewed only while our own detours still list that
+// chain; otherwise nothing is sent and the next probe round decides again.
+func (cm *connectionManager) migratedChainNext(r *Relay, newhostinfo *HostInfo) (netip.Addr, bool) {
+	if r.Type != TerminalType || !r.ChainNext.IsValid() {
+		return netip.Addr{}, true
+	}
+	if cm.intf.lightHouse == nil || !cm.intf.lightHouse.chainListed(r.PeerAddr, newhostinfo.vpnAddrs[0], r.ChainNext, time.Now()) {
+		return netip.Addr{}, false
+	}
+	return r.ChainNext, true
+}
+
+// migratedEnds names the ends of the request that re-creates r on the new
+// tunnel: a terminal record asks from me to the peer, a forwarding one asks
+// for the peer to reach the host on the new tunnel.
+func (cm *connectionManager) migratedEnds(r *Relay, newhostinfo *HostInfo) (from, to netip.Addr) {
+	switch r.Type {
+	case TerminalType:
+		return cm.intf.myVpnAddrs[0], r.PeerAddr
+	case ForwardingType:
+		return r.PeerAddr, newhostinfo.vpnAddrs[0]
+	default:
+		// should never happen
+		panic(fmt.Sprintf("Migrating unknown relay type: %v", r.Type))
+	}
+}
+
+// sendMigrationRequest re-sends a CreateRelayRequest on the new tunnel.
+// transits is 1 for the hop of a chain that crossed a relay already.
+func (cm *connectionManager) sendMigrationRequest(newhostinfo *HostInfo, index uint32, relayFrom, relayTo, chainNext netip.Addr, transits uint32) {
+	req, err := buildRelayRequest(newhostinfo.GetCert().Certificate.Version(), index, relayFrom, relayTo, chainNext)
+	if err != nil {
+		cm.l.Error("failed to build the CreateRelayRequest that migrates a relay", "error", err)
+		return
+	}
+	req.Transits = transits
+	msg, err := req.Marshal()
+	if err != nil {
+		cm.l.Error("failed to marshal Control message to migrate relay", "error", err)
+		return
+	}
+	if cm.sendControl != nil {
+		cm.sendControl(newhostinfo, msg)
+	} else {
+		cm.intf.SendMessageToHostInfo(header.Control, 0, newhostinfo, msg, make([]byte, 12), make([]byte, mtu))
+	}
+	cm.l.Info("send CreateRelayRequest",
+		"relayFrom", relayFrom,
+		"relayTo", relayTo,
+		"initiatorRelayIndex", req.InitiatorRelayIndex,
+		"responderRelayIndex", req.ResponderRelayIndex,
+		"transits", transits,
+		"chainNext", chainNext,
+		"vpnAddrs", newhostinfo.vpnAddrs,
+	)
 }
 
 func (cm *connectionManager) makeTrafficDecision(localIndex uint32, now time.Time) (trafficDecision, *HostInfo, *HostInfo) {
@@ -983,7 +1019,7 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 		}
 	}
 
-	hostinfo.pinRelay(want)
+	hostinfo.pinPath(want, best.chainNext)
 	if want.IsValid() {
 		cm.l.Info("Path probe pinned a faster relay",
 			"vpnAddrs", hostinfo.vpnAddrs,

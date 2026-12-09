@@ -924,6 +924,9 @@ func sshPrintRelays(ifce *Interface, fs any, a []string, w sshd.StringWriter) er
 
 	type CmdOutput struct {
 		Relays []*RelayOutput
+		// Chains lists the links of chains this node carries, one line each,
+		// so that they are not lost among the plain relays.
+		Chains []string `json:",omitempty"`
 	}
 
 	co := CmdOutput{}
@@ -983,11 +986,30 @@ func sshPrintRelays(ifce *Interface, fs any, a []string, w sshd.StringWriter) er
 			ro.RelayForAddrs = append(ro.RelayForAddrs, rf)
 		}
 	}
+	co.Chains = chainLines(relays)
 	err := enc.Encode(co)
 	if err != nil {
 		return err
 	}
 	return nil
+}
+
+// chainLines names every chain link held on the tunnels in relays, once per
+// link, as "chain from→to via <host>": the host is the tunnel the link sits on.
+func chainLines(relays map[uint32]*HostInfo) []string {
+	seen := map[*HostInfo]struct{}{}
+	var lines []string
+	for _, hi := range relays {
+		if _, done := seen[hi]; done {
+			continue
+		}
+		seen[hi] = struct{}{}
+		for _, r := range hi.relayState.CopyChainRelays() {
+			lines = append(lines, fmt.Sprintf("chain %s→%s via %s", r.Chain.from, r.Chain.to, hi.vpnAddrs[0]))
+		}
+	}
+	sort.Strings(lines)
+	return lines
 }
 
 func sshPrintTunnel(ifce *Interface, fs any, a []string, w sshd.StringWriter) error {

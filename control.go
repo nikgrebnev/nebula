@@ -83,6 +83,12 @@ type ControlHostInfo struct {
 	// Without it the only way to ask which path a peer is on is to grep the log
 	// for the last decision, which is no way to answer a question.
 	PinnedRelay netip.Addr `json:"pinnedRelay"`
+	// PinnedChainNext is the second relay when the pin is a chain
+	// PinnedRelay -> PinnedChainNext (README Р16); empty otherwise.
+	PinnedChainNext netip.Addr `json:"pinnedChainNext,omitzero"`
+	// ChainsThroughMe counts the links of chains that run on the tunnel to
+	// this host: chains this node carries as the first or the second relay.
+	ChainsThroughMe int `json:"chainsThroughMe"`
 	// Paths is what path probing has learned about each way to reach this
 	// peer. Without it the numbers behind a path decision are visible only in
 	// the debug log, and nobody can check a decision against them.
@@ -92,7 +98,8 @@ type ControlHostInfo struct {
 // ControlPathStat is what path probing has learned about one way to
 // reach a peer.
 type ControlPathStat struct {
-	Via     netip.Addr `json:"via"` // invalid means the direct path
+	Via     netip.Addr `json:"via"`            // invalid means the direct path
+	Chain   netip.Addr `json:"chain,omitzero"` // second relay of a chain through Via
 	Current bool       `json:"current"`
 	RttMs   float64    `json:"rttMs"`
 	HaveRtt bool       `json:"haveRtt"`
@@ -467,6 +474,8 @@ func copyHostInfo(h *HostInfo, preferredRanges []netip.Prefix) ControlHostInfo {
 		ForwardingFor:          h.relayState.CopyForwardingPeers(),
 		CurrentRemote:          h.GetRemote(),
 		PinnedRelay:            h.PinnedRelay(),
+		PinnedChainNext:        h.PinnedChainNext(),
+		ChainsThroughMe:        len(h.relayState.CopyChainRelays()),
 		Paths:                  controlPathStats(h, time.Now()),
 	}
 
@@ -503,6 +512,7 @@ func controlPathStats(h *HostInfo, now time.Time) []ControlPathStat {
 	for _, sn := range snaps {
 		out = append(out, ControlPathStat{
 			Via:     sn.key.relay,
+			Chain:   sn.key.chainNext,
 			Current: haveCur && sn.key == cur,
 			RttMs:   roundTenth(float64(sn.typical) / float64(time.Millisecond)),
 			HaveRtt: sn.haveTypical,

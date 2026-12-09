@@ -214,7 +214,7 @@ func (i *HostInfo) pathSnapshots(now time.Time) []pathSnapshot {
 // reads is atomic or under the relay state's own lock.
 func (i *HostInfo) currentPathKey() (pathKey, bool) {
 	if pin := i.PinnedRelay(); pin.IsValid() {
-		return pathKey{relay: pin}, true
+		return pathKey{relay: pin, chainNext: i.PinnedChainNext()}, true
 	}
 	if i.GetRemote().IsValid() {
 		return pathKey{}, true

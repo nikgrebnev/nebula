@@ -366,6 +366,9 @@ type HostInfo struct {
 	// though a direct remote exists. It is set by timers.path_probe_interval,
 	// which measures the paths instead of trusting the handshake race.
 	pinnedRelay atomic.Pointer[netip.Addr]
+	// pinnedChainNext is the second relay when the pinned path is a chain
+	// through pinnedRelay. It is cleared with the pin.
+	pinnedChainNext atomic.Pointer[netip.Addr]
 
 	// wantChain is set when the last probe round found no live direct path and
 	// no live one-hop relay, and cleared when a round chose a path (Р18). While

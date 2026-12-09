@@ -140,9 +140,14 @@ type statusPeer struct {
 	// Remote and PinnedRelay are strings, not netip types: `omitempty` does
 	// nothing for a struct, so an unset address would ship as "" and leave the
 	// reader guessing whether it is absent or empty.
-	Remote      string       `json:"remote,omitempty"`
-	PinnedRelay string       `json:"pinnedRelay,omitempty"`
-	RelaysToMe  []netip.Addr `json:"relaysToMe,omitempty"`
+	Remote      string `json:"remote,omitempty"`
+	PinnedRelay string `json:"pinnedRelay,omitempty"`
+	// PinnedChainNext is the second relay when the pin is a chain.
+	PinnedChainNext string `json:"pinnedChainNext,omitempty"`
+	// ChainsThroughMe counts the chain links on the tunnel to this peer:
+	// chains this node carries as a relay.
+	ChainsThroughMe int          `json:"chainsThroughMe,omitempty"`
+	RelaysToMe      []netip.Addr `json:"relaysToMe,omitempty"`
 	// ForwardingFor is traffic this node CARRIES for others. Reporting the
 	// mixed relay list here instead would credit every node that merely uses a
 	// relay with carrying one.
@@ -155,10 +160,10 @@ type statusPeer struct {
 	Paths   []statusPath `json:"paths,omitempty"`
 }
 
-// statusPath is one way to reach a peer. Chain and Uplink stay empty until
-// blocks 4 and 5 add a second relay hop and an uplink to pathKey; they are
-// declared now so readers of status.json do not have to change their parsing
-// three times.
+// statusPath is one way to reach a peer. Chain is the second relay of a path
+// through two relays (block 4); Uplink stays empty until block 5 adds it to
+// pathKey. Both were declared early so readers of status.json did not have to
+// change their parsing three times.
 type statusPath struct {
 	Via     string  `json:"via"` // "direct" or the relay address
 	Chain   string  `json:"chain,omitempty"`
@@ -188,6 +193,8 @@ type statusCounts struct {
 	Relayed         int `json:"relayed"`
 	Pinned          int `json:"pinned"`
 	RelaysThroughMe int `json:"relaysThroughMe"`
+	// ChainsThroughMe is the sum over peers; absent while no chain runs.
+	ChainsThroughMe int `json:"chainsThroughMe,omitempty"`
 }
 
 // describePath names the path a peer's traffic takes, using the same order of
@@ -195,6 +202,9 @@ type statusCounts struct {
 // remote, then whatever relay is on hand.
 func describePeerPath(h ControlHostInfo) string {
 	if h.PinnedRelay.IsValid() {
+		if h.PinnedChainNext.IsValid() {
+			return "relay " + h.PinnedRelay.String() + " → " + h.PinnedChainNext.String() + " (chain)"
+		}
 		return "relay " + h.PinnedRelay.String() + " (measured)"
 	}
 	if h.CurrentRemote.IsValid() {
@@ -214,6 +224,9 @@ func statusPathsOf(h ControlHostInfo) (rtt, loss *float64, paths []statusPath) {
 		sp := statusPath{Via: "direct", LossPct: ps.LossPct, AgeS: ps.AgeS}
 		if ps.Via.IsValid() {
 			sp.Via = ps.Via.String()
+		}
+		if ps.Chain.IsValid() {
+			sp.Chain = ps.Chain.String()
 		}
 		if ps.HaveRtt {
 			sp.RttMs = ps.RttMs
@@ -269,6 +282,10 @@ func buildStatusReport(hosts []ControlHostInfo, version, uptime string, amRelay,
 		if h.PinnedRelay.IsValid() {
 			p.PinnedRelay = h.PinnedRelay.String()
 		}
+		if h.PinnedChainNext.IsValid() {
+			p.PinnedChainNext = h.PinnedChainNext.String()
+		}
+		p.ChainsThroughMe = h.ChainsThroughMe
 		p.RttMs, p.LossPct, p.Paths = statusPathsOf(h)
 		rep.Peers = append(rep.Peers, p)
 		rep.Counts.Peers++
@@ -281,6 +298,7 @@ func buildStatusReport(hosts []ControlHostInfo, version, uptime string, amRelay,
 			rep.Counts.Relayed++
 		}
 		rep.Counts.RelaysThroughMe += len(h.ForwardingFor)
+		rep.Counts.ChainsThroughMe += h.ChainsThroughMe
 	}
 	return rep
 }

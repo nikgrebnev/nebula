@@ -158,3 +158,78 @@ func Test_BuildStatusReport_Detours(t *testing.T) {
 		})
 	}
 }
+
+func Test_StatusReport_Chains(t *testing.T) {
+	r1, r2 := netip.MustParseAddr("10.0.0.2"), netip.MustParseAddr("10.0.0.3")
+	hosts := []ControlHostInfo{
+		// A pin that is a chain says so, and the path list names the second relay.
+		{VpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.11")},
+			PinnedRelay: r1, PinnedChainNext: r2,
+			Paths: []ControlPathStat{{Via: r1, Chain: r2, Current: true, HaveRtt: true, RttMs: 40}}},
+		// A relay that carries two chain links on the tunnel to this peer.
+		{VpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.12")}, ChainsThroughMe: 2},
+		{VpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.13")}, ChainsThroughMe: 1},
+		{VpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.14")}, PinnedRelay: r1},
+	}
+	rep := buildStatusReport(hosts, "v", "1s", true, false, nil, nil)
+
+	assert.Equal(t, "relay 10.0.0.2 → 10.0.0.3 (chain)", rep.Peers[0].Path)
+	assert.Equal(t, "10.0.0.3", rep.Peers[0].PinnedChainNext)
+	require.Len(t, rep.Peers[0].Paths, 1)
+	assert.Equal(t, "10.0.0.2", rep.Peers[0].Paths[0].Via)
+	assert.Equal(t, "10.0.0.3", rep.Peers[0].Paths[0].Chain)
+	require.NotNil(t, rep.Peers[0].RttMs)
+	assert.Equal(t, 40.0, *rep.Peers[0].RttMs)
+
+	assert.Equal(t, 2, rep.Peers[1].ChainsThroughMe)
+	assert.Equal(t, 3, rep.Counts.ChainsThroughMe, "the sum over peers")
+	assert.Equal(t, "relay 10.0.0.2 (measured)", rep.Peers[3].Path, "a plain pin is unchanged")
+	assert.Empty(t, rep.Peers[3].PinnedChainNext)
+
+	// Old readers see the old fields unchanged, and the new ones only when set.
+	b, err := json.Marshal(rep)
+	require.NoError(t, err)
+	var raw struct {
+		Peers  []map[string]any `json:"peers"`
+		Counts map[string]any   `json:"counts"`
+	}
+	require.NoError(t, json.Unmarshal(b, &raw))
+	_, has := raw.Peers[3]["pinnedChainNext"]
+	assert.False(t, has)
+	_, has = raw.Peers[3]["chainsThroughMe"]
+	assert.False(t, has)
+	assert.Equal(t, "10.0.0.2", raw.Peers[3]["pinnedRelay"])
+	_, has = buildStatusJSONCounts(t, buildStatusReport(hosts[3:], "v", "1s", false, false, nil, nil))["chainsThroughMe"]
+	assert.False(t, has, "no chain, no new key in counts")
+}
+
+func buildStatusJSONCounts(t *testing.T, rep statusReport) map[string]any {
+	t.Helper()
+	b, err := json.Marshal(rep.Counts)
+	require.NoError(t, err)
+	var m map[string]any
+	require.NoError(t, json.Unmarshal(b, &m))
+	return m
+}
+
+func Test_ControlPathStatCurrentFollowsPinnedChain(t *testing.T) {
+	r1, r2 := netip.MustParseAddr("10.0.0.2"), netip.MustParseAddr("10.0.0.3")
+	hi := newChainTestHost("10.0.0.11")
+	hi.pinPath(r1, r2)
+	assert.Equal(t, r2, hi.PinnedChainNext())
+	k, ok := hi.currentPathKey()
+	require.True(t, ok)
+	assert.Equal(t, pathKey{relay: r1, chainNext: r2}, k)
+
+	hi.pinRelay(r1)
+	assert.False(t, hi.PinnedChainNext().IsValid(), "a plain pin drops the chain")
+	hi.pinPath(r1, r2)
+	hi.pinRelay(netip.Addr{})
+	assert.False(t, hi.PinnedChainNext().IsValid(), "clearing the pin clears the chain")
+	assert.False(t, hi.PinnedRelay().IsValid())
+
+	prev, next := newChainTestHost("10.0.0.11"), newChainTestHost("10.0.0.11")
+	prev.pinPath(r1, r2)
+	carryPathPreference(prev, next)
+	assert.Equal(t, r2, next.PinnedChainNext(), "a rehandshake carries the chain with the pin")
+}

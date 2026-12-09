@@ -650,6 +650,9 @@ func (rm *relayManager) handleCreateRelayRequest(v cert.Version, h *HostInfo, f 
 	// Is the target of the relay me?
 	if f.myVpnAddrsTable.Contains(target) {
 		existingRelay, ok := h.relayState.QueryRelayForByIp(from)
+		if ok && existingRelay.InChain() && !rm.settleSingleHopSlot(h, existingRelay, time.Now(), logMsg) {
+			return
+		}
 		if ok && existingRelay.Type == ForwardingType {
 			// The same one-relay-per-address clash as in dropTerminalRelay, seen
 			// from the other end: I once carried from to h, and now h carries from
@@ -751,6 +754,9 @@ func (rm *relayManager) handleCreateRelayRequest(v cert.Version, h *HostInfo, f 
 		}
 		if !peer.GetRemote().IsValid() {
 			// Only create relays to peers for whom I have a direct connection
+			return
+		}
+		if !rm.settleSingleHopSlots(h, peer, from, target, time.Now(), logMsg) {
 			return
 		}
 		var index uint32

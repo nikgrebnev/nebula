@@ -169,3 +169,51 @@ func (rm *relayManager) sendHopRequest(v cert.Version, f *Interface, peer *HostI
 		"vpnAddr", key.to,
 	)
 }
+
+// settleSingleHopSlots decides the two slots a plain request {from, target}
+// from tunnel h would use on a transit: the half on the tunnel to the target
+// under from, and the half on h under the target. Either may hold the half of
+// a chain. It reports whether the request may go on.
+func (rm *relayManager) settleSingleHopSlots(h, peer *HostInfo, from, target netip.Addr, now time.Time, logMsg *slog.Logger) bool {
+	if cur, ok := peer.relayState.QueryRelayForByIp(from); ok && !rm.settleSingleHopSlot(peer, cur, now, logMsg) {
+		return false
+	}
+	if cur, ok := h.relayState.QueryRelayForByIp(target); ok && !rm.settleSingleHopSlot(h, cur, now, logMsg) {
+		return false
+	}
+	return true
+}
+
+// settleSingleHopSlot is the answer to a plain request that lands on a slot
+// where cur lies. A half that is not part of a chain is none of its business
+// (lm8 decides). A live chain is not given up for a plain request: the refusal
+// is logged at a limited rate and the sender retries or goes on without. A
+// chain that is not up yet is taken down whole, link included, and the plain
+// request is served as in lm8.
+func (rm *relayManager) settleSingleHopSlot(hi *HostInfo, cur *Relay, now time.Time, logMsg *slog.Logger) bool {
+	if !cur.InChain() {
+		return true
+	}
+	if cur.State == Established {
+		rm.refuseChain(cur.Chain, now, "a plain request met a live chain")
+		return false
+	}
+	rm.dropChainHalf(hi, cur, logMsg)
+	return true
+}
+
+// dropChainHalf removes a half of a chain from the tunnel it sits on and the
+// half it is paired with (the link on the other tunnel, or the other half).
+// The pair goes by index, never by address: the address of a link is the end
+// of the chain, and a plain relay of an unrelated tunnel may own it.
+func (rm *relayManager) dropChainHalf(hi *HostInfo, cur *Relay, logMsg *slog.Logger) {
+	if ohi, pr, ok := rm.hostmap.pairOf(cur); ok {
+		rm.removeHalf(ohi, pr.LocalIndex)
+	}
+	rm.removeHalf(hi, cur.LocalIndex)
+	logMsg.Info("Replacing a chain that is not up with a plain relay",
+		"chainFrom", cur.Chain.from,
+		"chainTo", cur.Chain.to,
+		"relayIndex", cur.LocalIndex,
+	)
+}

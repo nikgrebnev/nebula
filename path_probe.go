@@ -89,11 +89,34 @@ func (i *HostInfo) PinnedRelay() netip.Addr {
 // pinRelay makes traffic for this peer go through addr even though a direct
 // remote exists. Clearing is pinRelay(netip.Addr{}).
 func (i *HostInfo) pinRelay(addr netip.Addr) {
-	if !addr.IsValid() {
+	i.pinPath(addr, netip.Addr{})
+}
+
+// PinnedChainNext returns the second relay of the chain traffic for this peer
+// is pinned to, or the zero value when the pin is not a chain.
+func (i *HostInfo) PinnedChainNext() netip.Addr {
+	if p := i.pinnedChainNext.Load(); p != nil {
+		return *p
+	}
+	return netip.Addr{}
+}
+
+// pinPath pins traffic to relay, and to the chain through next after it when
+// next is valid. The two values are stored one after the other, not under a
+// lock: only status reads the second one, and a mismatch of one write lasts
+// until the next call.
+func (i *HostInfo) pinPath(relay, next netip.Addr) {
+	if !relay.IsValid() {
+		i.pinnedChainNext.Store(nil)
 		i.pinnedRelay.Store(nil)
 		return
 	}
-	i.pinnedRelay.Store(&addr)
+	if next.IsValid() {
+		i.pinnedChainNext.Store(&next)
+	} else {
+		i.pinnedChainNext.Store(nil)
+	}
+	i.pinnedRelay.Store(&relay)
 }
 
 // probeDue reports whether a new round is due, and stamps it when it is. The
@@ -252,7 +275,7 @@ func carryPathPreference(prev, next *HostInfo) {
 		return
 	}
 	if pin := prev.PinnedRelay(); pin.IsValid() {
-		next.pinRelay(pin)
+		next.pinPath(pin, prev.PinnedChainNext())
 	}
 	next.adoptPathStats(prev.copyPathStats())
 }
