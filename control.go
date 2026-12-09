@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -257,6 +258,41 @@ func (c *Control) RebindUDPServer() {
 // Lighthouses returns every lighthouse this node knows, for the status page.
 func (c *Control) Lighthouses() []ControlLighthouse {
 	return c.f.lightHouse.rosterView(time.Now())
+}
+
+// ControlDetour is one detour this process computed for itself from its map
+// (README Р12): reach Target through Relay, and through Chain after it when
+// the detour is a chain. It is shown only; paths do not follow it here.
+type ControlDetour struct {
+	Target netip.Addr `json:"target"`
+	Relay  netip.Addr `json:"relay"`
+	Chain  netip.Addr `json:"chain,omitzero"`
+	CostUs uint32     `json:"costUs"`
+}
+
+// Detours returns the cached detour snapshot flattened, ordered by target and
+// then in the order computeDetours made them (cheapest first). It never
+// computes anything of its own, so /map.json and status.json agree.
+func (c *Control) Detours() []ControlDetour {
+	return flattenDetours(c.f.lightHouse.detourSnapshot(time.Now()))
+}
+
+func flattenDetours(snap *detourSnap) []ControlDetour {
+	if snap == nil || len(snap.by) == 0 {
+		return nil
+	}
+	targets := make([]netip.Addr, 0, len(snap.by))
+	for t := range snap.by {
+		targets = append(targets, t)
+	}
+	slices.SortFunc(targets, netip.Addr.Compare)
+	var out []ControlDetour
+	for _, t := range targets {
+		for _, d := range snap.by[t] {
+			out = append(out, ControlDetour{Target: d.Target, Relay: d.Relay, Chain: d.Chain, CostUs: d.CostUs})
+		}
+	}
+	return out
 }
 
 // ListHostmapHosts returns details about the actual or pending (handshaking) hostmap by vpn ip

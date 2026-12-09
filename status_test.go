@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -30,7 +31,7 @@ func Test_StatusReport_NamesThePathEachPeerIsOn(t *testing.T) {
 			CurrentRemote: remote, ForwardingFor: []netip.Addr{relay, pin}},
 	}
 
-	rep := buildStatusReport(hosts, "1.11.1-test", "5m0s", true, false, nil)
+	rep := buildStatusReport(hosts, "1.11.1-test", "5m0s", true, false, nil, nil)
 
 	assert.Equal(t, "relay 10.0.0.2 (measured)", rep.Peers[0].Path)
 	assert.Equal(t, "direct", rep.Peers[1].Path)
@@ -53,7 +54,7 @@ func Test_StatusReport_SurvivesJson(t *testing.T) {
 	rep := buildStatusReport([]ControlHostInfo{
 		{VpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.11")},
 			CurrentRemote: netip.MustParseAddrPort("192.0.2.5:4242")},
-	}, "v", "1s", false, true, nil)
+	}, "v", "1s", false, true, nil, nil)
 
 	b, err := json.Marshal(rep)
 	require.NoError(t, err)
@@ -100,7 +101,7 @@ func Test_StatusReport_CarriesPathNumbers(t *testing.T) {
 		VpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.12")},
 		Paths:    []ControlPathStat{{Current: true, LossPct: 100}},
 	}}
-	rep := buildStatusReport(hosts, "v", "1s", false, false, nil)
+	rep := buildStatusReport(hosts, "v", "1s", false, false, nil, nil)
 
 	p := rep.Peers[0]
 	require.NotNil(t, p.RttMs)
@@ -117,7 +118,7 @@ func Test_StatusReport_CarriesPathNumbers(t *testing.T) {
 }
 
 func Test_StatusReport_UnmeasuredPeerHasNoRtt(t *testing.T) {
-	rep := buildStatusReport([]ControlHostInfo{{VpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.11")}}}, "v", "1s", false, false, nil)
+	rep := buildStatusReport([]ControlHostInfo{{VpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.11")}}}, "v", "1s", false, false, nil, nil)
 	w := httptest.NewRecorder()
 	require.NoError(t, writeStatusJSON(w, rep))
 	body := w.Body.String()
@@ -128,12 +129,32 @@ func Test_StatusReport_UnmeasuredPeerHasNoRtt(t *testing.T) {
 
 func Test_StatusReport_Lighthouses(t *testing.T) {
 	lhs := []ControlLighthouse{{VpnAddr: netip.MustParseAddr("10.0.0.2"), Source: "config", State: "active", LastSeenS: -1}}
-	with, err := json.Marshal(buildStatusReport(nil, "v", "1s", false, false, lhs))
+	with, err := json.Marshal(buildStatusReport(nil, "v", "1s", false, false, lhs, nil))
 	require.NoError(t, err)
 	assert.Contains(t, string(with), `"lighthouses"`)
 	assert.Contains(t, string(with), `"lastSeenS":-1`)
 
-	without, err := json.Marshal(buildStatusReport(nil, "v", "1s", false, false, nil))
+	without, err := json.Marshal(buildStatusReport(nil, "v", "1s", false, false, nil, nil))
 	require.NoError(t, err)
 	assert.NotContains(t, string(without), "lighthouses")
+}
+
+func Test_BuildStatusReport_Detours(t *testing.T) {
+	b, x := netip.MustParseAddr("10.128.0.21"), netip.MustParseAddr("10.128.0.20")
+	tests := []struct {
+		name    string
+		detours []ControlDetour
+		want    bool
+	}{
+		{"with detours", []ControlDetour{{Target: b, Relay: x, CostUs: 2000}}, true},
+		{"empty", nil, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := json.Marshal(buildStatusReport(nil, "v", "1s", false, false, nil, tc.detours))
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, strings.Contains(string(out), `"detours"`))
+			assert.NotContains(t, string(out), `"chain"`)
+		})
+	}
 }

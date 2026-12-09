@@ -1,6 +1,7 @@
 package nebula
 
 import (
+	"encoding/json"
 	"net/netip"
 	"sync"
 	"testing"
@@ -228,4 +229,43 @@ func Test_NodeMap_Concurrent(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+func Test_Control_MapViewOnNode(t *testing.T) {
+	b, x := netip.MustParseAddr(nmB), netip.MustParseAddr(nmX)
+	tests := []struct {
+		name    string
+		triangl bool
+		wantOK  bool
+		detours int
+	}{
+		{"node with a copy and a triangle", true, true, 1},
+		{"node with an empty copy", false, true, 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			lh, _, _ := syncLighthouse(t, false, nodeHosts)
+			if tc.triangl {
+				triangleMap(lh, lh.selfAddr(), time.Now())
+			}
+			ctrl := &Control{f: &Interface{lightHouse: lh}}
+			rows, ok := ctrl.linkMapView(time.Now())
+			assert.Equal(t, tc.wantOK, ok)
+			assert.Equal(t, tc.triangl, len(rows) > 0)
+
+			ds := ctrl.Detours()
+			require.Len(t, ds, tc.detours)
+			rep := buildMapReport(rows, mapDetours(ds), time.Now())
+			assert.Len(t, rep.Detours, tc.detours)
+			if tc.detours > 0 {
+				assert.Equal(t, ControlDetour{Target: b, Relay: x, CostUs: ds[0].CostUs}, ds[0])
+				js, err := json.Marshal(ds)
+				require.NoError(t, err)
+				assert.NotContains(t, string(js), "chain")
+			}
+		})
+	}
+	t.Run("nil lighthouse", func(t *testing.T) {
+		assert.Nil(t, (&Control{f: &Interface{}}).Detours())
+	})
 }

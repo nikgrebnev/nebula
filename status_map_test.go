@@ -104,9 +104,17 @@ func Test_StatusServer_MapRegistered(t *testing.T) {
 	}
 	mux := newStatusMux(s)
 
+	// No map at all (routeMap() is nil): 404.
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, httptest.NewRequest("GET", "/map.json", nil))
 	assert.Equal(t, http.StatusNotFound, w.Code)
+
+	// A node with its copy of the map answers 200.
+	lh := &LightHouse{nodeMap: newNodeLinkMap()}
+	s.ctrl = &Control{f: &Interface{lightHouse: lh}}
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest("GET", "/map.json", nil))
+	assert.Equal(t, http.StatusOK, w.Code)
 
 	w = httptest.NewRecorder()
 	mux.ServeHTTP(w, httptest.NewRequest("GET", "/whatever", nil))

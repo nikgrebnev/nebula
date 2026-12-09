@@ -29,8 +29,7 @@ type mapRow struct {
 }
 
 // mapDetour is one detour this process computed for itself from the
-// map (README Р14). Filled from phase 049c on; until then the list is
-// empty.
+// map (README Р14), taken from the same snapshot as status.json.
 type mapDetour struct {
 	Target string  `json:"target"`
 	Relay  string  `json:"relay"`
@@ -90,27 +89,41 @@ func buildMapEntry(e linkEntryView, now time.Time) mapEntry {
 	return out
 }
 
-// linkMapView is the lighthouse's map as of now; ok is false on a node
-// that is not a lighthouse.
-//
-// This is the place 049c changes: it will switch to the node's own copy of
-// the map and pass its detours to buildMapReport (see mapView).
+// linkMapView is this process's map as of now: the lighthouse's own, or the
+// node's copy. ok is false only when there is no map at all.
 func (c *Control) linkMapView(now time.Time) (rows []linkRowView, ok bool) {
-	lm := c.f.lightHouse.linkMap
+	lm := c.f.lightHouse.routeMap()
 	if lm == nil {
 		return nil, false
 	}
 	return lm.snapshot(now), true
 }
 
-// mapView feeds the handler. Detours are computed elsewhere (049c); until
-// then the list is empty.
+// mapDetours converts the detour snapshot to the outward form.
+func mapDetours(ds []ControlDetour) []mapDetour {
+	out := make([]mapDetour, 0, len(ds))
+	for _, d := range ds {
+		md := mapDetour{
+			Target: d.Target.String(),
+			Relay:  d.Relay.String(),
+			CostMs: roundTenth(float64(d.CostUs) / 1000),
+		}
+		if d.Chain.IsValid() {
+			md.Chain = d.Chain.String()
+		}
+		out = append(out, md)
+	}
+	return out
+}
+
+// mapView feeds the handler: the map and the detours of the same snapshot
+// that status.json shows.
 func (s *statusServer) mapView(now time.Time) (mapReport, bool) {
 	rows, ok := s.ctrl.linkMapView(now)
 	if !ok {
 		return mapReport{}, false
 	}
-	return buildMapReport(rows, nil, now), true
+	return buildMapReport(rows, mapDetours(s.ctrl.Detours()), now), true
 }
 
 // mapHandler is split from statusServer so tests can feed it a map

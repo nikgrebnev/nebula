@@ -178,6 +178,8 @@ type statusReport struct {
 	// Lighthouses is what the node knows of lighthouses, from the roster
 	// block; absent when that block is off.
 	Lighthouses []ControlLighthouse `json:"lighthouses,omitempty"`
+	// Detours are the detours this process computed from its map (049c).
+	Detours []ControlDetour `json:"detours,omitempty"`
 }
 
 type statusCounts struct {
@@ -237,12 +239,13 @@ func (s *statusServer) report() statusReport {
 		s.c.GetBool("relay.am_relay", false),
 		s.c.GetBool("lighthouse.am_lighthouse", false),
 		s.ctrl.Lighthouses(),
+		s.ctrl.Detours(),
 	)
 }
 
 // buildStatusReport is split out from report so the shape of the answer can be
 // tested without standing up a whole node.
-func buildStatusReport(hosts []ControlHostInfo, version, uptime string, amRelay, amLighthouse bool, lighthouses []ControlLighthouse) statusReport {
+func buildStatusReport(hosts []ControlHostInfo, version, uptime string, amRelay, amLighthouse bool, lighthouses []ControlLighthouse, detours []ControlDetour) statusReport {
 	rep := statusReport{
 		Version:      version,
 		Uptime:       uptime,
@@ -250,6 +253,7 @@ func buildStatusReport(hosts []ControlHostInfo, version, uptime string, amRelay,
 		AmLighthouse: amLighthouse,
 		Peers:        make([]statusPeer, 0, len(hosts)),
 		Lighthouses:  lighthouses,
+		Detours:      detours,
 	}
 	for _, h := range hosts {
 		p := statusPeer{

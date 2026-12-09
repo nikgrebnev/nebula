@@ -23,7 +23,7 @@ func sampleReport() statusReport {
 			Paths: []ControlPathStat{{Via: pin, Current: true, HaveRtt: true, RttMs: 12.3, LossPct: 10}}},
 		{VpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.13")},
 			CurrentRelaysToMe: []netip.Addr{relay}},
-	}, "1.11.1-test", "5m0s", true, false, nil)
+	}, "1.11.1-test", "5m0s", true, false, nil, nil)
 }
 
 // The JSON has to parse back and carry the same numbers, otherwise a metrics
@@ -76,7 +76,7 @@ func Test_StatusServer_StartWithoutListenIsANoOp(t *testing.T) {
 func Test_StatusHTML_Lighthouses(t *testing.T) {
 	render := func(lhs []ControlLighthouse) string {
 		w := httptest.NewRecorder()
-		require.NoError(t, writeStatusHTML(w, buildStatusReport(nil, "v", "1s", false, false, lhs)))
+		require.NoError(t, writeStatusHTML(w, buildStatusReport(nil, "v", "1s", false, false, lhs, nil)))
 		return w.Body.String()
 	}
 	lhs := []ControlLighthouse{{
