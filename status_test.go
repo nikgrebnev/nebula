@@ -30,7 +30,7 @@ func Test_StatusReport_NamesThePathEachPeerIsOn(t *testing.T) {
 			CurrentRemote: remote, ForwardingFor: []netip.Addr{relay, pin}},
 	}
 
-	rep := buildStatusReport(hosts, "1.11.1-test", "5m0s", true, false)
+	rep := buildStatusReport(hosts, "1.11.1-test", "5m0s", true, false, nil)
 
 	assert.Equal(t, "relay 10.0.0.2 (measured)", rep.Peers[0].Path)
 	assert.Equal(t, "direct", rep.Peers[1].Path)
@@ -53,7 +53,7 @@ func Test_StatusReport_SurvivesJson(t *testing.T) {
 	rep := buildStatusReport([]ControlHostInfo{
 		{VpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.11")},
 			CurrentRemote: netip.MustParseAddrPort("192.0.2.5:4242")},
-	}, "v", "1s", false, true)
+	}, "v", "1s", false, true, nil)
 
 	b, err := json.Marshal(rep)
 	require.NoError(t, err)
@@ -100,7 +100,7 @@ func Test_StatusReport_CarriesPathNumbers(t *testing.T) {
 		VpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.12")},
 		Paths:    []ControlPathStat{{Current: true, LossPct: 100}},
 	}}
-	rep := buildStatusReport(hosts, "v", "1s", false, false)
+	rep := buildStatusReport(hosts, "v", "1s", false, false, nil)
 
 	p := rep.Peers[0]
 	require.NotNil(t, p.RttMs)
@@ -117,11 +117,23 @@ func Test_StatusReport_CarriesPathNumbers(t *testing.T) {
 }
 
 func Test_StatusReport_UnmeasuredPeerHasNoRtt(t *testing.T) {
-	rep := buildStatusReport([]ControlHostInfo{{VpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.11")}}}, "v", "1s", false, false)
+	rep := buildStatusReport([]ControlHostInfo{{VpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.11")}}}, "v", "1s", false, false, nil)
 	w := httptest.NewRecorder()
 	require.NoError(t, writeStatusJSON(w, rep))
 	body := w.Body.String()
 	for _, k := range []string{"rttMs", "lossPct", "paths"} {
 		assert.NotContains(t, body, `"`+k+`"`)
 	}
+}
+
+func Test_StatusReport_Lighthouses(t *testing.T) {
+	lhs := []ControlLighthouse{{VpnAddr: netip.MustParseAddr("10.0.0.2"), Source: "config", State: "active", LastSeenS: -1}}
+	with, err := json.Marshal(buildStatusReport(nil, "v", "1s", false, false, lhs))
+	require.NoError(t, err)
+	assert.Contains(t, string(with), `"lighthouses"`)
+	assert.Contains(t, string(with), `"lastSeenS":-1`)
+
+	without, err := json.Marshal(buildStatusReport(nil, "v", "1s", false, false, nil))
+	require.NoError(t, err)
+	assert.NotContains(t, string(without), "lighthouses")
 }

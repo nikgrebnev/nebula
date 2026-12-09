@@ -167,6 +167,9 @@ type statusReport struct {
 	AmLighthouse bool         `json:"amLighthouse"`
 	Peers        []statusPeer `json:"peers"`
 	Counts       statusCounts `json:"counts"`
+	// Lighthouses is what the node knows of lighthouses, from the roster
+	// block; absent when that block is off.
+	Lighthouses []ControlLighthouse `json:"lighthouses,omitempty"`
 }
 
 type statusCounts struct {
@@ -225,18 +228,20 @@ func (s *statusServer) report() statusReport {
 		time.Since(s.started).Truncate(time.Second).String(),
 		s.c.GetBool("relay.am_relay", false),
 		s.c.GetBool("lighthouse.am_lighthouse", false),
+		s.ctrl.Lighthouses(),
 	)
 }
 
 // buildStatusReport is split out from report so the shape of the answer can be
 // tested without standing up a whole node.
-func buildStatusReport(hosts []ControlHostInfo, version, uptime string, amRelay, amLighthouse bool) statusReport {
+func buildStatusReport(hosts []ControlHostInfo, version, uptime string, amRelay, amLighthouse bool, lighthouses []ControlLighthouse) statusReport {
 	rep := statusReport{
 		Version:      version,
 		Uptime:       uptime,
 		AmRelay:      amRelay,
 		AmLighthouse: amLighthouse,
 		Peers:        make([]statusPeer, 0, len(hosts)),
+		Lighthouses:  lighthouses,
 	}
 	for _, h := range hosts {
 		p := statusPeer{
@@ -307,7 +312,17 @@ pinned {{.Counts.Pinned}} · relaying for {{.Counts.RelaysThroughMe}}</p>
 <td>{{range .ForwardingFor}}{{.}} {{end}}
 <td class="n">{{.Messages}}
 </tr>{{end}}</table>
-`))
+{{if .Lighthouses}}<h2>lighthouses</h2>
+<table><tr><th>vpn<th>source<th>state<th>addrs<th>from<th>last seen</tr>
+{{range .Lighthouses}}<tr>
+<td>{{.VpnAddr}}
+<td>{{.Source}}
+<td>{{.State}}
+<td>{{range .Addrs}}{{.}} {{end}}
+<td>{{range .From}}{{.}} {{end}}
+<td class="n">{{if lt .LastSeenS 0}}never{{else}}{{.LastSeenS}} s{{end}}
+</tr>{{end}}</table>
+{{end}}`))
 
 func (s *statusServer) serveHTML(w http.ResponseWriter, r *http.Request) {
 	if err := writeStatusHTML(w, s.report()); err != nil {

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gaissmai/bart"
+	"github.com/rcrowley/go-metrics"
 	"github.com/slackhq/nebula/util"
 )
 
@@ -183,10 +184,34 @@ type lhRoster struct {
 	// cacheMu keeps two flushes from landing on disk in the opposite order of
 	// the snapshots they took. It is taken before mu and never while holding it.
 	cacheMu sync.Mutex
+
+	met rosterMetrics
+}
+
+// rosterMetrics are registered once with the roster, not on every tick. They
+// are summaries: go-metrics has no labels, so nothing is kept per lighthouse.
+type rosterMetrics struct {
+	candidates metrics.Gauge
+	learned    metrics.Gauge
+	promoted   metrics.Counter
+	rejected   metrics.Counter
+	expired    metrics.Counter
+	received   metrics.Counter
+}
+
+func newRosterMetrics() rosterMetrics {
+	return rosterMetrics{
+		candidates: metrics.GetOrRegisterGauge("lighthouse.roster.candidates", nil),
+		learned:    metrics.GetOrRegisterGauge("lighthouse.roster.learned", nil),
+		promoted:   metrics.GetOrRegisterCounter("lighthouse.roster.promoted", nil),
+		rejected:   metrics.GetOrRegisterCounter("lighthouse.roster.rejected", nil),
+		expired:    metrics.GetOrRegisterCounter("lighthouse.roster.expired", nil),
+		received:   metrics.GetOrRegisterCounter("lighthouse.roster.received", nil),
+	}
 }
 
 func newLhRoster() *lhRoster {
-	return &lhRoster{entries: make(map[netip.Addr]*rosterEntry)}
+	return &lhRoster{entries: make(map[netip.Addr]*rosterEntry), met: newRosterMetrics()}
 }
 
 // rosterRecord is one lighthouse of a received roster, copied out of the
@@ -373,6 +398,7 @@ func (lh *LightHouse) acceptRoster(sender netip.Addr, recs []rosterRecord, now t
 	r := lh.roster
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
+	r.met.received.Inc(1)
 
 	var cfg []netip.Addr
 	if p := lh.configLighthouses.Load(); p != nil {
@@ -601,6 +627,7 @@ func (lh *LightHouse) rosterTick(now time.Time) {
 	if len(verdicts) > 0 {
 		lh.finishRosterTick(verdicts, group)
 	}
+	r.updateGauges()
 	lh.flushRosterCache(now)
 }
 
@@ -633,6 +660,7 @@ func (lh *LightHouse) sweepRoster(now time.Time) bool {
 	r.dropGoneSenders(lh.GetLighthouses())
 	r.mu.Unlock()
 
+	r.met.expired.Inc(int64(len(forgotten)))
 	for _, f := range forgotten {
 		lh.clearRosterAddrs(f.vpn)
 		lh.l.Info("forgot lighthouse", "vpnAddr", f.vpn, "lastSeenAgo", now.Sub(f.lastSeen).Round(time.Second))
@@ -743,6 +771,9 @@ func (lh *LightHouse) finishRosterTick(verdicts []rosterVerdict, group string) {
 			rejected = append(rejected, v)
 			senders[e.vpn] = sortedSenders(e)
 			warn[e.vpn], e.logged = !e.logged, true
+			if warn[e.vpn] {
+				r.met.rejected.Inc(1)
+			}
 		}
 	}
 	changed := false
@@ -751,6 +782,7 @@ func (lh *LightHouse) finishRosterTick(verdicts []rosterVerdict, group string) {
 	}
 	r.mu.Unlock()
 
+	r.met.promoted.Inc(int64(len(promoted)))
 	for _, v := range rejected {
 		lh.clearRosterAddrs(v.snap.vpn)
 		if warn[v.snap.vpn] {
@@ -776,4 +808,89 @@ func sortedSenders(e *rosterEntry) []netip.Addr {
 	}
 	slices.SortFunc(out, func(a, b netip.Addr) int { return a.Compare(b) })
 	return out
+}
+
+// updateGauges publishes how many lighthouses wait for a verdict and how many
+// were learned from rosters.
+func (r *lhRoster) updateGauges() {
+	var cand, learned int64
+	r.mu.Lock()
+	for _, e := range r.entries {
+		switch {
+		case e.state == rosterCandidate:
+			cand++
+		case e.state == rosterActive && e.source != rosterFromConfig:
+			learned++
+		}
+	}
+	r.mu.Unlock()
+	r.met.candidates.Update(cand)
+	r.met.learned.Update(learned)
+}
+
+// ControlLighthouse is one lighthouse as status.json shows it.
+type ControlLighthouse struct {
+	VpnAddr   netip.Addr       `json:"vpn"`
+	Source    string           `json:"source"` // config | roster | cache
+	State     string           `json:"state"`  // candidate | active | rejected
+	Addrs     []netip.AddrPort `json:"addrs,omitempty"`
+	From      []netip.Addr     `json:"from,omitempty"` // lighthouses that listed it
+	LastSeenS int64            `json:"lastSeenS"`      // seconds since a roster or the cache mentioned it; -1 never
+}
+
+var rosterSourceNames = [...]string{"config", "roster", "cache"}
+var rosterStateNames = [...]string{"candidate", "active", "rejected"}
+
+// rosterView is the owner's picture of every lighthouse this node knows: the
+// effective list first, in the order GetLighthouses gives, then candidates
+// and rejected ones by address. nil on a lighthouse or with the block off.
+func (lh *LightHouse) rosterView(now time.Time) []ControlLighthouse {
+	r := lh.roster
+	if lh.amLighthouse || r == nil {
+		return nil
+	}
+	// Read before roster.mu: an atomic, and it must not nest under it.
+	effective := lh.GetLighthouses()
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.group == "" {
+		return nil
+	}
+	out := make([]ControlLighthouse, 0, len(effective)+len(r.entries))
+	for _, vpn := range effective {
+		if e := r.entries[vpn]; e != nil {
+			out = append(out, e.view(now))
+		} else {
+			out = append(out, ControlLighthouse{VpnAddr: vpn, Source: "config", State: "active", LastSeenS: -1})
+		}
+	}
+	rest := make([]ControlLighthouse, 0, len(r.entries))
+	for vpn, e := range r.entries {
+		if !slices.Contains(effective, vpn) {
+			rest = append(rest, e.view(now))
+		}
+	}
+	slices.SortFunc(rest, func(a, b ControlLighthouse) int { return a.VpnAddr.Compare(b.VpnAddr) })
+	return append(out, rest...)
+}
+
+// view copies an entry for status. Needs roster.mu.
+func (e *rosterEntry) view(now time.Time) ControlLighthouse {
+	v := ControlLighthouse{
+		VpnAddr:   e.vpn,
+		Source:    rosterSourceNames[e.source],
+		State:     rosterStateNames[e.state],
+		Addrs:     e.union(),
+		LastSeenS: -1,
+	}
+	for _, s := range sortedSenders(e) {
+		if s != rosterCacheSender {
+			v.From = append(v.From, s)
+		}
+	}
+	if !e.lastSeen.IsZero() {
+		v.LastSeenS = int64(now.Sub(e.lastSeen) / time.Second)
+	}
+	return v
 }

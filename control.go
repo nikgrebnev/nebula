@@ -246,6 +246,11 @@ func (c *Control) RebindUDPServer() {
 	c.f.rebindEpoch.Add(1)
 }
 
+// Lighthouses returns every lighthouse this node knows, for the status page.
+func (c *Control) Lighthouses() []ControlLighthouse {
+	return c.f.lightHouse.rosterView(time.Now())
+}
+
 // ListHostmapHosts returns details about the actual or pending (handshaking) hostmap by vpn ip
 func (c *Control) ListHostmapHosts(pendingMap bool) []ControlHostInfo {
 	if pendingMap {

@@ -728,3 +728,88 @@ func Test_Roster_TickConcurrentWithAck(t *testing.T) {
 	wg.Wait()
 	assert.Equal(t, []string{rosL1, rosL2}, lhStrings(lh))
 }
+
+func rosterViewByVpn(v []ControlLighthouse) []string {
+	var out []string
+	for _, e := range v {
+		out = append(out, e.VpnAddr.String()+"/"+e.Source+"/"+e.State)
+	}
+	return out
+}
+
+func Test_Roster_View(t *testing.T) {
+	now := time.Now()
+
+	// Block off: no view at all.
+	off, _ := rosterNode(t, "", rosL1)
+	assert.Nil(t, off.rosterView(now))
+
+	// A lighthouse has no roster block.
+	lhm, _ := rosterLH(t, true, nil)
+	assert.Nil(t, lhm.rosterView(now))
+
+	// Config lighthouse, no rosters yet.
+	lh, _ := rosterNode(t, "lh", rosL1)
+	v := lh.rosterView(now)
+	require.Len(t, v, 1)
+	assert.Equal(t, ControlLighthouse{VpnAddr: netip.MustParseAddr(rosL1), Source: "config", State: "active", LastSeenS: -1}, v[0])
+
+	// L1 lists L2 (candidate), L3 (promoted), L4 (rejected).
+	const rosL4 = "10.1.0.5"
+	w := newRosterTestWriter()
+	lh.ifce = w
+	sendRoster(lh, rosL1,
+		testRosterEntry(rosL2, []string{"203.0.113.3:4242"}, nil),
+		testRosterEntry(rosL3, []string{"203.0.113.4:4242"}, nil),
+		testRosterEntry(rosL4, []string{"203.0.113.5:4242"}, nil))
+	w.tunnel(rosL3, "lh")
+	w.tunnel(rosL4, "front")
+	lh.rosterTick(now)
+	// L2 still has no tunnel: the tick only starts a handshake.
+	// acceptRoster stamps wall time; pin it so the age is exact.
+	lh.roster.mu.Lock()
+	lh.roster.entries[netip.MustParseAddr(rosL3)].lastSeen = now
+	lh.roster.mu.Unlock()
+	v = lh.rosterView(now.Add(3 * time.Second))
+	assert.Equal(t, []string{
+		rosL1 + "/config/active", rosL3 + "/roster/active",
+		rosL2 + "/roster/candidate", rosL4 + "/roster/rejected",
+	}, rosterViewByVpn(v))
+	assert.Equal(t, []netip.Addr{netip.MustParseAddr(rosL1)}, v[1].From)
+	assert.Equal(t, []netip.AddrPort{netip.MustParseAddrPort("203.0.113.4:4242")}, v[1].Addrs)
+	assert.Equal(t, int64(3), v[1].LastSeenS)
+	assert.Equal(t, int64(-1), lh.rosterView(now)[0].LastSeenS, "L1 never sent itself")
+
+	// An entry from the cache has no sender.
+	lh.roster.mu.Lock()
+	lh.roster.entries[netip.MustParseAddr(rosL2)].source = rosterFromCache
+	lh.roster.entries[netip.MustParseAddr(rosL2)].bySender = map[netip.Addr][]netip.AddrPort{
+		rosterCacheSender: {netip.MustParseAddrPort("203.0.113.3:4242")}}
+	lh.roster.mu.Unlock()
+	for _, e := range lh.rosterView(now) {
+		if e.VpnAddr.String() == rosL2 {
+			assert.Equal(t, "cache", e.Source)
+			assert.Empty(t, e.From)
+			assert.Len(t, e.Addrs, 1)
+		}
+	}
+}
+
+func Test_Roster_Metrics(t *testing.T) {
+	m := newRosterMetrics()
+	promoted, rejected, received := m.promoted.Count(), m.rejected.Count(), m.received.Count()
+
+	lh, _, w := rosterTickNode(t)
+	sendRoster(lh, rosL1, testRosterEntry(rosL2, []string{"203.0.113.3:4242"}, nil), testRosterEntry(rosL3, []string{"203.0.113.4:4242"}, nil))
+	w.tunnel(rosL2, "lh")
+	w.tunnel(rosL3, "front")
+	now := time.Now()
+	lh.rosterTick(now)
+	lh.rosterTick(now.Add(5 * time.Second))
+
+	assert.Equal(t, promoted+1, m.promoted.Count())
+	assert.Equal(t, rejected+1, m.rejected.Count(), "one rejection, counted once")
+	assert.Equal(t, received+2, m.received.Count())
+	assert.Equal(t, int64(1), m.learned.Value())
+	assert.Equal(t, int64(0), m.candidates.Value())
+}

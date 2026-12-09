@@ -23,7 +23,7 @@ func sampleReport() statusReport {
 			Paths: []ControlPathStat{{Via: pin, Current: true, HaveRtt: true, RttMs: 12.3, LossPct: 10}}},
 		{VpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.13")},
 			CurrentRelaysToMe: []netip.Addr{relay}},
-	}, "1.11.1-test", "5m0s", true, false)
+	}, "1.11.1-test", "5m0s", true, false, nil)
 }
 
 // The JSON has to parse back and carry the same numbers, otherwise a metrics
@@ -71,4 +71,26 @@ func Test_StatusServer_StartWithoutListenIsANoOp(t *testing.T) {
 	assert.Nil(t, s.srv, "server must not start without a listen address")
 	s.Stop()
 	s.Stop() // a second Stop must be safe
+}
+
+func Test_StatusHTML_Lighthouses(t *testing.T) {
+	render := func(lhs []ControlLighthouse) string {
+		w := httptest.NewRecorder()
+		require.NoError(t, writeStatusHTML(w, buildStatusReport(nil, "v", "1s", false, false, lhs)))
+		return w.Body.String()
+	}
+	lhs := []ControlLighthouse{{
+		VpnAddr: netip.MustParseAddr("10.0.0.3"), Source: "roster", State: "candidate",
+		Addrs:     []netip.AddrPort{netip.MustParseAddrPort("203.0.113.3:4242")},
+		From:      []netip.Addr{netip.MustParseAddr("10.0.0.2")},
+		LastSeenS: 7,
+	}}
+	body := render(lhs)
+	assert.Contains(t, body, "<h2>lighthouses</h2>")
+	assert.Contains(t, body, "203.0.113.3:4242")
+	assert.Contains(t, body, "candidate")
+
+	plain := render(nil)
+	assert.NotContains(t, plain, "lighthouses")
+	assert.Equal(t, plain, render([]ControlLighthouse{}), "an empty list renders like none")
 }
