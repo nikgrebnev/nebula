@@ -8,7 +8,8 @@ import (
 )
 
 // detour is one way this node may reach Target: through Relay. Chain is
-// the second relay of a chain and stays empty until block 4 (README Р18).
+// the second relay of a chain, set only when Target has no single-relay
+// detour (README Р18).
 type detour struct {
 	Target, Relay, Chain netip.Addr
 	CostUs               uint32
@@ -53,6 +54,9 @@ type detourIndex struct {
 	links  map[netip.Addr]map[netip.Addr]uint32 // origin -> peer -> cost
 	relays map[netip.Addr]bool                  // origins with am_relay
 	nodes  []netip.Addr                         // every address seen, sorted
+	// chainReady is Flags bit 1 of each origin: the only sign in the map
+	// that a node may be a link of a chain (README Р18).
+	chainReady map[netip.Addr]bool
 }
 
 // usableDetourEntry says whether e may serve as one hop of a detour:
@@ -73,8 +77,9 @@ func usableDetourEntry(origin netip.Addr, e linkEntryView, now time.Time) bool {
 
 func newDetourIndex(rows []linkRowView, now time.Time) *detourIndex {
 	ix := &detourIndex{
-		links:  make(map[netip.Addr]map[netip.Addr]uint32),
-		relays: make(map[netip.Addr]bool),
+		links:      make(map[netip.Addr]map[netip.Addr]uint32),
+		relays:     make(map[netip.Addr]bool),
+		chainReady: make(map[netip.Addr]bool),
 	}
 	seen := make(map[netip.Addr]struct{})
 	for _, r := range rows {
@@ -83,6 +88,7 @@ func newDetourIndex(rows []linkRowView, now time.Time) *detourIndex {
 		}
 		seen[r.Origin] = struct{}{}
 		ix.relays[r.Origin] = r.Flags&linkFlagAmRelay != 0
+		ix.chainReady[r.Origin] = r.Flags&linkFlagChainReady != 0
 		for _, e := range r.Entries {
 			if usableDetourEntry(r.Origin, e, now) {
 				ix.addLink(r.Origin, e)
@@ -150,6 +156,67 @@ func (ix *detourIndex) detoursFor(self, b netip.Addr) []detour {
 	return out
 }
 
+// chainDetoursFor finds two-relay detours self -> X -> Y -> b. It runs
+// only when b has no single-relay detour (README Р18): chains are the last
+// resort, and the X×Y search is the costliest part of the computation.
+// Only nodes announcing chain readiness (Flags bit 1) take part, two to
+// four of them in the fleet, so the search stays small.
+func (ix *detourIndex) chainDetoursFor(self, b netip.Addr) []detour {
+	firsts, seconds := ix.chainCandidates(self, b)
+	var out []detour
+	for _, x := range firsts {
+		ax, _ := ix.link(self, x)
+		for _, y := range seconds {
+			if y == x {
+				continue
+			}
+			xy, ok := ix.link(x, y)
+			if !ok {
+				continue
+			}
+			yb, _ := ix.link(y, b)
+			out = append(out, detour{Target: b, Relay: x, Chain: y, CostUs: addCostUs(addCostUs(ax, xy), yb)})
+		}
+	}
+	sortChainDetours(out)
+	if len(out) > maxDetoursPerTarget {
+		out = out[:maxDetoursPerTarget]
+	}
+	return out
+}
+
+// chainCandidates splits the chain-ready nodes into those self reaches
+// directly (first links) and those reaching b directly (second links),
+// both in address order, so the pair search never walks the whole fleet.
+func (ix *detourIndex) chainCandidates(self, b netip.Addr) (firsts, seconds []netip.Addr) {
+	for _, n := range ix.nodes {
+		if n == self || n == b || !ix.chainReady[n] {
+			continue
+		}
+		if _, ok := ix.link(self, n); ok {
+			firsts = append(firsts, n)
+		}
+		if _, ok := ix.link(n, b); ok {
+			seconds = append(seconds, n)
+		}
+	}
+	return firsts, seconds
+}
+
+// sortChainDetours orders by cost, then Relay, then Chain, so equal maps
+// always give the same chains.
+func sortChainDetours(ds []detour) {
+	sort.Slice(ds, func(i, j int) bool {
+		if ds[i].CostUs != ds[j].CostUs {
+			return ds[i].CostUs < ds[j].CostUs
+		}
+		if c := ds[i].Relay.Compare(ds[j].Relay); c != 0 {
+			return c < 0
+		}
+		return ds[i].Chain.Compare(ds[j].Chain) < 0
+	})
+}
+
 // computeDetours turns a map snapshot into this node's own detours, per
 // target. It is pure: the node calls it on a copy, off any lock (049b),
 // and tests feed it tables.
@@ -165,9 +232,18 @@ func computeDetours(rows []linkRowView, self netip.Addr, now time.Time) map[neti
 		if b == self {
 			continue
 		}
-		if d := ix.detoursFor(self, b); len(d) > 0 {
+		if d := ix.detoursTo(self, b); len(d) > 0 {
 			res[b] = d
 		}
 	}
 	return res
+}
+
+// detoursTo gives single-relay detours to b, and chains only when there is
+// none: a chain must never crowd out a single relay (README Р18).
+func (ix *detourIndex) detoursTo(self, b netip.Addr) []detour {
+	if d := ix.detoursFor(self, b); len(d) > 0 {
+		return d
+	}
+	return ix.chainDetoursFor(self, b)
 }
