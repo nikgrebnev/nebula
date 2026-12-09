@@ -53,6 +53,9 @@ type pathProbeState struct {
 	round   uint64
 	started time.Time
 	legs    []probeLeg
+	// measureOnly marks a round over a single path. Its job is to feed the
+	// link map with numbers, not to choose a path: there is nothing to choose.
+	measureOnly bool
 }
 
 // hasRelay reports whether this peer is still reachable through the given
@@ -104,8 +107,12 @@ func (i *HostInfo) probeDue(now time.Time, interval time.Duration) bool {
 }
 
 // startPathProbe opens a round over the direct remote and the given relays, and
-// returns the legs to send. It returns nil when fewer than two paths exist:
-// measuring a single path decides nothing.
+// returns the legs to send. It returns nil only when no path exists at all.
+//
+// A single path is measured too, as a measure-only round: most pairs in the
+// network talk directly and have exactly one path, and without numbers for
+// them the lighthouse's link map would miss the most common links. Such a
+// round never decides anything, since there is nothing to compare against.
 //
 // The relays are supplied by the caller rather than read from relayState
 // because relayState only remembers relays this tunnel actually came up
@@ -121,12 +128,12 @@ func (i *HostInfo) startPathProbe(round uint64, now time.Time, relays []netip.Ad
 	for _, r := range relays {
 		legs = append(legs, probeLeg{relay: r})
 	}
-	if len(legs) < 2 {
+	if len(legs) == 0 {
 		return nil
 	}
 
 	i.probeMu.Lock()
-	i.probe = &pathProbeState{round: round, started: now, legs: legs}
+	i.probe = &pathProbeState{round: round, started: now, legs: legs, measureOnly: len(legs) == 1}
 	i.probeMu.Unlock()
 
 	out := make([]probeLeg, len(legs))

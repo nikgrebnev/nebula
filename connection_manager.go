@@ -620,7 +620,7 @@ func (cm *connectionManager) maybePathProbe(hostinfo *HostInfo, nb, out []byte, 
 		// a broken feature, which cost real time to work out once already.
 		cm.l.Debug("Path probe skipped",
 			"vpnAddrs", hostinfo.vpnAddrs,
-			"reason", "fewer than two paths to compare",
+			"reason", "no path",
 			"haveDirectRemote", hostinfo.GetRemote().IsValid(),
 			"relays", relays,
 		)
@@ -745,6 +745,18 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 	// overnight, four peers reached over a degraded uplink moved back and forth
 	// all night while peers over a healthy link never moved at all.
 	hostinfo.notePathRound(p)
+
+	if p.measureOnly {
+		// One path offers no choice: the round exists to feed the link map.
+		// Judging it would only ever confirm the path or log silence as news.
+		if cm.l.Enabled(context.Background(), slog.LevelDebug) {
+			cm.l.Debug("Path probe measured the only path",
+				"vpnAddrs", hostinfo.vpnAddrs,
+				"paths", p.describe(),
+			)
+		}
+		return
+	}
 
 	var live []probeLeg
 	for _, l := range p.legs {

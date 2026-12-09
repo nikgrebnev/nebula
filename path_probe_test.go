@@ -8,6 +8,7 @@ import (
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/test"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // oneRelay is the candidate list for the common shape: one relay against the
@@ -39,13 +40,19 @@ func Test_PathProbe_LegsCoverEveryPath(t *testing.T) {
 	assert.Equal(t, two[0], legs[1].relay)
 	assert.Equal(t, two[1], legs[2].relay)
 
-	// A peer with nothing to compare against is not probed at all.
-	assert.Nil(t, probePeer(t, "172.1.1.9").startPathProbe(8, now, nil),
-		"a direct peer with no relay to compare has one path")
+	// A peer with one path is measured, not compared: the numbers feed the link map.
+	single := probePeer(t, "172.1.1.9").startPathProbe(8, now, nil)
+	assert.Len(t, single, 1, "a direct peer with no relay has one path to measure")
+	assert.False(t, single[0].relay.IsValid(), "the one leg is the direct remote")
 
 	relayOnly := &HostInfo{vpnAddrs: []netip.Addr{netip.MustParseAddr("172.1.1.9")}}
-	assert.Nil(t, relayOnly.startPathProbe(9, now, one),
-		"one relay and no direct remote is still one path")
+	oneRelayLeg := relayOnly.startPathProbe(9, now, one)
+	assert.Len(t, oneRelayLeg, 1, "one relay and no direct remote is one path to measure")
+	assert.Equal(t, one[0], oneRelayLeg[0].relay)
+	assert.True(t, relayOnly.probe.measureOnly, "a single path is never judged")
+
+	// No path at all: nothing to measure.
+	assert.Nil(t, relayOnly.startPathProbe(11, now, nil), "no remote and no relay means no round")
 
 	// Two relays and no direct remote is a choice worth measuring: the send
 	// path otherwise just takes the first relay in the list.
@@ -573,4 +580,51 @@ func Test_PathProbe_CarryDuringARound(t *testing.T) {
 		next.pathTypical(pathKey{})
 	}
 	<-done
+}
+
+func Test_ConnectionManager_MeasureOnlyNeverPins(t *testing.T) {
+	l := test.NewLogger()
+	cm := &connectionManager{l: l}
+	cm.pathProbeMargin.Store(int64(10 * time.Millisecond))
+	relayA := netip.MustParseAddr("172.1.1.2")
+
+	tests := []struct {
+		name   string
+		pinned netip.Addr
+		leg    probeLeg
+		lossy  bool
+	}{
+		{"direct answered", netip.Addr{}, probeLeg{rtt: 5 * time.Millisecond, got: true}, false},
+		{"relay answered", netip.Addr{}, probeLeg{relay: relayA, rtt: 5 * time.Millisecond, got: true}, false},
+		{"pinned and lost", relayA, probeLeg{relay: relayA}, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			hi := probePeer(t, "172.1.1.9", "172.1.1.2")
+			if tc.pinned.IsValid() {
+				hi.pinRelay(tc.pinned)
+			}
+			now := time.Now()
+			// Offer the one path through the same entry point the manager uses.
+			var legs []probeLeg
+			if tc.leg.relay.IsValid() {
+				hi.remote.Store(nil)
+				legs = hi.startPathProbe(1, now, []netip.Addr{tc.leg.relay})
+			} else {
+				legs = hi.startPathProbe(1, now, nil)
+			}
+			require.Len(t, legs, 1)
+			p := hi.probe
+			require.True(t, p.measureOnly)
+			p.legs[0].rtt, p.legs[0].got = tc.leg.rtt, tc.leg.got
+
+			cm.judgePathProbe(hi, p)
+
+			assert.Equal(t, tc.pinned, hi.PinnedRelay(), "a measure-only round never changes the pin")
+			stats := hi.copyPathStats()
+			st, ok := stats[pathKey{relay: tc.leg.relay}]
+			require.True(t, ok, "the measurement must be filed")
+			assert.Equal(t, tc.lossy, st.lossRatio() > 0)
+		})
+	}
 }

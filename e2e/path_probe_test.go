@@ -161,3 +161,56 @@ func TestPathProbeOffByDefault(t *testing.T) {
 	helper2Control.Stop()
 	theirControl.Stop()
 }
+
+// TestPathProbeMeasuresTheOnlyPath checks that a peer with a single direct path
+// still gets numbers, and that measuring it pins nothing.
+func TestPathProbeMeasuresTheOnlyPath(t *testing.T) {
+	ca, _, caKey, _ := cert_test.NewTestCaCert(cert.Version1, cert.Curve_CURVE25519, time.Now(), time.Now().Add(10*time.Minute), nil, nil, []string{})
+
+	myControl, myVpnIpNet, _, _ := newSimpleServer(cert.Version1, ca, caKey, "me     ", "10.128.0.1/24", m{
+		"timers": m{
+			"path_probe_interval":       "1s",
+			"connection_alive_interval": 1,
+		},
+	})
+	theirControl, theirVpnIpNet, theirUdpAddr, _ := newSimpleServer(cert.Version1, ca, caKey, "them   ", "10.128.0.2/24", m{})
+
+	myControl.InjectLightHouseAddr(theirVpnIpNet[0].Addr(), theirUdpAddr)
+
+	r := router.NewR(t, myControl, theirControl)
+	defer r.RenderFlow()
+
+	myControl.Start()
+	theirControl.Start()
+
+	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpnIpNet[0].Addr(), 80, myVpnIpNet[0].Addr(), 80, []byte("hello")))
+	r.RouteForAllUntilTxTun(theirControl)
+
+	measured := false
+	for i := 0; i < 60 && !measured; i++ {
+		myControl.InjectTunPacket(BuildTunUDPPacket(theirVpnIpNet[0].Addr(), 80, myVpnIpNet[0].Addr(), 80, []byte("out")))
+		r.RouteForAllUntilTxTun(theirControl)
+		theirControl.InjectTunPacket(BuildTunUDPPacket(myVpnIpNet[0].Addr(), 80, theirVpnIpNet[0].Addr(), 80, []byte("back")))
+		r.RouteForAllUntilTxTun(myControl)
+		time.Sleep(200 * time.Millisecond)
+
+		if hi := myControl.GetHostInfoByVpnAddr(theirVpnIpNet[0].Addr(), false); hi != nil {
+			for _, p := range hi.Paths {
+				if !p.Via.IsValid() && p.HaveRtt {
+					measured = true
+				}
+			}
+		}
+	}
+	require.True(t, measured, "the only path has to get a measurement")
+
+	hi := myControl.GetHostInfoByVpnAddr(theirVpnIpNet[0].Addr(), false)
+	require.NotNil(t, hi)
+	assert.False(t, hi.PinnedRelay.IsValid(), "measuring the only path pins nothing")
+	require.Len(t, hi.Paths, 1)
+	assert.False(t, hi.Paths[0].Via.IsValid())
+	assert.True(t, hi.Paths[0].Current)
+
+	myControl.Stop()
+	theirControl.Stop()
+}
