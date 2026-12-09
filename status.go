@@ -140,6 +140,24 @@ type statusPeer struct {
 	// relay with carrying one.
 	ForwardingFor []netip.Addr `json:"forwardingFor,omitempty"`
 	Messages      uint64       `json:"messages"`
+	// RttMs and LossPct describe the current path. Pointers, so that "never
+	// measured" is told apart from a real 0.
+	RttMs   *float64     `json:"rttMs,omitempty"`
+	LossPct *float64     `json:"lossPct,omitempty"`
+	Paths   []statusPath `json:"paths,omitempty"`
+}
+
+// statusPath is one way to reach a peer. Chain and Uplink stay empty until
+// blocks 4 and 5 add a second relay hop and an uplink to pathKey; they are
+// declared now so readers of status.json do not have to change their parsing
+// three times.
+type statusPath struct {
+	Via     string  `json:"via"` // "direct" or the relay address
+	Chain   string  `json:"chain,omitempty"`
+	Uplink  uint32  `json:"uplink,omitempty"`
+	RttMs   float64 `json:"rttMs,omitempty"`
+	LossPct float64 `json:"lossPct"`
+	AgeS    int     `json:"ageS"`
 }
 
 type statusReport struct {
@@ -173,6 +191,31 @@ func describePeerPath(h ControlHostInfo) string {
 		return "relay " + h.CurrentRelaysToMe[0].String()
 	}
 	return "unknown"
+}
+
+// statusPathsOf converts a peer's path numbers and picks out those of the
+// current path. A current path whose rounds were all lost has a loss figure
+// but no RTT.
+func statusPathsOf(h ControlHostInfo) (rtt, loss *float64, paths []statusPath) {
+	for _, ps := range h.Paths {
+		sp := statusPath{Via: "direct", LossPct: ps.LossPct, AgeS: ps.AgeS}
+		if ps.Via.IsValid() {
+			sp.Via = ps.Via.String()
+		}
+		if ps.HaveRtt {
+			sp.RttMs = ps.RttMs
+		}
+		paths = append(paths, sp)
+		if ps.Current {
+			l := ps.LossPct
+			loss = &l
+			if ps.HaveRtt {
+				r := ps.RttMs
+				rtt = &r
+			}
+		}
+	}
+	return rtt, loss, paths
 }
 
 func (s *statusServer) report() statusReport {
@@ -209,6 +252,7 @@ func buildStatusReport(hosts []ControlHostInfo, version, uptime string, amRelay,
 		if h.PinnedRelay.IsValid() {
 			p.PinnedRelay = h.PinnedRelay.String()
 		}
+		p.RttMs, p.LossPct, p.Paths = statusPathsOf(h)
 		rep.Peers = append(rep.Peers, p)
 		rep.Counts.Peers++
 		if p.PinnedRelay != "" {
@@ -240,7 +284,7 @@ func writeStatusJSON(w http.ResponseWriter, rep statusReport) error {
 	return enc.Encode(rep)
 }
 
-var statusTmpl = template.Must(template.New("status").Parse(`<!doctype html>
+var statusTmpl = template.Must(template.New("status").Funcs(template.FuncMap{"deref": func(p *float64) float64 { return *p }}).Parse(`<!doctype html>
 <meta charset="utf-8"><title>nebula status</title>
 <style>
 body{font:14px/1.4 system-ui,sans-serif;margin:2rem;color:#222}
@@ -252,10 +296,12 @@ th{background:#f4f4f4}td.n{text-align:right;font-variant-numeric:tabular-nums}
 <p>uptime {{.Uptime}}{{if .AmLighthouse}} · lighthouse{{end}}{{if .AmRelay}} · relay{{end}}<br>
 peers {{.Counts.Peers}} · direct {{.Counts.Direct}} · relayed {{.Counts.Relayed}} ·
 pinned {{.Counts.Pinned}} · relaying for {{.Counts.RelaysThroughMe}}</p>
-<table><tr><th>peer<th>path<th>remote<th>relays to me<th>relaying through me<th>messages</tr>
+<table><tr><th>peer<th>path<th>rtt ms<th>loss %<th>remote<th>relays to me<th>relaying through me<th>messages</tr>
 {{range .Peers}}<tr>
 <td>{{range .VpnAddrs}}{{.}} {{end}}
 <td class="{{if eq .Path "direct"}}d{{else}}r{{end}}">{{.Path}}
+<td class="n">{{if .RttMs}}{{printf "%.1f" (deref .RttMs)}}{{end}}
+<td class="n">{{if .LossPct}}{{printf "%.1f" (deref .LossPct)}}{{end}}
 <td>{{.Remote}}
 <td>{{range .RelaysToMe}}{{.}} {{end}}
 <td>{{range .ForwardingFor}}{{.}} {{end}}

@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math"
 	"net/netip"
 	"os"
 	"os/signal"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/header"
@@ -78,6 +80,21 @@ type ControlHostInfo struct {
 	// Without it the only way to ask which path a peer is on is to grep the log
 	// for the last decision, which is no way to answer a question.
 	PinnedRelay netip.Addr `json:"pinnedRelay"`
+	// Paths is what path probing has learned about each way to reach this
+	// peer. Without it the numbers behind a path decision are visible only in
+	// the debug log, and nobody can check a decision against them.
+	Paths []ControlPathStat `json:"paths"`
+}
+
+// ControlPathStat is what path probing has learned about one way to
+// reach a peer.
+type ControlPathStat struct {
+	Via     netip.Addr `json:"via"` // invalid means the direct path
+	Current bool       `json:"current"`
+	RttMs   float64    `json:"rttMs"`
+	HaveRtt bool       `json:"haveRtt"`
+	LossPct float64    `json:"lossPct"`
+	AgeS    int        `json:"ageS"`
 }
 
 // Start actually runs nebula, this is a nonblocking call.
@@ -401,6 +418,7 @@ func copyHostInfo(h *HostInfo, preferredRanges []netip.Prefix) ControlHostInfo {
 		ForwardingFor:          h.relayState.CopyForwardingPeers(),
 		CurrentRemote:          h.GetRemote(),
 		PinnedRelay:            h.PinnedRelay(),
+		Paths:                  controlPathStats(h, time.Now()),
 	}
 
 	for i, a := range h.vpnAddrs {
@@ -416,6 +434,34 @@ func copyHostInfo(h *HostInfo, preferredRanges []netip.Prefix) ControlHostInfo {
 	}
 
 	return chi
+}
+
+// roundTenth rounds to one decimal place, which is as fine as a ping time or a
+// loss ratio over ten rounds can claim to be.
+func roundTenth(x float64) float64 {
+	return math.Round(x*10) / 10
+}
+
+// controlPathStats turns the path snapshots into the outward form and marks
+// the path traffic currently takes.
+func controlPathStats(h *HostInfo, now time.Time) []ControlPathStat {
+	snaps := h.pathSnapshots(now)
+	if len(snaps) == 0 {
+		return nil
+	}
+	cur, haveCur := h.currentPathKey()
+	out := make([]ControlPathStat, 0, len(snaps))
+	for _, sn := range snaps {
+		out = append(out, ControlPathStat{
+			Via:     sn.key.relay,
+			Current: haveCur && sn.key == cur,
+			RttMs:   roundTenth(float64(sn.typical) / float64(time.Millisecond)),
+			HaveRtt: sn.haveTypical,
+			LossPct: roundTenth(sn.loss * 100),
+			AgeS:    int(sn.age / time.Second),
+		})
+	}
+	return out
 }
 
 func listHostMapHosts(hl controlHostLister) []ControlHostInfo {

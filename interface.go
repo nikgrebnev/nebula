@@ -638,6 +638,7 @@ func (f *Interface) emitStats(ctx context.Context, i time.Duration) {
 		f.firewall.EmitStats()
 		f.handshakeManager.EmitStats()
 		udpStats()
+		f.hostMap.emitPathStats()
 
 		certState := f.pki.getCertState()
 		defaultCrt := certState.GetDefaultCertificate()

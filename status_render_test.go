@@ -19,7 +19,8 @@ func sampleReport() statusReport {
 	remote := netip.MustParseAddrPort("192.0.2.5:4242")
 	return buildStatusReport([]ControlHostInfo{
 		{VpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.11")},
-			CurrentRemote: remote, PinnedRelay: pin, MessageCounter: 7},
+			CurrentRemote: remote, PinnedRelay: pin, MessageCounter: 7,
+			Paths: []ControlPathStat{{Via: pin, Current: true, HaveRtt: true, RttMs: 12.3, LossPct: 10}}},
 		{VpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.13")},
 			CurrentRelaysToMe: []netip.Addr{relay}},
 	}, "1.11.1-test", "5m0s", true, false)
@@ -55,6 +56,9 @@ func Test_StatusHTML_RendersTheSameReport(t *testing.T) {
 	assert.Contains(t, body, "10.0.0.11")
 	assert.Contains(t, body, "relay 10.0.0.2 (measured)")
 	assert.Contains(t, body, "relaying for")
+	assert.Contains(t, body, "12.3")
+	assert.Contains(t, body, "rtt ms")
+	assert.Contains(t, body, "loss %")
 	assert.False(t, strings.Contains(body, "{{"), "body must not contain unrendered template fields")
 }
 

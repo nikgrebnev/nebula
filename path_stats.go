@@ -5,6 +5,8 @@ import (
 	"net/netip"
 	"slices"
 	"time"
+
+	"github.com/rcrowley/go-metrics"
 )
 
 // pathKey names one path to a peer. The zero value is the direct path.
@@ -111,4 +113,101 @@ func (i *HostInfo) pathTypical(k pathKey) (time.Duration, bool) {
 	i.probeMu.Lock()
 	defer i.probeMu.Unlock()
 	return i.pathStats[k].typical()
+}
+
+// pathSnapshot is a copy of one path's numbers, taken under probeMu so
+// that the status server, metrics and the link report never hold the
+// lock while they format or send.
+type pathSnapshot struct {
+	key         pathKey
+	typical     time.Duration
+	haveTypical bool
+	loss        float64
+	age         time.Duration
+}
+
+// pathSnapshots copies every remembered path. The direct path comes first and
+// relays follow by address, so that status.json does not reorder itself
+// between two requests.
+func (i *HostInfo) pathSnapshots(now time.Time) []pathSnapshot {
+	i.probeMu.Lock()
+	out := make([]pathSnapshot, 0, len(i.pathStats))
+	for k, s := range i.pathStats {
+		snap := pathSnapshot{key: k, loss: s.lossRatio(), age: max(now.Sub(s.lastAt), 0)}
+		snap.typical, snap.haveTypical = s.typical()
+		out = append(out, snap)
+	}
+	i.probeMu.Unlock()
+	if len(out) == 0 {
+		return nil
+	}
+	slices.SortFunc(out, func(a, b pathSnapshot) int {
+		// The zero Addr sorts before any valid one, which puts direct first.
+		return a.key.relay.Compare(b.key.relay)
+	})
+	return out
+}
+
+// currentPathKey names the path traffic takes right now, in the same order
+// describePeerPath and the send path use. It needs no probeMu: everything it
+// reads is atomic or under the relay state's own lock.
+func (i *HostInfo) currentPathKey() (pathKey, bool) {
+	if pin := i.PinnedRelay(); pin.IsValid() {
+		return pathKey{relay: pin}, true
+	}
+	if i.GetRemote().IsValid() {
+		return pathKey{}, true
+	}
+	if ips := i.relayState.CopyRelayIps(); len(ips) > 0 {
+		return pathKey{relay: ips[0]}, true
+	}
+	return pathKey{}, false
+}
+
+// lossyPathRatio is where a path starts to count as lossy for
+// path.peers_lossy (README Р6: 5 %).
+const lossyPathRatio = 0.05
+
+// countPathPeers counts the peers whose current path has been measured, and
+// of those the ones whose current path is lossy. A peer with no current path
+// is counted nowhere, and numbers for a path traffic does not use say nothing
+// about the peer.
+func countPathPeers(hosts []*HostInfo) (measured, lossy int) {
+	for _, h := range hosts {
+		k, ok := h.currentPathKey()
+		if !ok {
+			continue
+		}
+		h.probeMu.Lock()
+		s, have := h.pathStats[k]
+		h.probeMu.Unlock()
+		if !have {
+			continue
+		}
+		measured++
+		if s.lossRatio() >= lossyPathRatio {
+			lossy++
+		}
+	}
+	return measured, lossy
+}
+
+// emitPathStats publishes the two summary gauges. The hosts are collected
+// under the hostmap lock and counted after it is released, so counting never
+// holds the whole swarm still.
+func (hm *HostMap) emitPathStats() {
+	hm.RLock()
+	seen := make(map[*HostInfo]struct{}, len(hm.Hosts))
+	hosts := make([]*HostInfo, 0, len(hm.Hosts))
+	for _, h := range hm.Hosts {
+		if _, dup := seen[h]; !dup {
+			seen[h] = struct{}{}
+			hosts = append(hosts, h)
+		}
+	}
+	hm.RUnlock()
+
+	measured, lossy := countPathPeers(hosts)
+	metrics.GetOrRegisterGauge("path.peers_measured", nil).Update(int64(measured))
+	metrics.GetOrRegisterGauge("path.peers_lossy", nil).Update(int64(lossy))
 }

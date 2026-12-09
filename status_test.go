@@ -2,6 +2,7 @@ package nebula
 
 import (
 	"encoding/json"
+	"net/http/httptest"
 	"net/netip"
 	"testing"
 
@@ -84,4 +85,43 @@ func Test_RelayState_ForwardingIsNotTheSameAsUsingARelay(t *testing.T) {
 	assert.Len(t, fwd, 2, "only forwarded peers count as traffic this host carries")
 	assert.NotContains(t, fwd, toMe, "being the far end of a relay is not carrying it")
 	assert.Len(t, rs.CopyRelayForIps(), 3, "the mixed list still holds all three")
+}
+
+func Test_StatusReport_CarriesPathNumbers(t *testing.T) {
+	relay := netip.MustParseAddr("10.0.0.9")
+	hosts := []ControlHostInfo{{
+		VpnAddrs:          []netip.Addr{netip.MustParseAddr("10.0.0.11")},
+		CurrentRelaysToMe: []netip.Addr{relay},
+		Paths: []ControlPathStat{
+			{HaveRtt: true, RttMs: 3.1},
+			{Via: relay, Current: true, HaveRtt: true, RttMs: 12.3, LossPct: 10, AgeS: 4},
+		},
+	}, {
+		VpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.12")},
+		Paths:    []ControlPathStat{{Current: true, LossPct: 100}},
+	}}
+	rep := buildStatusReport(hosts, "v", "1s", false, false)
+
+	p := rep.Peers[0]
+	require.NotNil(t, p.RttMs)
+	require.NotNil(t, p.LossPct)
+	assert.Equal(t, 12.3, *p.RttMs)
+	assert.Equal(t, 10.0, *p.LossPct)
+	require.Len(t, p.Paths, 2)
+	assert.Equal(t, "direct", p.Paths[0].Via)
+	assert.Equal(t, "10.0.0.9", p.Paths[1].Via)
+
+	assert.Nil(t, rep.Peers[1].RttMs, "all rounds lost: loss but no rtt")
+	require.NotNil(t, rep.Peers[1].LossPct)
+	assert.Equal(t, 100.0, *rep.Peers[1].LossPct)
+}
+
+func Test_StatusReport_UnmeasuredPeerHasNoRtt(t *testing.T) {
+	rep := buildStatusReport([]ControlHostInfo{{VpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.11")}}}, "v", "1s", false, false)
+	w := httptest.NewRecorder()
+	require.NoError(t, writeStatusJSON(w, rep))
+	body := w.Body.String()
+	for _, k := range []string{"rttMs", "lossPct", "paths"} {
+		assert.NotContains(t, body, `"`+k+`"`)
+	}
 }
