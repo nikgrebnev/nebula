@@ -3,6 +3,7 @@ package nebula
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/netip"
@@ -29,6 +30,14 @@ type relayManager struct {
 	// useChains lets this node, as an endpoint, ask for a chain when no
 	// direct path and no single relay answers (README Р18).
 	useChains atomic.Bool
+	// chainLog limits the refusals of chain requests in the log: a retrying
+	// endpoint would otherwise write one line per attempt.
+	chainLog chainLogLimiter
+	// sendControl and startHandshake are nil in production and default to the
+	// Interface methods. Unit tests set them to see what a handler would send
+	// without a live tunnel under it.
+	sendControl    func(f *Interface, hi *HostInfo, msg []byte)
+	startHandshake func(f *Interface, addr netip.Addr)
 }
 
 func NewRelayManager(ctx context.Context, l *slog.Logger, hostmap *HostMap, c *config.C) *relayManager {
@@ -167,32 +176,9 @@ func (rm *relayManager) requestRelay(f *Interface, hl *slog.Logger, level slog.L
 		}
 	}
 
-	m := NebulaControl{
-		Type:                NebulaControl_CreateRelayRequest,
-		InitiatorRelayIndex: idx,
-	}
-
-	switch relayHostInfo.GetCert().Certificate.Version() {
-	case cert.Version1:
-		if !f.myVpnAddrs[0].Is4() {
-			hl.Error("can not establish v1 relay with a v6 network because the relay is not running a current nebula version")
-			return
-		}
-
-		if !vpnIp.Is4() {
-			hl.Error("can not establish v1 relay with a v6 remote network because the relay is not running a current nebula version")
-			return
-		}
-
-		b := f.myVpnAddrs[0].As4()
-		m.OldRelayFromAddr = binary.BigEndian.Uint32(b[:])
-		b = vpnIp.As4()
-		m.OldRelayToAddr = binary.BigEndian.Uint32(b[:])
-	case cert.Version2:
-		m.RelayFromAddr = netAddrToProtoAddr(f.myVpnAddrs[0])
-		m.RelayToAddr = netAddrToProtoAddr(vpnIp)
-	default:
-		hl.Error("Unknown certificate version found while creating relay")
+	m, err := buildRelayRequest(relayHostInfo.GetCert().Certificate.Version(), idx, f.myVpnAddrs[0], vpnIp)
+	if err != nil {
+		hl.Error("Failed to build the CreateRelayRequest", "relay", relay.String(), "error", err)
 		return
 	}
 
@@ -208,6 +194,51 @@ func (rm *relayManager) requestRelay(f *Interface, hl *slog.Logger, level slog.L
 			"relay", relay,
 		)
 	}
+}
+
+// buildRelayRequest makes a CreateRelayRequest in the address form the peer
+// understands: v1 carries IPv4 addresses in the Old* fields, v2 carries Addr
+// messages. The one switch lives here so a request built for a chain is the
+// same message as one built for a plain relay.
+func buildRelayRequest(v cert.Version, idx uint32, from, to netip.Addr) (NebulaControl, error) {
+	m := NebulaControl{
+		Type:                NebulaControl_CreateRelayRequest,
+		InitiatorRelayIndex: idx,
+	}
+	switch v {
+	case cert.Version1:
+		if !from.Is4() || !to.Is4() {
+			return m, fmt.Errorf("can not establish a v1 relay between %s and %s: the relay is not running a current nebula version", from, to)
+		}
+		b := from.As4()
+		m.OldRelayFromAddr = binary.BigEndian.Uint32(b[:])
+		b = to.As4()
+		m.OldRelayToAddr = binary.BigEndian.Uint32(b[:])
+	case cert.Version2:
+		m.RelayFromAddr = netAddrToProtoAddr(from)
+		m.RelayToAddr = netAddrToProtoAddr(to)
+	default:
+		return m, errors.New("unknown certificate version found while creating relay")
+	}
+	return m, nil
+}
+
+// sendToHost sends a control message through the seam, or the real tunnel.
+func (rm *relayManager) sendToHost(f *Interface, hi *HostInfo, msg []byte) {
+	if rm.sendControl != nil {
+		rm.sendControl(f, hi, msg)
+		return
+	}
+	f.SendMessageToHostInfo(header.Control, 0, hi, msg, make([]byte, 12), make([]byte, mtu))
+}
+
+// handshakeWith starts a tunnel to addr through the seam, or for real.
+func (rm *relayManager) handshakeWith(f *Interface, addr netip.Addr) {
+	if rm.startHandshake != nil {
+		rm.startHandshake(f, addr)
+		return
+	}
+	f.Handshake(addr)
 }
 
 func (rm *relayManager) StartRelays(f *Interface, vpnIp netip.Addr, hh *HandshakeHostInfo, stage0 []byte) {
@@ -479,48 +510,65 @@ func (rm *relayManager) handleCreateRelayResponse(v cert.Version, h *HostInfo, f
 		// to respond to complete the connection.
 	case PeerRequested, Disestablished, Established:
 		peerHostInfo.relayState.UpdateRelayForByIdxState(peerRelay.LocalIndex, Established)
-		resp := NebulaControl{
-			Type:                NebulaControl_CreateRelayResponse,
-			ResponderRelayIndex: peerRelay.LocalIndex,
-			InitiatorRelayIndex: peerRelay.RemoteIndex,
-		}
+		rm.sendRelayResponse(v, f, peerHostInfo, peerRelay, m)
+	}
+}
 
-		peer := peerHostInfo.vpnAddrs[0]
-		if v == cert.Version1 {
-			if !peer.Is4() {
-				rm.l.Error("Refusing to CreateRelayResponse for a v1 relay with an ipv6 address",
-					"relayFrom", peer,
-					"relayTo", relayTo,
-					"initiatorRelayIndex", resp.InitiatorRelayIndex,
-					"responderRelayIndex", resp.ResponderRelayIndex,
-					"vpnAddrs", peerHostInfo.vpnAddrs,
-				)
-				return
-			}
-
-			b := peer.As4()
-			resp.OldRelayFromAddr = binary.BigEndian.Uint32(b[:])
-			b = relayTo.As4()
-			resp.OldRelayToAddr = binary.BigEndian.Uint32(b[:])
-		} else {
-			resp.RelayFromAddr = netAddrToProtoAddr(peer)
-			resp.RelayToAddr = m.RelayToAddr
-		}
-
-		msg, err := resp.Marshal()
-		if err != nil {
-			rm.l.Error("relayManager Failed to marshal Control CreateRelayResponse message to create relay", "error", err)
+// sendRelayResponse tells the other half's peer that the relay it asked for
+// is up.
+func (rm *relayManager) sendRelayResponse(v cert.Version, f *Interface, peerHostInfo *HostInfo, peerRelay *Relay, m *NebulaControl) {
+	resp := NebulaControl{
+		Type:                NebulaControl_CreateRelayResponse,
+		ResponderRelayIndex: peerRelay.LocalIndex,
+		InitiatorRelayIndex: peerRelay.RemoteIndex,
+	}
+	from, to := responseAddrs(peerHostInfo, peerRelay, m)
+	if v == cert.Version1 {
+		if !from.Is4() || !to.Is4() {
+			rm.l.Error("Refusing to CreateRelayResponse for a v1 relay with an ipv6 address",
+				"relayFrom", from,
+				"relayTo", to,
+				"initiatorRelayIndex", resp.InitiatorRelayIndex,
+				"responderRelayIndex", resp.ResponderRelayIndex,
+				"vpnAddrs", peerHostInfo.vpnAddrs,
+			)
 			return
 		}
-		f.SendMessageToHostInfo(header.Control, 0, peerHostInfo, msg, make([]byte, 12), make([]byte, mtu))
-		rm.l.Info("send CreateRelayResponse",
-			"relayFrom", peer,
-			"relayTo", relayTo,
-			"initiatorRelayIndex", resp.InitiatorRelayIndex,
-			"responderRelayIndex", resp.ResponderRelayIndex,
-			"vpnAddrs", peerHostInfo.vpnAddrs,
-		)
+		b := from.As4()
+		resp.OldRelayFromAddr = binary.BigEndian.Uint32(b[:])
+		b = to.As4()
+		resp.OldRelayToAddr = binary.BigEndian.Uint32(b[:])
+	} else {
+		resp.RelayFromAddr = netAddrToProtoAddr(from)
+		resp.RelayToAddr = netAddrToProtoAddr(to)
 	}
+
+	msg, err := resp.Marshal()
+	if err != nil {
+		rm.l.Error("relayManager Failed to marshal Control CreateRelayResponse message to create relay", "error", err)
+		return
+	}
+	rm.sendToHost(f, peerHostInfo, msg)
+	rm.l.Info("send CreateRelayResponse",
+		"relayFrom", from,
+		"relayTo", to,
+		"initiatorRelayIndex", resp.InitiatorRelayIndex,
+		"responderRelayIndex", resp.ResponderRelayIndex,
+		"vpnAddrs", peerHostInfo.vpnAddrs,
+	)
+}
+
+// responseAddrs picks the addresses the response to the half's peer carries.
+// For a plain relay that is the peer itself and the target named by the
+// response just received. A chain half's peer is the endpoint that asked for
+// (From, To), and the response just received comes from the next relay, which
+// does not know the endpoints under those names, so the chain key is the only
+// source that is right on both ends.
+func responseAddrs(peerHI *HostInfo, half *Relay, m *NebulaControl) (from, to netip.Addr) {
+	if half.InChain() {
+		return half.Chain.from, half.Chain.to
+	}
+	return peerHI.vpnAddrs[0], protoAddrToNetAddr(m.RelayToAddr)
 }
 
 func (rm *relayManager) handleCreateRelayRequest(v cert.Version, h *HostInfo, f *Interface, m *NebulaControl) {
@@ -632,6 +680,10 @@ func (rm *relayManager) handleCreateRelayRequest(v cert.Version, h *HostInfo, f 
 	} else {
 		// the target is not me. Create a relay to the target, from me.
 		if !rm.GetAmRelay() {
+			return
+		}
+		if m.ChainNext != nil {
+			rm.handleChainRequest(v, h, f, m, from, target)
 			return
 		}
 		peer := rm.hostmap.QueryVpnAddr(target)
