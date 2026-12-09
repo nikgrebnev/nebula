@@ -1128,6 +1128,14 @@ func (lhh *LightHouseHandler) resetMeta() *NebulaMeta {
 	// let the next Unmarshal append into that shared array and overwrite the
 	// roster every other handler is sending.
 	details.Roster = nil
+	// Links is trimmed: Unmarshal appends a fresh &LinkEntry{} for every
+	// element, so the old pointers left in the capacity are never reused.
+	details.Links = details.Links[:0]
+	details.Seq = 0
+	// Origin is set to nil, not zeroed: Unmarshal would write the next
+	// address into the same *Addr, and a previous handler may still hold it.
+	details.Origin = nil
+	details.Flags = 0
 	lhh.meta.Details = details
 
 	return lhh.meta
@@ -1171,6 +1179,10 @@ func (lhh *LightHouseHandler) HandleRequest(rAddr netip.AddrPort, fromVpnAddrs [
 
 	case NebulaMeta_HostUpdateNotificationAck:
 		lhh.handleHostUpdateNotificationAck(n, fromVpnAddrs)
+
+	case NebulaMeta_LinkReport, NebulaMeta_MapPush, NebulaMeta_LinkReportForward:
+		// Handled from phases 042, 043 and 049; until then they are counted
+		// and dropped, as an unknown type is.
 	}
 }
 

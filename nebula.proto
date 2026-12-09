@@ -16,6 +16,10 @@ message NebulaMeta {
     PathCheck = 8;
     PathCheckReply = 9;
     HostUpdateNotificationAck = 10;
+    LinkReport = 11;
+    // MapPush: a lighthouse hands one map row to a node (README Р13).
+    MapPush = 12;
+    LinkReportForward = 13;
   }
 
   MessageType Type = 1;
@@ -28,6 +32,19 @@ message NebulaMetaDetails {
 
   repeated uint32 OldRelayVpnAddrs = 5 [deprecated = true];
   repeated Addr RelayVpnAddrs = 7;
+
+  // Links: measured paths of one map row. Sent by a node in LinkReport, by a
+  // lighthouse in LinkReportForward and MapPush.
+  repeated LinkEntry Links = 8;
+  // Seq: row version, grows with every report of the same origin.
+  uint64 Seq = 9;
+  // Origin: whose map row this is. Unset in LinkReport (the sender's own);
+  // set in LinkReportForward and MapPush, where the row belongs to someone else.
+  Addr Origin = 10;
+  // 11 free: nodes compute their own detours from the map (README Р13).
+  // 12, 13: ObservedV4, ObservedV6 (block 5, README Р8).
+  // Flags: bit 0 — origin is am_relay, bit 1 — origin can be a chain hop.
+  uint32 Flags = 14;
 
   // 8-14: link map (plan-mesh block 3, README Р8).
   // Roster: every lighthouse the sender knows, sent by a lighthouse in
@@ -92,4 +109,15 @@ message LighthouseEntry {
   Addr Vpn = 1;
   repeated V4AddrPort V4AddrPorts = 2;
   repeated V6AddrPort V6AddrPorts = 3;
+}
+
+// LinkEntry is one measured path from the reporting node to Peer.
+message LinkEntry {
+  Addr Peer = 1;
+  Addr Via = 2;        // unset: direct path
+  Addr ChainNext = 3;  // second hop of a chain (block 4)
+  uint32 RttUs = 4;
+  uint32 LossPermille = 5;
+  uint32 AgeS = 6;
+  uint32 Uplink = 7;   // local uplink index (block 5), 0 = default
 }
