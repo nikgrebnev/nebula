@@ -150,12 +150,10 @@ func Test_RosterCache_FailedWriteCleansUp(t *testing.T) {
 }
 
 func Test_RosterCache_Atomic(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root ignores directory permissions")
-	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "l.json")
 	lh, _ := cacheNode(t, path, "lh", rosL1)
+	t.Cleanup(func() { createRosterTemp = os.CreateTemp })
 	t0 := time.Now()
 	from := netip.MustParseAddr(rosL1)
 	lh.acceptRoster(from, []rosterRecord{rec(rosL1, "203.0.113.2:4242")}, t0)
@@ -163,7 +161,8 @@ func Test_RosterCache_Atomic(t *testing.T) {
 	before, err := os.ReadFile(path)
 	require.NoError(t, err)
 
-	require.NoError(t, os.Chmod(dir, 0500))
+	// Not a chmod: root, as in the test container, ignores it.
+	createRosterTemp = func(string, string) (*os.File, error) { return nil, os.ErrPermission }
 	lh.acceptRoster(from, []rosterRecord{rec(rosL1, "203.0.113.9:4242")}, t0)
 	lh.rosterTick(t0.Add(time.Second))
 	after, err := os.ReadFile(path)
@@ -171,7 +170,7 @@ func Test_RosterCache_Atomic(t *testing.T) {
 	assert.Equal(t, before, after)
 	noTmp(t, dir)
 
-	require.NoError(t, os.Chmod(dir, 0700))
+	createRosterTemp = os.CreateTemp
 	lh.rosterTick(t0.Add(70 * time.Second))
 	after, err = os.ReadFile(path)
 	require.NoError(t, err)

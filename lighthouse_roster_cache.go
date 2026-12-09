@@ -117,10 +117,14 @@ func (lh *LightHouse) flushRosterCache(now time.Time) {
 	}
 }
 
+// createRosterTemp is a variable so a test can make the directory unwritable
+// even when it runs as root, which ignores directory permissions.
+var createRosterTemp = os.CreateTemp
+
 // writeRosterCache replaces the file atomically: a crash or a full disk
 // leaves the old file in place, never half of a new one.
 func writeRosterCache(path string, data []byte) (err error) {
-	f, err := os.CreateTemp(filepath.Dir(path), ".lighthouses-*.tmp")
+	f, err := createRosterTemp(filepath.Dir(path), ".lighthouses-*.tmp")
 	if err != nil {
 		return err
 	}

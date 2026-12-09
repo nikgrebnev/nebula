@@ -127,8 +127,7 @@ func NewLightHouseFromConfig(ctx context.Context, l *slog.Logger, c *config.C, c
 		return localAddrs(h.l, al)
 	}
 
-	lighthouses := make([]netip.Addr, 0)
-	h.lighthouses.Store(&lighthouses)
+	h.applyEffectiveLighthouses(false)
 	staticList := make(map[netip.Addr]struct{})
 	h.staticList.Store(&staticList)
 

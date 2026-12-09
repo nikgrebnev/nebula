@@ -473,7 +473,7 @@ func (lh *LightHouse) reloadRosterGroup(group string, initial bool) {
 		lh.clearRosterAddrs(vpn)
 	}
 	if len(forgotten) > 0 {
-		lh.applyEffectiveLighthouses()
+		lh.applyEffectiveLighthouses(false)
 	}
 	if !initial && group != old {
 		lh.l.Info("lighthouse.roster_group has changed", "group", group, "forgotten", len(forgotten))
@@ -483,40 +483,18 @@ func (lh *LightHouse) reloadRosterGroup(group string, initial bool) {
 // applyEffectiveLighthouses is the only writer of lh.lighthouses: the
 // lighthouses of the config in config order, then the verified ones learned
 // from rosters by ascending address. It reports whether the list changed.
-func (lh *LightHouse) applyEffectiveLighthouses() bool {
-	r := lh.roster
-	if r == nil { // a LightHouse built by hand in a test
-		return lh.storeEffective(nil)
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return lh.applyEffectiveLocked()
-}
-
-// applyEffectiveLocked needs roster.mu. Storing under it keeps two callers
-// from publishing their lists in the opposite order of computing them.
-func (lh *LightHouse) applyEffectiveLocked() bool {
-	var cfg []netip.Addr
-	if p := lh.configLighthouses.Load(); p != nil {
-		cfg = *p
-	}
-	var learned []netip.Addr
-	for vpn, e := range lh.roster.entries {
-		if e.state == rosterActive && !slices.Contains(cfg, vpn) {
-			learned = append(learned, vpn)
+// held says the caller already owns roster.mu; storing under it keeps two
+// callers from publishing their lists in the opposite order of computing them.
+func (lh *LightHouse) applyEffectiveLighthouses(held bool) bool {
+	var list []netip.Addr
+	if r := lh.roster; r == nil { // a LightHouse built by hand in a test
+		list = lh.configList()
+	} else {
+		if !held {
+			r.mu.Lock()
+			defer r.mu.Unlock()
 		}
-	}
-	slices.SortFunc(learned, func(a, b netip.Addr) int { return a.Compare(b) })
-	return lh.storeEffective(append(slices.Clone(cfg), learned...))
-}
-
-func (lh *LightHouse) storeEffective(list []netip.Addr) bool {
-	if list == nil {
-		if p := lh.configLighthouses.Load(); p != nil {
-			list = slices.Clone(*p)
-		} else {
-			list = []netip.Addr{}
-		}
+		list = lh.effectiveListLocked()
 	}
 	var old []netip.Addr
 	if p := lh.lighthouses.Load(); p != nil {
@@ -526,12 +504,33 @@ func (lh *LightHouse) storeEffective(list []netip.Addr) bool {
 	return !slices.Equal(old, list)
 }
 
+// configList is a copy of the lighthouses named in the config.
+func (lh *LightHouse) configList() []netip.Addr {
+	if p := lh.configLighthouses.Load(); p != nil {
+		return slices.Clone(*p)
+	}
+	return []netip.Addr{}
+}
+
+// effectiveListLocked needs roster.mu: config lighthouses, then learned ones.
+func (lh *LightHouse) effectiveListLocked() []netip.Addr {
+	cfg := lh.configList()
+	var learned []netip.Addr
+	for vpn, e := range lh.roster.entries {
+		if e.state == rosterActive && !slices.Contains(cfg, vpn) {
+			learned = append(learned, vpn)
+		}
+	}
+	slices.SortFunc(learned, func(a, b netip.Addr) int { return a.Compare(b) })
+	return append(cfg, learned...)
+}
+
 // reloadRosterSources runs after lighthouse.hosts changed: an entry now in
 // the config is trusted as such, one that left it must prove itself again.
 func (lh *LightHouse) reloadRosterSources(cfg []netip.Addr) {
 	r := lh.roster
 	if r == nil {
-		lh.applyEffectiveLighthouses()
+		lh.applyEffectiveLighthouses(false)
 		return
 	}
 	r.applyMu.Lock()
@@ -547,7 +546,7 @@ func (lh *LightHouse) reloadRosterSources(cfg []netip.Addr) {
 		}
 	}
 	r.dirty = true
-	lh.applyEffectiveLocked()
+	lh.applyEffectiveLighthouses(true)
 	r.mu.Unlock()
 	lh.writeRosterUnions()
 }
@@ -655,7 +654,7 @@ func (lh *LightHouse) sweepRoster(now time.Time) bool {
 	forgotten := r.forgetExpired(now)
 	changed := false
 	if len(forgotten) > 0 {
-		changed = lh.applyEffectiveLocked()
+		changed = lh.applyEffectiveLighthouses(true)
 	}
 	r.dropGoneSenders(lh.GetLighthouses())
 	r.mu.Unlock()
@@ -778,7 +777,7 @@ func (lh *LightHouse) finishRosterTick(verdicts []rosterVerdict, group string) {
 	}
 	changed := false
 	if len(promoted) > 0 {
-		changed = lh.applyEffectiveLocked()
+		changed = lh.applyEffectiveLighthouses(true)
 	}
 	r.mu.Unlock()
 
