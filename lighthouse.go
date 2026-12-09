@@ -95,7 +95,12 @@ type LightHouse struct {
 	// NewLightHouseFromConfig (am_lighthouse never changes on reload), so it
 	// is read without the LightHouse lock.
 	linkMap *linkMap
-	l       *slog.Logger
+
+	// syncWith is lighthouse.sync_with: the lighthouses this one swaps link
+	// reports with (plan-mesh Р11). Empty on a node.
+	syncWith atomic.Pointer[[]netip.Addr]
+
+	l *slog.Logger
 }
 
 // NewLightHouseFromConfig will build a Lighthouse struct from the values provided in the config object
@@ -136,6 +141,7 @@ func NewLightHouseFromConfig(ctx context.Context, l *slog.Logger, c *config.C, c
 	if amLighthouse {
 		h.linkMap = newLinkMap()
 	}
+	h.syncWith.Store(&[]netip.Addr{})
 
 	h.applyEffectiveLighthouses(false)
 	staticList := make(map[netip.Addr]struct{})
@@ -393,6 +399,12 @@ func (lh *LightHouse) reload(c *config.C, initial bool) error {
 			}
 		}
 		lh.relaysForMe.Store(&relaysForMe)
+	}
+
+	if initial || c.HasChanged("lighthouse.sync_with") {
+		if err := lh.reloadSyncWith(c, initial); err != nil {
+			return err
+		}
 	}
 
 	// Last, so a bad roster cannot keep the keys above from being applied.
@@ -1191,11 +1203,17 @@ func (lhh *LightHouseHandler) HandleRequest(rAddr netip.AddrPort, fromVpnAddrs [
 		lhh.handleHostUpdateNotificationAck(n, fromVpnAddrs)
 
 	case NebulaMeta_LinkReport:
-		lhh.handleLinkReport(n, fromVpnAddrs, time.Now())
+		now := time.Now()
+		if lhh.handleLinkReport(n, fromVpnAddrs, now) {
+			lhh.lh.forwardLinkReport(w, n, fromVpnAddrs[0], fromVpnAddrs[0], lhh.pb, lhh.nb, lhh.out)
+		}
 
-	case NebulaMeta_MapPush, NebulaMeta_LinkReportForward:
-		// Handled from phases 043 and 049; until then they are counted
-		// and dropped, as an unknown type is.
+	case NebulaMeta_LinkReportForward:
+		lhh.handleLinkReportForward(n, fromVpnAddrs, time.Now())
+
+	case NebulaMeta_MapPush:
+		// Handled from phase 049; until then it is counted and dropped,
+		// as an unknown type is.
 	}
 }
 
