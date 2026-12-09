@@ -75,4 +75,3 @@ func TestRelayToALighthouse(t *testing.T) {
 
 	r.RenderHostmaps("Final hostmaps", myControl, helperControl, lhControl)
 }
-
