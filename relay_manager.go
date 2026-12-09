@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync/atomic"
+	"time"
 
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/config"
@@ -162,7 +163,7 @@ func (rm *relayManager) requestRelay(f *Interface, hl *slog.Logger, level slog.L
 
 func (rm *relayManager) StartRelays(f *Interface, vpnIp netip.Addr, hh *HandshakeHostInfo, stage0 []byte) {
 	hostinfo := hh.hostinfo
-	relays := relaysToTry(f, vpnIp, hostinfo)
+	relays := rm.addMapRelays(f, vpnIp, relaysToTry(f, vpnIp, hostinfo), hh.counter, time.Now())
 	if !rm.GetUseRelays() || len(relays) == 0 {
 		hh.lastRelays = nil
 		return
