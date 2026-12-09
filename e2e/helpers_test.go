@@ -4,6 +4,7 @@
 package e2e
 
 import (
+	"fmt"
 	"log/slog"
 	"net/netip"
 	"os"
@@ -63,8 +64,13 @@ func newSimpleServerWithUdp(v cert.Version, caCrt cert.Certificate, caKey []byte
 }
 
 func newSimpleServerWithUdpAndUnsafeNetworks(v cert.Version, caCrt cert.Certificate, caKey []byte, name string, sVpnNetworks string, udpAddr netip.AddrPort, sUnsafeNetworks string, overrides m) (*nebula.Control, []netip.Prefix, netip.AddrPort, *config.C) {
-	l := NewTestLogger()
+	mc, vpnNetworks := simpleServerConfig(v, caCrt, caKey, name, sVpnNetworks, udpAddr, sUnsafeNetworks)
+	control, c := startSimpleServer(mc, overrides)
+	return control, vpnNetworks, udpAddr, c
+}
 
+// simpleServerConfig is the config newSimpleServer runs with, before overrides.
+func simpleServerConfig(v cert.Version, caCrt cert.Certificate, caKey []byte, name string, sVpnNetworks string, udpAddr netip.AddrPort, sUnsafeNetworks string) (m, []netip.Prefix) {
 	var vpnNetworks []netip.Prefix
 	for _, sn := range strings.Split(sVpnNetworks, ",") {
 		vpnIpNet, err := netip.ParsePrefix(strings.TrimSpace(sn))
@@ -139,10 +145,15 @@ func newSimpleServerWithUdpAndUnsafeNetworks(v cert.Version, caCrt cert.Certific
 			"connection_alive_interval": 2,
 		},
 	}
+	return mc, vpnNetworks
+}
 
+// startSimpleServer merges overrides over mc and runs nebula.Main on the result. Overrides win.
+func startSimpleServer(mc m, overrides m) (*nebula.Control, *config.C) {
+	l := NewTestLogger()
 	if overrides != nil {
 		final := m{}
-		err = mergo.Merge(&final, overrides, mergo.WithAppendSlice)
+		err := mergo.Merge(&final, overrides, mergo.WithAppendSlice)
 		if err != nil {
 			panic(err)
 		}
@@ -167,7 +178,53 @@ func newSimpleServerWithUdpAndUnsafeNetworks(v cert.Version, caCrt cert.Certific
 		panic(err)
 	}
 
-	return control, vpnNetworks, udpAddr, c
+	return control, c
+}
+
+// newSimpleServerWithUplinks is newSimpleServer whose underlay is one
+// socket per uplink. Uplink i listens on the usual udp address with its
+// second byte moved by a further 16*i, so every uplink has an address of
+// its own and the router can lose one of them on purpose.
+func newSimpleServerWithUplinks(v cert.Version, caCrt cert.Certificate, caKey []byte,
+	name string, sVpnNetworks string, uplinks int, overrides m) (*nebula.Control, []netip.Prefix, []netip.AddrPort, *config.C) {
+	vpn, err := netip.ParsePrefix(strings.TrimSpace(strings.Split(sVpnNetworks, ",")[0]))
+	if err != nil {
+		panic(err)
+	}
+	addrs := uplinkAddrs(vpn.Addr(), uplinks)
+	mc, vpnNetworks := simpleServerConfig(v, caCrt, caKey, name, sVpnNetworks, addrs[0], "")
+
+	// listen.uplinks replaces listen.host/port, and uplinks need a single
+	// routine. The mark stays 0: udp_tester ignores it.
+	ups := make([]m, len(addrs))
+	for i, a := range addrs {
+		ups[i] = m{"name": fmt.Sprintf("wan%d", i+1), "host": a.Addr().String(), "port": a.Port()}
+	}
+	mc["listen"] = m{"uplinks": ups}
+	mc["routines"] = 1
+
+	control, c := startSimpleServer(mc, overrides)
+	control.ShareUplinkTx()
+	return control, vpnNetworks, addrs, c
+}
+
+// uplinkAddrs derives the address of each uplink from a vpn address the way
+// newSimpleServer derives its single udp address.
+func uplinkAddrs(vpnAddr netip.Addr, uplinks int) []netip.AddrPort {
+	out := make([]netip.AddrPort, uplinks)
+	for i := range out {
+		if vpnAddr.Is4() {
+			b := vpnAddr.As4()
+			b[1] = b[1] - 128 + byte(16*i)
+			out[i] = netip.AddrPortFrom(netip.AddrFrom4(b), 4242)
+			continue
+		}
+		b := vpnAddr.As16()
+		b[1] += byte(16 * i)
+		b[2], b[3] = 190, 239
+		out[i] = netip.AddrPortFrom(netip.AddrFrom16(b), 4242)
+	}
+	return out
 }
 
 // newServer creates a nebula instance with fewer assumptions

@@ -95,9 +95,56 @@ func (c *Control) GetTunTxChan() <-chan []byte {
 }
 
 // InjectUDPPacket injects a packet into the udp side. We copy internally so the caller keeps ownership of p.
-// The copy comes from the freelist so steady-state alloc is zero.
+// The copy comes from the freelist so steady-state alloc is zero. With listen.uplinks the packet lands on the
+// socket whose address is p.To, so the node sees which uplink it came in on; an unknown p.To (a NATed route)
+// goes to the primary socket as before.
 func (c *Control) InjectUDPPacket(p *udp.Packet) {
-	c.f.outside.(*udp.TesterConn).Send(p.Copy())
+	c.connFor(p.To).Send(p.Copy())
+}
+
+// connFor is the socket listening on addr, or the primary socket if none is.
+func (c *Control) connFor(addr netip.AddrPort) *udp.TesterConn {
+	for _, u := range c.f.uplinks {
+		if tc := u.Conn.(*udp.TesterConn); tc.GetAddr() == addr {
+			return tc
+		}
+	}
+	return c.f.outside.(*udp.TesterConn)
+}
+
+// GetUDPAddrs returns the address of every socket of this node: the one listen address without listen.uplinks,
+// otherwise one per uplink in config order. The router registers them all, so a packet sent to any of them
+// reaches this node.
+func (c *Control) GetUDPAddrs() []netip.AddrPort {
+	if len(c.f.uplinks) == 0 {
+		return []netip.AddrPort{c.GetUDPAddr()}
+	}
+	out := make([]netip.AddrPort, 0, len(c.f.uplinks))
+	for _, u := range c.f.uplinks {
+		out = append(out, u.Conn.(*udp.TesterConn).GetAddr())
+	}
+	return out
+}
+
+// ShareUplinkTx makes every uplink socket transmit into the TxPackets channel of uplink 0. The router and the
+// tests read one UDP tx channel per node (GetUDPTxChan, GetFromUDP, WaitForType); without this, whatever nebula
+// sends from uplink 1 and up would sit in a channel nobody reads. The packet's From still names the socket it
+// left from. Call it after nebula.Main and before Start, while nothing is sending yet: the channel field is
+// read without a lock on every send.
+func (c *Control) ShareUplinkTx() {
+	if len(c.f.uplinks) < 2 {
+		return
+	}
+	tx := c.f.uplinks[0].Conn.(*udp.TesterConn).TxPackets
+	for _, u := range c.f.uplinks[1:] {
+		u.Conn.(*udp.TesterConn).TxPackets = tx
+	}
+}
+
+// SetUplinkAddr moves uplink i to a new underlay address, as when one provider hands out a new address. The
+// other uplinks keep theirs. Register the new address with the router as well or nothing will route back.
+func (c *Control) SetUplinkAddr(i int, addr netip.AddrPort) {
+	c.f.uplinks[i].Conn.(*udp.TesterConn).SetAddr(addr)
 }
 
 // InjectTunPacket pushes an IP packet onto the tun interface.

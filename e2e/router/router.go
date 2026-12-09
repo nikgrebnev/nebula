@@ -6,7 +6,6 @@ package router
 import (
 	"context"
 	"fmt"
-	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -42,7 +41,12 @@ type fannedPacket struct {
 type R struct {
 	// Simple map of the ip:port registered on a control to the control
 	// Basically a router, right?
+	// A node with listen.uplinks has one entry per uplink address.
 	controls map[netip.AddrPort]*nebula.Control
+
+	// nodes lists every control once, in NewR order. Loops that read each node's UDP tx channel go over it
+	// rather than over controls, where a node with several uplinks would show up several times.
+	nodes []*nebula.Control
 
 	// A map for inbound packets for a control that doesn't know about this address
 	inNat map[netip.AddrPort]*nebula.Control
@@ -189,16 +193,18 @@ func NewR(t testing.TB, controls ...*nebula.Control) *R {
 	os.Remove(r.fn)
 
 	for _, c := range controls {
-		addr := c.GetUDPAddr()
-		if _, ok := r.controls[addr]; ok {
-			panic("Duplicate listen address: " + addr.String())
+		for _, addr := range c.GetUDPAddrs() {
+			if _, ok := r.controls[addr]; ok {
+				panic("Duplicate listen address: " + addr.String())
+			}
+			r.controls[addr] = c
 		}
 
 		for _, vpnAddr := range c.GetVpnAddrs() {
 			r.vpnControls[vpnAddr] = c
 		}
 
-		r.controls[addr] = c
+		r.nodes = append(r.nodes, c)
 	}
 
 	// Spin the renderer in case we go nuts and the test never completes
@@ -375,7 +381,7 @@ func (r *R) RenderHostmaps(title string, controls ...*nebula.Control) {
 }
 
 func (r *R) renderHostmaps(title string) {
-	c := slices.AppendSeq(make([]*nebula.Control, 0, len(r.controls)), maps.Values(r.controls))
+	c := slices.Clone(r.nodes)
 	sort.SliceStable(c, func(i, j int) bool {
 		return c[i].GetVpnAddrs()[0].Compare(c[j].GetVpnAddrs()[0]) > 0
 	})
@@ -577,7 +583,7 @@ func (r *R) EnableFanIn() {
 	}
 	r.udpFanIn = make(chan fannedPacket, 32)
 	r.stopFanIn = make(chan struct{})
-	for _, c := range r.controls {
+	for _, c := range r.nodes {
 		r.startFanInWorker(c)
 	}
 	r.fanInOn.Store(true)
@@ -642,12 +648,12 @@ func (r *R) selectCasesFor(receiver *nebula.Control) ([]reflect.SelectCase, []*n
 	if r.selRecvCtl == receiver && r.selCases != nil {
 		return r.selCases, r.selCtls
 	}
-	sc := make([]reflect.SelectCase, len(r.controls)+1)
-	cm := make([]*nebula.Control, len(r.controls)+1)
+	sc := make([]reflect.SelectCase, len(r.nodes)+1)
+	cm := make([]*nebula.Control, len(r.nodes)+1)
 	sc[0] = reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(receiver.GetTunTxChan())}
 	cm[0] = receiver
 	i := 1
-	for _, c := range r.controls {
+	for _, c := range r.nodes {
 		sc[i] = reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(c.GetUDPTxChan())}
 		cm[i] = c
 		i++
@@ -740,10 +746,10 @@ func (r *R) RouteFor(d time.Duration) {
 // before time ran out. The unbounded version blocks forever on a quiet network, so this is what a test needs to
 // assert that something does NOT happen, or to route for a fixed settling period.
 func (r *R) RouteForAllExitFuncOrTimeout(timeout time.Duration, whatDo ExitFunc) bool {
-	sc := make([]reflect.SelectCase, 0, len(r.controls)+1)
-	cm := make([]*nebula.Control, 0, len(r.controls))
+	sc := make([]reflect.SelectCase, 0, len(r.nodes)+1)
+	cm := make([]*nebula.Control, 0, len(r.nodes))
 
-	for _, c := range r.controls {
+	for _, c := range r.nodes {
 		sc = append(sc, reflect.SelectCase{
 			Dir:  reflect.SelectRecv,
 			Chan: reflect.ValueOf(c.GetUDPTxChan()),
@@ -857,11 +863,11 @@ func (r *R) RouteForUntilAfterToAddr(sender *nebula.Control, toAddr netip.AddrPo
 //   - routeAndExit: this call will return immediately after routing the last packet from sender
 //   - keepRouting: the packet will be routed and whatDo will be called again on the next packet from sender
 func (r *R) RouteForAllExitFunc(whatDo ExitFunc) {
-	sc := make([]reflect.SelectCase, len(r.controls))
-	cm := make([]*nebula.Control, len(r.controls))
+	sc := make([]reflect.SelectCase, len(r.nodes))
+	cm := make([]*nebula.Control, len(r.nodes))
 
 	i := 0
-	for _, c := range r.controls {
+	for _, c := range r.nodes {
 		sc[i] = reflect.SelectCase{
 			Dir:  reflect.SelectRecv,
 			Chan: reflect.ValueOf(c.GetUDPTxChan()),
@@ -917,11 +923,11 @@ func (r *R) RouteForAllExitFunc(whatDo ExitFunc) {
 
 // FlushAll will route for every registered controller, exiting once there are no packets left to route
 func (r *R) FlushAll() {
-	sc := make([]reflect.SelectCase, len(r.controls))
-	cm := make([]*nebula.Control, len(r.controls))
+	sc := make([]reflect.SelectCase, len(r.nodes))
+	cm := make([]*nebula.Control, len(r.nodes))
 
 	i := 0
-	for _, c := range r.controls {
+	for _, c := range r.nodes {
 		sc[i] = reflect.SelectCase{
 			Dir:  reflect.SelectRecv,
 			Chan: reflect.ValueOf(c.GetUDPTxChan()),
@@ -961,7 +967,13 @@ func (r *R) FlushAll() {
 
 // getControl performs or seeds NAT translation and returns the control for toAddr, p from fields may change
 // This is an internal router function, the caller must hold the lock
+//
+// The sender is p.From when the packet has one: a node with several uplinks sends from several addresses, and the
+// NAT has to remember the one the packet really left from. fromAddr is the fallback for a packet without From.
 func (r *R) getControl(fromAddr, toAddr netip.AddrPort, p *udp.Packet) *nebula.Control {
+	if p.From.IsValid() {
+		fromAddr = p.From
+	}
 	if newAddr, ok := r.outNat[outNatKey{from: fromAddr, to: toAddr}]; ok {
 		p.From = newAddr
 	}
