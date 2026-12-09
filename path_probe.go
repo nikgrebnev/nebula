@@ -3,7 +3,6 @@ package nebula
 import (
 	"encoding/binary"
 	"net/netip"
-	"slices"
 	"sort"
 	"time"
 )
@@ -39,43 +38,6 @@ const (
 	// and drops the ones a single swing would cause.
 	pathProbeRounds = 3
 )
-
-// notePathResult files one round's measurement under the path it belongs to and
-// keeps the last few. The zero address is the direct path.
-func (i *HostInfo) notePathResult(path netip.Addr, rtt time.Duration) {
-	if i.pathHistory == nil {
-		i.pathHistory = map[netip.Addr][]time.Duration{}
-	}
-	h := append(i.pathHistory[path], rtt)
-	if len(h) > pathProbeRounds {
-		h = h[len(h)-pathProbeRounds:]
-	}
-	i.pathHistory[path] = h
-}
-
-// pathTypical returns what a path usually costs: the median of the rounds
-// remembered for it. A median rather than a mean because one bad round should
-// not drag the answer, which is the whole point of looking back at all.
-func (i *HostInfo) pathTypical(path netip.Addr) (time.Duration, bool) {
-	h := i.pathHistory[path]
-	if len(h) == 0 {
-		return 0, false
-	}
-	s := make([]time.Duration, len(h))
-	copy(s, h)
-	slices.Sort(s)
-	return s[len(s)/2], true
-}
-
-// forgetPaths drops history for paths that are no longer offered, so a relay
-// that went away cannot be chosen later on stale numbers.
-func (i *HostInfo) forgetPaths(keep map[netip.Addr]struct{}) {
-	for p := range i.pathHistory {
-		if _, ok := keep[p]; !ok {
-			delete(i.pathHistory, p)
-		}
-	}
-}
 
 // probeLeg is one candidate path under measurement.
 type probeLeg struct {

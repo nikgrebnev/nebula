@@ -318,15 +318,17 @@ type HostInfo struct {
 	// which measures the paths instead of trusting the handshake race.
 	pinnedRelay atomic.Pointer[netip.Addr]
 
-	// probeMu guards the path probe round in flight and the stamp of the last
-	// one. Both are touched by the connection manager tick and by replies
-	// arriving on the read path.
+	// probeMu guards the path probe round in flight, the stamp of the last one
+	// and the per-path statistics. The round is touched by the connection
+	// manager tick and by replies arriving on the read path; the statistics are
+	// also read by the status server, the metrics and the handshake, each on its
+	// own goroutine.
 	probeMu     sync.Mutex
 	probe       *pathProbeState
 	lastProbeAt time.Time
-	// pathHistory remembers what each path recently cost, so a decision can look
+	// pathStats remembers what each path recently did, so a decision can look
 	// at what a path usually does instead of what it did once.
-	pathHistory map[netip.Addr][]time.Duration
+	pathStats map[pathKey]pathStat
 
 	// lastUsed tracks the last time ConnectionManager checked the tunnel and it was in use.
 	// This value will be behind against actual tunnel utilization in the hot path.

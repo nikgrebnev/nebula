@@ -741,14 +741,7 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 	// not on this one sample. A single sample decides badly on an unstable link:
 	// overnight, four peers reached over a degraded uplink moved back and forth
 	// all night while peers over a healthy link never moved at all.
-	keep := map[netip.Addr]struct{}{}
-	for _, l := range p.legs {
-		keep[l.relay] = struct{}{}
-		if l.got {
-			hostinfo.notePathResult(l.relay, l.rtt)
-		}
-	}
-	hostinfo.forgetPaths(keep)
+	hostinfo.notePathRound(p)
 
 	var live []probeLeg
 	for _, l := range p.legs {
@@ -760,7 +753,7 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 		if !l.got {
 			continue
 		}
-		typ, ok := hostinfo.pathTypical(l.relay)
+		typ, ok := hostinfo.pathTypical(l.key())
 		if !ok {
 			continue
 		}
@@ -790,7 +783,7 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 	// cost when it is answering.
 	current, haveCurrent := p.leg(pinned)
 	if haveCurrent {
-		if typ, ok := hostinfo.pathTypical(pinned); ok {
+		if typ, ok := hostinfo.pathTypical(pathKey{relay: pinned}); ok {
 			current.rtt = typ
 		}
 	}
