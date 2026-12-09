@@ -65,6 +65,9 @@ type InterfaceConfig struct {
 	// packets stay ordered on the wire.
 	PinThreads bool
 
+	// Uplinks are the sockets of listen.uplinks, empty without the key.
+	Uplinks []UplinkConn
+
 	l *slog.Logger
 }
 
@@ -115,6 +118,9 @@ type Interface struct {
 
 	ctx     context.Context
 	writers []udp.Conn
+	// uplinks are opened once at start and never re-created on reload;
+	// uplinks[0].Conn is writers[0].
+	uplinks []UplinkConn
 	queues  []tio.Queue
 	// batchers is one per tun queue, wrapping queues[i]. readOutsidePackets
 	// commits plaintext into the batcher; the plaintext is decrypted
@@ -219,6 +225,7 @@ func NewInterface(ctx context.Context, c *InterfaceConfig) (*Interface, error) {
 		routines:              c.routines,
 		version:               c.version,
 		writers:               make([]udp.Conn, c.routines),
+		uplinks:               c.Uplinks,
 		batchers:              make([]*batch.MultiCoalescer, c.routines),
 		myVpnNetworks:         cs.myVpnNetworks,
 		myVpnNetworksTable:    cs.myVpnNetworksTable,
@@ -496,6 +503,10 @@ func (f *Interface) RegisterConfigChangeCallbacks(c *config.C) {
 	for _, udpConn := range f.writers {
 		c.RegisterReloadCallback(udpConn.ReloadConfig)
 	}
+	for _, udpConn := range f.extraUplinkConns() {
+		c.RegisterReloadCallback(udpConn.ReloadConfig)
+	}
+	c.RegisterReloadCallback(warnUplinksReload(f.l))
 }
 
 func (f *Interface) reloadDisconnectInvalid(c *config.C) {
@@ -628,7 +639,7 @@ func (f *Interface) emitStats(ctx context.Context, i time.Duration) {
 	ticker := time.NewTicker(i)
 	defer ticker.Stop()
 
-	udpStats := udp.NewUDPStatsEmitter(f.writers)
+	udpStats := udp.NewUDPStatsEmitter(slices.Concat(f.writers, f.extraUplinkConns()))
 
 	certExpirationGauge := metrics.GetOrRegisterGauge("certificate.ttl_seconds", nil)
 	certInitiatingVersion := metrics.GetOrRegisterGauge("certificate.initiating_version", nil)
@@ -690,6 +701,12 @@ func (f *Interface) Close() error {
 		err := u.Close()
 		if err != nil {
 			f.l.Error("Error while closing udp socket", "error", err, "writer", i)
+			errs = append(errs, err)
+		}
+	}
+	for i, u := range f.extraUplinkConns() {
+		if err := u.Close(); err != nil {
+			f.l.Error("Error while closing uplink socket", "error", err, "uplink", i+1)
 			errs = append(errs, err)
 		}
 	}

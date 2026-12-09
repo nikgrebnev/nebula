@@ -302,6 +302,28 @@ func flattenDetours(snap *detourSnap) []ControlDetour {
 	return out
 }
 
+// ControlUplink is one open uplink socket of listen.uplinks.
+type ControlUplink struct {
+	Index int
+	Name  string
+	Local netip.AddrPort
+	Mark  int
+}
+
+// ListUplinks returns the uplink sockets in config order, nil without
+// listen.uplinks. Local is the zero AddrPort when the socket cannot say.
+func (c *Control) ListUplinks() []ControlUplink {
+	if len(c.f.uplinks) == 0 {
+		return nil
+	}
+	out := make([]ControlUplink, 0, len(c.f.uplinks))
+	for i, u := range c.f.uplinks {
+		local, _ := u.Conn.LocalAddr()
+		out = append(out, ControlUplink{Index: i, Name: u.Name, Local: local, Mark: u.Mark})
+	}
+	return out
+}
+
 // ListHostmapHosts returns details about the actual or pending (handshaking) hostmap by vpn ip
 func (c *Control) ListHostmapHosts(pendingMap bool) []ControlHostInfo {
 	if pendingMap {

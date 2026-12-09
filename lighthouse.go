@@ -133,6 +133,12 @@ type LightHouse struct {
 func NewLightHouseFromConfig(ctx context.Context, l *slog.Logger, c *config.C, cs *CertState, pc udp.Conn, p *Punchy) (*LightHouse, error) {
 	amLighthouse := c.GetBool("lighthouse.am_lighthouse", false)
 	nebulaPort := uint32(c.GetInt("listen.port", 0))
+	if ups, _ := c.Get("listen.uplinks").([]any); len(ups) > 0 {
+		// listen.port is not used with uplinks. The node advertises its local
+		// addresses with the port of the primary uplink, and lighthouses learn
+		// the addresses of the other uplinks from whoami (Р22).
+		nebulaPort = 0
+	}
 	if amLighthouse && nebulaPort == 0 {
 		return nil, util.NewContextualError("lighthouse.am_lighthouse enabled on node but no port number is set in config", nil, nil)
 	}

@@ -31,7 +31,7 @@ func Test_StatusReport_NamesThePathEachPeerIsOn(t *testing.T) {
 			CurrentRemote: remote, ForwardingFor: []netip.Addr{relay, pin}},
 	}
 
-	rep := buildStatusReport(hosts, "1.11.1-test", "5m0s", true, false, nil, nil)
+	rep := buildStatusReport(hosts, "1.11.1-test", "5m0s", true, false, nil, nil, nil)
 
 	assert.Equal(t, "relay 10.0.0.2 (measured)", rep.Peers[0].Path)
 	assert.Equal(t, "direct", rep.Peers[1].Path)
@@ -54,7 +54,7 @@ func Test_StatusReport_SurvivesJson(t *testing.T) {
 	rep := buildStatusReport([]ControlHostInfo{
 		{VpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.11")},
 			CurrentRemote: netip.MustParseAddrPort("192.0.2.5:4242")},
-	}, "v", "1s", false, true, nil, nil)
+	}, "v", "1s", false, true, nil, nil, nil)
 
 	b, err := json.Marshal(rep)
 	require.NoError(t, err)
@@ -101,7 +101,7 @@ func Test_StatusReport_CarriesPathNumbers(t *testing.T) {
 		VpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.12")},
 		Paths:    []ControlPathStat{{Current: true, LossPct: 100}},
 	}}
-	rep := buildStatusReport(hosts, "v", "1s", false, false, nil, nil)
+	rep := buildStatusReport(hosts, "v", "1s", false, false, nil, nil, nil)
 
 	p := rep.Peers[0]
 	require.NotNil(t, p.RttMs)
@@ -118,7 +118,7 @@ func Test_StatusReport_CarriesPathNumbers(t *testing.T) {
 }
 
 func Test_StatusReport_UnmeasuredPeerHasNoRtt(t *testing.T) {
-	rep := buildStatusReport([]ControlHostInfo{{VpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.11")}}}, "v", "1s", false, false, nil, nil)
+	rep := buildStatusReport([]ControlHostInfo{{VpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.11")}}}, "v", "1s", false, false, nil, nil, nil)
 	w := httptest.NewRecorder()
 	require.NoError(t, writeStatusJSON(w, rep))
 	body := w.Body.String()
@@ -129,12 +129,12 @@ func Test_StatusReport_UnmeasuredPeerHasNoRtt(t *testing.T) {
 
 func Test_StatusReport_Lighthouses(t *testing.T) {
 	lhs := []ControlLighthouse{{VpnAddr: netip.MustParseAddr("10.0.0.2"), Source: "config", State: "active", LastSeenS: -1}}
-	with, err := json.Marshal(buildStatusReport(nil, "v", "1s", false, false, lhs, nil))
+	with, err := json.Marshal(buildStatusReport(nil, "v", "1s", false, false, lhs, nil, nil))
 	require.NoError(t, err)
 	assert.Contains(t, string(with), `"lighthouses"`)
 	assert.Contains(t, string(with), `"lastSeenS":-1`)
 
-	without, err := json.Marshal(buildStatusReport(nil, "v", "1s", false, false, nil, nil))
+	without, err := json.Marshal(buildStatusReport(nil, "v", "1s", false, false, nil, nil, nil))
 	require.NoError(t, err)
 	assert.NotContains(t, string(without), "lighthouses")
 }
@@ -151,7 +151,7 @@ func Test_BuildStatusReport_Detours(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			out, err := json.Marshal(buildStatusReport(nil, "v", "1s", false, false, nil, tc.detours))
+			out, err := json.Marshal(buildStatusReport(nil, "v", "1s", false, false, nil, tc.detours, nil))
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, strings.Contains(string(out), `"detours"`))
 			assert.NotContains(t, string(out), `"chain"`)
@@ -171,7 +171,7 @@ func Test_StatusReport_Chains(t *testing.T) {
 		{VpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.13")}, ChainsThroughMe: 1},
 		{VpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.14")}, PinnedRelay: r1},
 	}
-	rep := buildStatusReport(hosts, "v", "1s", true, false, nil, nil)
+	rep := buildStatusReport(hosts, "v", "1s", true, false, nil, nil, nil)
 
 	assert.Equal(t, "relay 10.0.0.2 → 10.0.0.3 (chain)", rep.Peers[0].Path)
 	assert.Equal(t, "10.0.0.3", rep.Peers[0].PinnedChainNext)
@@ -199,7 +199,7 @@ func Test_StatusReport_Chains(t *testing.T) {
 	_, has = raw.Peers[3]["chainsThroughMe"]
 	assert.False(t, has)
 	assert.Equal(t, "10.0.0.2", raw.Peers[3]["pinnedRelay"])
-	_, has = buildStatusJSONCounts(t, buildStatusReport(hosts[3:], "v", "1s", false, false, nil, nil))["chainsThroughMe"]
+	_, has = buildStatusJSONCounts(t, buildStatusReport(hosts[3:], "v", "1s", false, false, nil, nil, nil))["chainsThroughMe"]
 	assert.False(t, has, "no chain, no new key in counts")
 }
 
@@ -232,4 +232,25 @@ func Test_ControlPathStatCurrentFollowsPinnedChain(t *testing.T) {
 	prev.pinPath(r1, r2)
 	carryPathPreference(prev, next)
 	assert.Equal(t, r2, next.PinnedChainNext(), "a rehandshake carries the chain with the pin")
+}
+
+func Test_StatusReport_Uplinks(t *testing.T) {
+	without, err := json.Marshal(buildStatusReport(nil, "v", "1s", false, false, nil, nil, nil))
+	require.NoError(t, err)
+	assert.NotContains(t, string(without), "uplinks", "a node without listen.uplinks shows no key")
+
+	ups := []ControlUplink{
+		{Index: 0, Name: "wan1", Local: netip.MustParseAddrPort("0.0.0.0:4242")},
+		{Index: 1, Name: "wan2", Local: netip.MustParseAddrPort("0.0.0.0:4243"), Mark: 0x5b},
+	}
+	with, err := json.Marshal(buildStatusReport(nil, "v", "1s", false, false, nil, nil, ups))
+	require.NoError(t, err)
+	var back struct {
+		Uplinks []statusUplink `json:"uplinks"`
+	}
+	require.NoError(t, json.Unmarshal(with, &back))
+	assert.Equal(t, []statusUplink{
+		{Index: 0, Name: "wan1", Local: "0.0.0.0:4242", Mark: ""},
+		{Index: 1, Name: "wan2", Local: "0.0.0.0:4243", Mark: "0x5b"},
+	}, back.Uplinks)
 }

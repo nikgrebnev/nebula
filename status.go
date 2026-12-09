@@ -185,6 +185,32 @@ type statusReport struct {
 	Lighthouses []ControlLighthouse `json:"lighthouses,omitempty"`
 	// Detours are the detours this process computed from its map (049c).
 	Detours []ControlDetour `json:"detours,omitempty"`
+	// Uplinks are the sockets of listen.uplinks; absent without the key.
+	Uplinks []statusUplink `json:"uplinks,omitempty"`
+}
+
+// statusUplink is one uplink socket. Mark is hex because that is how ip rule
+// and the config write it, so the two can be compared by eye.
+type statusUplink struct {
+	Index int    `json:"index"`
+	Name  string `json:"name"`
+	Local string `json:"local"` // LocalAddr of the socket
+	Mark  string `json:"mark"`  // "0x5b"; "" when the socket has none
+}
+
+func statusUplinksOf(ups []ControlUplink) []statusUplink {
+	var out []statusUplink
+	for _, u := range ups {
+		su := statusUplink{Index: u.Index, Name: u.Name}
+		if u.Local.IsValid() {
+			su.Local = u.Local.String()
+		}
+		if u.Mark != 0 {
+			su.Mark = fmt.Sprintf("%#x", u.Mark)
+		}
+		out = append(out, su)
+	}
+	return out
 }
 
 type statusCounts struct {
@@ -253,12 +279,13 @@ func (s *statusServer) report() statusReport {
 		s.c.GetBool("lighthouse.am_lighthouse", false),
 		s.ctrl.Lighthouses(),
 		s.ctrl.Detours(),
+		s.ctrl.ListUplinks(),
 	)
 }
 
 // buildStatusReport is split out from report so the shape of the answer can be
 // tested without standing up a whole node.
-func buildStatusReport(hosts []ControlHostInfo, version, uptime string, amRelay, amLighthouse bool, lighthouses []ControlLighthouse, detours []ControlDetour) statusReport {
+func buildStatusReport(hosts []ControlHostInfo, version, uptime string, amRelay, amLighthouse bool, lighthouses []ControlLighthouse, detours []ControlDetour, uplinks []ControlUplink) statusReport {
 	rep := statusReport{
 		Version:      version,
 		Uptime:       uptime,
@@ -267,6 +294,7 @@ func buildStatusReport(hosts []ControlHostInfo, version, uptime string, amRelay,
 		Peers:        make([]statusPeer, 0, len(hosts)),
 		Lighthouses:  lighthouses,
 		Detours:      detours,
+		Uplinks:      statusUplinksOf(uplinks),
 	}
 	for _, h := range hosts {
 		p := statusPeer{

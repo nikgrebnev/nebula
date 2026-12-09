@@ -143,69 +143,29 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 	}
 
 	// set up our UDP listener
+	ups, err := parseUplinks(c, routines)
+	if err != nil {
+		return nil, util.ContextualizeIfNeeded("Invalid listen.uplinks", err)
+	}
 	udpConns := make([]udp.Conn, routines)
-	port := c.GetInt("listen.port", 0)
+	var uplinks []UplinkConn
 
 	// Callers get no handle to these until the Control is returned, release them on any error.
 	defer func() {
 		if reterr != nil {
-			for _, u := range udpConns {
-				if u != nil {
-					_ = u.Close()
+			closeConns(udpConns)
+			if len(uplinks) > 1 {
+				for _, u := range uplinks[1:] {
+					_ = u.Conn.Close()
 				}
 			}
 		}
 	}()
 
 	if !configTest {
-		rawListenHost := c.GetString("listen.host", "0.0.0.0")
-		var listenHost netip.Addr
-		if rawListenHost == "[::]" {
-			// Old guidance was to provide the literal `[::]` in `listen.host` but that won't resolve.
-			listenHost = netip.IPv6Unspecified()
-
-		} else {
-			ips, err := net.DefaultResolver.LookupNetIP(context.Background(), "ip", rawListenHost)
-			if err != nil {
-				return nil, util.ContextualizeIfNeeded("Failed to resolve listen.host", err)
-			}
-			if len(ips) == 0 {
-				return nil, util.ContextualizeIfNeeded("Failed to resolve listen.host", err)
-			}
-			listenHost = ips[0].Unmap()
-		}
-
-		for i := 0; i < routines; i++ {
-			listen := netip.AddrPortFrom(listenHost, uint16(port))
-			l.Info("listening", "addr", listen)
-			batchSize := c.GetInt("listen.batch", 64)
-			if batchSize < 1 {
-				oldBatch := batchSize
-				batchSize = 1
-				l.Warn("listen.batch size is invalid", "provided", oldBatch, "overridden to", batchSize)
-			}
-			udpSettings := udp.Settings{
-				Listen:   listen,
-				Multi:    routines > 1,
-				Batch:    batchSize,
-				Offloads: c.GetBool("listen.udp_offloads", false),
-			}
-			udpServer, err := udp.NewListener(l, udpSettings)
-			if err != nil {
-				return nil, util.NewContextualError("Failed to open udp listener", m{"queue": i}, err)
-			}
-			udpServer.ReloadConfig(c)
-			udpConns[i] = udpServer
-
-			// If port is dynamic, discover it before the next pass through the for loop
-			// This way all routines will use the same port correctly
-			if port == 0 {
-				uPort, err := udpServer.LocalAddr()
-				if err != nil {
-					return nil, util.NewContextualError("Failed to get listening port", nil, err)
-				}
-				port = int(uPort.Port())
-			}
+		udpConns, uplinks, err = openSockets(l, c, routines, ups)
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -275,6 +235,7 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		HostMap:               hostMap,
 		Inside:                tun,
 		Outside:               udpConns[0],
+		Uplinks:               uplinks,
 		pki:                   pki,
 		Firewall:              fw,
 		DnsServer:             ds,
@@ -443,4 +404,141 @@ func moduleVersion() string {
 	}
 
 	return ""
+}
+
+// openSockets opens the node's UDP sockets: one per queue on
+// listen.host:listen.port as before, or one per uplink when listen.uplinks
+// is set. With uplinks the queue sockets are not opened at all and uplink 0
+// stands in for writers[0], since uplinks require a single queue.
+func openSockets(l *slog.Logger, c *config.C, routines int, ups []uplinkConfig) ([]udp.Conn, []UplinkConn, error) {
+	if len(ups) == 0 {
+		conns, err := openListeners(l, c, routines)
+		return conns, nil, err
+	}
+	if c.IsSet("listen.host") || (c.IsSet("listen.port") && c.GetInt("listen.port", 0) != 0) {
+		l.Warn("listen.host/listen.port are ignored when listen.uplinks is set")
+	}
+	conns, err := openUplinks(l, c, ups)
+	if err != nil {
+		return nil, nil, err
+	}
+	uplinks := make([]UplinkConn, len(ups))
+	for i, u := range ups {
+		uplinks[i] = UplinkConn{Name: u.Name, Mark: u.Mark, Conn: conns[i]}
+	}
+	return []udp.Conn{conns[0]}, uplinks, nil
+}
+
+// resolveListenHost turns listen.host into an address to bind.
+func resolveListenHost(raw string) (netip.Addr, error) {
+	if raw == "[::]" {
+		// Old guidance was to provide the literal `[::]` in `listen.host` but that won't resolve.
+		return netip.IPv6Unspecified(), nil
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(context.Background(), "ip", raw)
+	if err != nil {
+		return netip.Addr{}, util.ContextualizeIfNeeded("Failed to resolve listen.host", err)
+	}
+	if len(ips) == 0 {
+		return netip.Addr{}, util.ContextualizeIfNeeded("Failed to resolve listen.host", err)
+	}
+	return ips[0].Unmap(), nil
+}
+
+// listenBatch reads listen.batch, the recvmmsg batch size of every socket.
+func listenBatch(l *slog.Logger, c *config.C) int {
+	batchSize := c.GetInt("listen.batch", 64)
+	if batchSize < 1 {
+		oldBatch := batchSize
+		batchSize = 1
+		l.Warn("listen.batch size is invalid", "provided", oldBatch, "overridden to", batchSize)
+	}
+	return batchSize
+}
+
+// openListeners opens one socket per queue on listen.host:listen.port. On an
+// error the sockets it already opened are closed.
+func openListeners(l *slog.Logger, c *config.C, routines int) ([]udp.Conn, error) {
+	listenHost, err := resolveListenHost(c.GetString("listen.host", "0.0.0.0"))
+	if err != nil {
+		return nil, err
+	}
+	port := c.GetInt("listen.port", 0)
+	conns := make([]udp.Conn, routines)
+	for i := 0; i < routines; i++ {
+		listen := netip.AddrPortFrom(listenHost, uint16(port))
+		l.Info("listening", "addr", listen)
+		udpServer, err := udp.NewListener(l, udp.Settings{
+			Listen:   listen,
+			Multi:    routines > 1,
+			Batch:    listenBatch(l, c),
+			Offloads: c.GetBool("listen.udp_offloads", false),
+		})
+		if err != nil {
+			closeConns(conns)
+			return nil, util.NewContextualError("Failed to open udp listener", m{"queue": i}, err)
+		}
+		udpServer.ReloadConfig(c)
+		conns[i] = udpServer
+
+		// If port is dynamic, discover it before the next pass through the for loop
+		// This way all routines will use the same port correctly
+		if port == 0 {
+			uPort, err := udpServer.LocalAddr()
+			if err != nil {
+				closeConns(conns)
+				return nil, util.NewContextualError("Failed to get listening port", nil, err)
+			}
+			port = int(uPort.Port())
+		}
+	}
+	return conns, nil
+}
+
+// openUplinks opens one socket per uplink, each on its own port and with its
+// own mark. On an error the sockets it already opened are closed.
+func openUplinks(l *slog.Logger, c *config.C, ups []uplinkConfig) ([]udp.Conn, error) {
+	conns := make([]udp.Conn, len(ups))
+	for i, u := range ups {
+		conn, err := openUplink(l, c, u)
+		if err != nil {
+			closeConns(conns)
+			return nil, util.NewContextualError("Failed to open uplink", m{"uplink": u.Name, "index": i}, err)
+		}
+		conns[i] = conn
+	}
+	return conns, nil
+}
+
+func openUplink(l *slog.Logger, c *config.C, u uplinkConfig) (udp.Conn, error) {
+	host, err := resolveListenHost(u.Host)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := udp.NewListener(l, udp.Settings{
+		Listen:   netip.AddrPortFrom(host, uint16(u.Port)),
+		Multi:    false,
+		Batch:    listenBatch(l, c),
+		Offloads: c.GetBool("listen.udp_offloads", false),
+		Mark:     u.Mark,
+	})
+	if err != nil {
+		return nil, err
+	}
+	conn.ReloadConfig(c)
+	addr, err := conn.LocalAddr()
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	l.Info("listening", "uplink", u.Name, "addr", addr, "mark", u.Mark)
+	return conn, nil
+}
+
+func closeConns(conns []udp.Conn) {
+	for _, u := range conns {
+		if u != nil {
+			_ = u.Close()
+		}
+	}
 }

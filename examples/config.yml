@@ -207,6 +207,17 @@ listen:
   # allowing for more precise routing decisions based on the packet tags. Default is 0 meaning no mark is set.
   # This setting is reloadable.
   #so_mark: 0
+  # uplinks gives a node with two providers one UDP socket per provider. Each socket has its own port and its own
+  # SO_MARK, so an ip rule on the mark sends it out through its own provider, and a peer can be reached over either.
+  # Uplink 0 is the primary one: punchy, lighthouse queries and everything without a chosen uplink go through it, and
+  # its port is the one advertised to lighthouses. The addresses of the other uplinks reach lighthouses through whoami.
+  # When uplinks is set, listen.host and listen.port are not used: each uplink has its own host (default 0.0.0.0) and
+  # port (default 0, a random one). It requires `routines: 1` and is refused on a lighthouse, which advertises a
+  # single well known port. mark is a number or a string such as "0x5b"; setting it needs CAP_NET_ADMIN. An uplink with
+  # mark 0 gets the global so_mark. Not reloadable: changing the list needs a restart.
+  #uplinks:
+  #  - {name: wan1, host: 0.0.0.0, port: 0, mark: 0}
+  #  - {name: wan2, host: 0.0.0.0, port: 0, mark: "0x5b"}
   # the udp_offloads setting controls if Nebula will attempt to enable GSO and GRO for its UDP socket(s). Linux only, not reloadable.
   # udp_offloads: false
 
