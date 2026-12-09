@@ -102,6 +102,14 @@ message NebulaControl {
 
   Addr RelayToAddr = 6;
   Addr RelayFromAddr = 7;
+
+  // ChainNext is set by the endpoint that asks for a two-hop chain: the
+  // first relay hands the request on to this second relay (README Р16).
+  Addr ChainNext = 8;
+  // Transits counts relays the request has already crossed. The first relay
+  // sets 1; the second refuses anything above 1, so a chain never grows past
+  // two relays.
+  uint32 Transits = 9;
 }
 
 // LighthouseEntry is one lighthouse and the underlay addresses it listens on.

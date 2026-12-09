@@ -2,13 +2,16 @@ package nebula
 
 import (
 	"bytes"
+	"context"
 	"log/slog"
 	"net/netip"
 	"testing"
 
 	"github.com/gaissmai/bart"
+	"github.com/slackhq/nebula/config"
 	"github.com/slackhq/nebula/test"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestStartRelaysLogDedupe verifies that repeated attempts with the same relay set drop the log
@@ -93,5 +96,52 @@ func TestStartRelaysLogDedupe(t *testing.T) {
 		rm.StartRelays(f, vpnIp, hh, nil)
 		assert.Nil(t, hh.lastRelays, "with relays disabled lastRelays should be cleared")
 		assert.NotContains(t, buf.String(), msg, "should not log when we shortcut out")
+	})
+}
+
+func TestRelayManagerChainKeys(t *testing.T) {
+	a1, a2 := netip.MustParseAddr("100.64.0.2"), netip.MustParseAddr("100.64.0.3")
+	cases := []struct {
+		name      string
+		yaml      string
+		wantPeers []netip.Addr
+		wantUse   bool
+		wantReady bool
+		notPeer   netip.Addr
+	}{
+		{"defaults", "relay:\n  am_relay: true\n", nil, false, false, a1},
+		{"list", "relay:\n  am_relay: true\n  chain_peers: [100.64.0.2, 100.64.0.3]\n  use_chains: true\n", []netip.Addr{a1, a2}, true, true, netip.MustParseAddr("100.64.0.9")},
+		{"bad address skipped", "relay:\n  am_relay: true\n  chain_peers: [nonsense, 100.64.0.2]\n", []netip.Addr{a1}, false, true, a2},
+		{"list without am_relay", "relay:\n  chain_peers: [100.64.0.2]\n", []netip.Addr{a1}, false, false, a2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l := test.NewLogger()
+			c := config.NewC(l)
+			require.NoError(t, c.LoadString(tc.yaml))
+			rm := NewRelayManager(context.Background(), l, newHostMap(l), c)
+			for _, p := range tc.wantPeers {
+				assert.True(t, rm.isChainPeer(p), p.String())
+			}
+			assert.False(t, rm.isChainPeer(tc.notPeer))
+			require.NotNil(t, rm.chainPeers.Load(), "empty list must be an empty map, not nil")
+			assert.Equal(t, tc.wantUse, rm.GetUseChains())
+			assert.Equal(t, tc.wantReady, rm.chainReady())
+		})
+	}
+
+	t.Run("reload", func(t *testing.T) {
+		l := test.NewLogger()
+		c := config.NewC(l)
+		require.NoError(t, c.LoadString("relay:\n  am_relay: true\n  chain_peers: [100.64.0.2]\n"))
+		rm := NewRelayManager(context.Background(), l, newHostMap(l), c)
+		require.True(t, rm.chainReady())
+		require.NoError(t, c.ReloadConfigString("relay:\n  am_relay: true\n  chain_peers: [100.64.0.3]\n  use_chains: true\n"))
+		assert.False(t, rm.isChainPeer(a1))
+		assert.True(t, rm.isChainPeer(a2))
+		assert.True(t, rm.GetUseChains())
+		require.NoError(t, c.ReloadConfigString("relay:\n  am_relay: true\n"))
+		assert.False(t, rm.chainReady())
+		assert.False(t, rm.GetUseChains())
 	})
 }

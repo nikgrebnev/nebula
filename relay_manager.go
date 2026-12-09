@@ -23,6 +23,13 @@ type relayManager struct {
 	useRelays atomic.Bool
 	// useMap lets the probe try relays found in the link map (relay.use_map).
 	useMap atomic.Bool
+	// chainPeers are the relays this relay agrees to chain with. A chain hop
+	// costs a second relay's bandwidth and widens the blast radius of a bad
+	// detour, so it is allowed only between pairs the operator named.
+	chainPeers atomic.Pointer[map[netip.Addr]struct{}]
+	// useChains lets this node, as an endpoint, ask for a chain when no
+	// direct path and no single relay answers (README Р18).
+	useChains atomic.Bool
 }
 
 func NewRelayManager(ctx context.Context, l *slog.Logger, hostmap *HostMap, c *config.C) *relayManager {
@@ -41,7 +48,8 @@ func NewRelayManager(ctx context.Context, l *slog.Logger, hostmap *HostMap, c *c
 }
 
 func (rm *relayManager) reload(c *config.C, initial bool) error {
-	if initial || c.HasChanged("relay.am_relay") || c.HasChanged("relay.use_relays") || c.HasChanged("relay.use_map") {
+	if initial || c.HasChanged("relay.am_relay") || c.HasChanged("relay.use_relays") || c.HasChanged("relay.use_map") ||
+		c.HasChanged("relay.chain_peers") || c.HasChanged("relay.use_chains") {
 		amRelay := c.GetBool("relay.am_relay", false)
 		rm.amRelay.Store(amRelay)
 		// Forwarding for others and being forwarded are independent: a relay may
@@ -50,8 +58,9 @@ func (rm *relayManager) reload(c *config.C, initial bool) error {
 		// of a short relayed one — measured on a host where the direct path to
 		// a peer in another datacenter is 155ms, while the same peer reached
 		// through a nearby relay is 12ms.
-		// Chains stay impossible without this coupling: handleCreateRelayRequest
-		// forwards only to peers this node holds a direct tunnel with.
+		// A chain is not a side effect of these two flags: it forms only
+		// between relays that list each other in relay.chain_peers and never
+		// grows past two transits.
 		rm.useRelays.Store(c.GetBool("relay.use_relays", true))
 
 		useMap := c.GetBool("relay.use_map", false)
@@ -59,8 +68,49 @@ func (rm *relayManager) reload(c *config.C, initial bool) error {
 			rm.l.Info("relay.use_map", "enabled", useMap)
 		}
 		rm.useMap.Store(useMap)
+
+		peers := parseChainPeers(c, rm.l)
+		rm.chainPeers.Store(&peers)
+		rm.useChains.Store(c.GetBool("relay.use_chains", false))
 	}
 	return nil
+}
+
+// parseChainPeers reads relay.chain_peers. A bad address is skipped with a
+// warning rather than failing the reload: the remaining pairs stay valid. The
+// result is never nil, so readers need no nil check.
+func parseChainPeers(c *config.C, l *slog.Logger) map[netip.Addr]struct{} {
+	peers := map[netip.Addr]struct{}{}
+	for _, v := range c.GetStringSlice("relay.chain_peers", nil) {
+		a, err := netip.ParseAddr(v)
+		if err != nil {
+			l.Warn("Parse relay.chain_peers entry failed", "peer", v, "error", err)
+			continue
+		}
+		peers[a] = struct{}{}
+	}
+	return peers
+}
+
+// isChainPeer reports whether addr is a relay this node agreed to chain with.
+func (rm *relayManager) isChainPeer(addr netip.Addr) bool {
+	p := rm.chainPeers.Load()
+	if p == nil {
+		return false
+	}
+	_, ok := (*p)[addr]
+	return ok
+}
+
+func (rm *relayManager) GetUseChains() bool {
+	return rm.useChains.Load()
+}
+
+// chainReady is what this node advertises to the lighthouse: it relays and
+// has at least one named partner to chain with.
+func (rm *relayManager) chainReady() bool {
+	p := rm.chainPeers.Load()
+	return rm.GetAmRelay() && p != nil && len(*p) > 0
 }
 
 func (rm *relayManager) GetAmRelay() bool {

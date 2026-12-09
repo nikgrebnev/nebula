@@ -335,6 +335,7 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 
 	linkReporter := newLinkReporterFromConfig(l, c, hostMap, lightHouse, ifce,
 		ifce.myVpnAddrs[0], ifce.relayManager.GetAmRelay, connManager.probeInterval)
+	linkReporter.chainReady = ifce.relayManager.chainReady
 	// Set before ctrl.Start(), so judgePathProbe never races with this write.
 	connManager.linkReporter = linkReporter
 

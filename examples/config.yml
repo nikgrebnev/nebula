@@ -278,15 +278,22 @@ relay:
   # they will reject relay requests.
   #relays:
   # A relay may still use relays of its own: forwarding for others and being
-  # forwarded are independent. Chains cannot form regardless, because a relay
-  # only forwards to peers it holds a direct tunnel with.
+  # forwarded are independent. A chain forms only between relays that list
+  # each other in chain_peers, and never has more than two relays.
     #- 192.168.100.1
     #- <other Nebula VPN IPs of hosts used as relays to access me>
   # Set am_relay to true to permit other hosts to list my IP in their relays config. Default false.
   # A relay may still use relays of its own: forwarding for others and being
-  # forwarded are independent. Chains cannot form regardless, because a relay
-  # only forwards to peers it holds a direct tunnel with.
+  # forwarded are independent. A chain forms only between relays that list
+  # each other in chain_peers, and never has more than two relays.
   am_relay: false
+  # Relays this relay agrees to form a two-hop chain with (A -> this -> peer
+  # -> B). Both relays must list each other. Empty: no chains through here.
+  #chain_peers:
+  #  - 192.168.100.2
+  # Ask for a two-hop chain when neither the direct path nor any single relay
+  # answers. Chains come from this node's own map copy (block 3). Default false.
+  #use_chains: false
   # Set use_relays to false to prevent this instance from attempting to establish connections through relays.
   # default true
   use_relays: true

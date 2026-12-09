@@ -74,12 +74,14 @@ func (g *linkReportGate) sent(now time.Time) {
 // linkReporter tells the lighthouses what this node has measured, so that
 // they can build the link map and suggest detours (README Р9).
 type linkReporter struct {
-	l             *slog.Logger
-	hostMap       *HostMap
-	lh            *LightHouse
-	w             EncWriter
-	self          netip.Addr // first vpn address of this node
-	amRelay       func() bool
+	l       *slog.Logger
+	hostMap *HostMap
+	lh      *LightHouse
+	w       EncWriter
+	self    netip.Addr // first vpn address of this node
+	amRelay func() bool
+	// chainReady is optional (nil: never ready); set before Start.
+	chainReady    func() bool
 	probeInterval func() time.Duration
 
 	interval atomic.Int64 // time.Duration; 0 = off
@@ -157,6 +159,9 @@ func (r *linkReporter) flags() uint32 {
 	var f uint32
 	if r.amRelay() {
 		f |= linkFlagAmRelay
+	}
+	if r.chainReady != nil && r.chainReady() {
+		f |= linkFlagChainReady
 	}
 	return f
 }
