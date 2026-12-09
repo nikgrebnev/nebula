@@ -208,3 +208,37 @@ func (c *Control) InjectChainDetour(target, relay, next netip.Addr) {
 		}
 	}
 }
+
+// TestRelay is a copy of one relay record, for e2e tests that have to see the
+// chain fields: ControlHostInfo only counts chain links and never shows which
+// record carries what.
+type TestRelay struct {
+	Type      int
+	State     int
+	PeerAddr  netip.Addr
+	ChainFrom netip.Addr
+	ChainTo   netip.Addr
+	ChainLink bool
+	ChainNext netip.Addr
+}
+
+// GetRelayRecords returns every relay record kept on the tunnel to peer,
+// chain links included, or nil when there is no such tunnel.
+func (c *Control) GetRelayRecords(peer netip.Addr) []TestRelay {
+	hi := c.f.hostMap.QueryVpnAddr(peer)
+	if hi == nil {
+		return nil
+	}
+	rs := &hi.relayState
+	rs.RLock()
+	defer rs.RUnlock()
+	var out []TestRelay
+	for _, r := range rs.relayForByIdx {
+		out = append(out, TestRelay{
+			Type: r.Type, State: r.State, PeerAddr: r.PeerAddr,
+			ChainFrom: r.Chain.from, ChainTo: r.Chain.to,
+			ChainLink: r.ChainLink, ChainNext: r.ChainNext,
+		})
+	}
+	return out
+}
