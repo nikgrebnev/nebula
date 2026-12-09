@@ -12,6 +12,7 @@ import (
 	"github.com/slackhq/nebula/iputil"
 
 	"github.com/slackhq/nebula/firewall"
+	"github.com/slackhq/nebula/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/ipv4"
@@ -840,4 +841,39 @@ func Test_newPacket_parsedFields(t *testing.T) {
 	require.NoError(t, newPacket(f6n, true, p))
 	assert.True(t, p.Fragment)
 	assert.True(t, p.FragAny)
+}
+
+// TestHandleHostRoaming_Uplinks pins down what roaming does with the uplink a
+// packet arrived on: the same peer address on another of our sockets is not a
+// roam (the send socket is the probe's choice), while a new peer address takes
+// the uplink it arrived on along with it.
+func TestHandleHostRoaming_Uplinks(t *testing.T) {
+	oldAddr := netip.MustParseAddrPort("203.0.113.1:4242")
+	newAddr := netip.MustParseAddrPort("198.51.100.7:4242")
+	tests := []struct {
+		name       string
+		via        ViaSender
+		wantAddr   netip.AddrPort
+		wantUplink uint8
+	}{
+		{"same address, other uplink", ViaSender{UdpAddr: oldAddr, Uplink: 1}, oldAddr, 0},
+		{"new address on uplink 1", ViaSender{UdpAddr: newAddr, Uplink: 1}, newAddr, 1},
+		{"through a relay", ViaSender{UdpAddr: newAddr, Uplink: 1, IsRelayed: true}, oldAddr, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lh := newTestLighthouse()
+			lh.remoteAllowList.Store(&RemoteAllowList{})
+			f := &Interface{l: test.NewLogger(), lightHouse: lh}
+			vpnAddrs := []netip.Addr{netip.MustParseAddr("10.128.0.2")}
+			hi := &HostInfo{vpnAddrs: vpnAddrs, remotes: NewRemoteList(vpnAddrs, nil)}
+			hi.SetRemoteVia(oldAddr, 0)
+
+			f.handleHostRoaming(hi, tt.via)
+
+			addr, uplink := hi.GetRemoteVia()
+			assert.Equal(t, tt.wantAddr, addr)
+			assert.Equal(t, tt.wantUplink, uplink)
+		})
+	}
 }

@@ -876,7 +876,7 @@ func (hm *HandshakeManager) beginHandshake(via ViaSender, packet []byte, h *head
 
 	hostinfo.remotes = f.lightHouse.QueryCache(vpnAddrs)
 	if !via.IsRelayed {
-		hostinfo.SetRemote(via.UdpAddr)
+		hostinfo.SetRemoteVia(via.UdpAddr, via.Uplink)
 	}
 	hostinfo.buildNetworks(f.myVpnNetworksTable, remoteCert.Certificate)
 
@@ -975,7 +975,7 @@ func (hm *HandshakeManager) continueHandshake(via ViaSender, hh *HandshakeHostIn
 	hostinfo.lastHandshakeTime = result.HandshakeTime
 
 	if !via.IsRelayed {
-		hostinfo.SetRemote(via.UdpAddr)
+		hostinfo.SetRemoteVia(via.UdpAddr, via.Uplink)
 	} else {
 		hostinfo.relayState.InsertRelayTo(via.relayHI.vpnAddrs[0])
 	}

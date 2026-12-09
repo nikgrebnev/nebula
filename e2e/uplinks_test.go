@@ -53,3 +53,50 @@ func TestUplinksRouterSeesAllAddrs(t *testing.T) {
 	myControl.Stop()
 	theirControl.Stop()
 }
+
+// TestUplinksReceiveOnSecond checks receiving on the second uplink end to
+// end: once the tunnel stands on uplink 0, the peer sends to the address of
+// uplink 1 instead. The packet must reach my tun, and the tunnel must stay on
+// the same peer address and on uplink 0: a peer writing to another of our
+// sockets is not a roam, the send socket is the probe's choice.
+func TestUplinksReceiveOnSecond(t *testing.T) {
+	ca, _, caKey, _ := cert_test.NewTestCaCert(cert.Version1, cert.Curve_CURVE25519, time.Now(), time.Now().Add(10*time.Minute), nil, nil, []string{})
+
+	myControl, myVpnIpNet, myUplinks, _ := newSimpleServerWithUplinks(cert.Version1, ca, caKey, "me  ", "10.128.0.1/24", 2, nil)
+	theirControl, theirVpnIpNet, theirUdpAddr, _ := newSimpleServer(cert.Version1, ca, caKey, "them", "10.128.0.2/24", nil)
+	myControl.InjectLightHouseAddr(theirVpnIpNet[0].Addr(), theirUdpAddr)
+
+	r := router.NewR(t, myControl, theirControl)
+	defer r.RenderFlow()
+
+	myControl.Start()
+	theirControl.Start()
+
+	myAddr, theirAddr := myVpnIpNet[0].Addr(), theirVpnIpNet[0].Addr()
+	myControl.InjectTunPacket(BuildTunUDPPacket(theirAddr, 80, myAddr, 80, []byte("Hi from me")))
+	r.RouteForAllUntilTxTun(theirControl)
+	assertTunnel(t, myAddr, theirAddr, myControl, theirControl, r)
+
+	before := myControl.GetHostInfoByVpnAddr(theirAddr, false)
+	require.NotNil(t, before)
+	require.Equal(t, uint8(0), before.CurrentUplink, "the tunnel came up on uplink 0")
+
+	theirControl.InjectTunPacket(BuildTunUDPPacket(myAddr, 80, theirAddr, 80, []byte("Hi on uplink 1")))
+	p := theirControl.GetFromUDP(true)
+	require.Equal(t, myUplinks[0], p.To, "them still sends to uplink 0")
+	p.To = myUplinks[1]
+	r.InjectUDPPacket(theirControl, myControl, p)
+
+	got := myControl.GetFromTun(true)
+	assertUdpPacket(t, []byte("Hi on uplink 1"), got, theirAddr, myAddr, 80, 80)
+
+	after := myControl.GetHostInfoByVpnAddr(theirAddr, false)
+	require.NotNil(t, after)
+	assert.Equal(t, before.CurrentRemote, after.CurrentRemote, "same peer address, no roam")
+	assert.Equal(t, theirUdpAddr, after.CurrentRemote)
+	assert.Equal(t, uint8(0), after.CurrentUplink, "a packet on uplink 1 does not move the tunnel")
+
+	r.RenderHostmaps("Final hostmaps", myControl, theirControl)
+	myControl.Stop()
+	theirControl.Stop()
+}

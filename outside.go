@@ -282,6 +282,11 @@ func (f *Interface) sendCloseTunnel(h *HostInfo) {
 	f.send(header.CloseTunnel, 0, h.ConnectionState, h, []byte{}, make([]byte, 12, 12), make([]byte, mtu))
 }
 
+// handleHostRoaming moves the tunnel to a new peer address. Only the address
+// is compared, not the uplink: the same peer address is reachable from every
+// one of our sockets, and which socket we send from is the probe's choice
+// (plan-mesh 089), not whichever socket the last packet happened to arrive on.
+// A peer writing to our second uplink is therefore not a roam.
 func (f *Interface) handleHostRoaming(hostinfo *HostInfo, via ViaSender) {
 	curRemote := hostinfo.GetRemote()
 	if !via.IsRelayed && curRemote != via.UdpAddr {
@@ -306,10 +311,11 @@ func (f *Interface) handleHostRoaming(hostinfo *HostInfo, via ViaSender) {
 		hostinfo.logger(f.l).Info("Host roamed to new udp ip/port.",
 			"udpAddr", curRemote,
 			"newAddr", via.UdpAddr,
+			"uplink", via.Uplink,
 		)
 		hostinfo.lastRoam = time.Now()
 		hostinfo.lastRoamRemote = curRemote
-		hostinfo.SetRemote(via.UdpAddr)
+		hostinfo.SetRemoteVia(via.UdpAddr, via.Uplink)
 	}
 
 }
