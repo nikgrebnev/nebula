@@ -1,13 +1,19 @@
 package nebula
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"slices"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/gaissmai/bart"
+	"github.com/slackhq/nebula/cert"
+	"github.com/slackhq/nebula/cert_test"
 	"github.com/slackhq/nebula/config"
 	"github.com/slackhq/nebula/test"
 	"github.com/stretchr/testify/assert"
@@ -521,4 +527,204 @@ func Test_Roster_AckOnLighthouseIgnored(t *testing.T) {
 	sendRoster(lh, rosL1, testRosterEntry(rosL2, []string{"203.0.113.3:4242"}, nil))
 	assert.Empty(t, lh.roster.entries)
 	assert.Empty(t, lh.addrMap)
+}
+
+// rosterTestWriter is an EncWriter with tunnels we set by hand.
+type rosterTestWriter struct {
+	mockEncWriter
+	mu         sync.Mutex
+	hosts      map[netip.Addr]*HostInfo
+	handshakes map[netip.Addr]int
+}
+
+func newRosterTestWriter() *rosterTestWriter {
+	return &rosterTestWriter{hosts: map[netip.Addr]*HostInfo{}, handshakes: map[netip.Addr]int{}}
+}
+
+func (w *rosterTestWriter) Handshake(a netip.Addr) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.handshakes[a]++
+}
+
+func (w *rosterTestWriter) GetHostInfo(a netip.Addr) *HostInfo {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.hosts[a]
+}
+
+func (w *rosterTestWriter) tunnel(vpn string, group string) {
+	a := netip.MustParseAddr(vpn)
+	c, _, _, _ := cert_test.NewTestCaCert(cert.Version2, cert.Curve_CURVE25519, time.Time{}, time.Time{}, nil, nil, nil)
+	inv := map[string]struct{}{group: {}}
+	hi := &HostInfo{ConnectionState: &ConnectionState{peerCert: &cert.CachedCertificate{Certificate: c, InvertedGroups: inv}}}
+	w.mu.Lock()
+	w.hosts[a] = hi
+	w.mu.Unlock()
+}
+
+func (w *rosterTestWriter) count(vpn string) int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.handshakes[netip.MustParseAddr(vpn)]
+}
+
+// rosterTickNode is a node with L1 in the config that heard of L2 from L1.
+func rosterTickNode(t *testing.T) (*LightHouse, *config.C, *rosterTestWriter) {
+	lh, c := rosterNode(t, "lh", rosL1)
+	w := newRosterTestWriter()
+	lh.ifce = w
+	sendRoster(lh, rosL1, testRosterEntry(rosL1, nil, nil), testRosterEntry(rosL2, []string{"203.0.113.3:4242"}, nil))
+	return lh, c, w
+}
+
+func lhStrings(lh *LightHouse) []string {
+	var out []string
+	for _, a := range lh.GetLighthouses() {
+		out = append(out, a.String())
+	}
+	return out
+}
+
+func Test_Roster_TickHandshakesCandidate(t *testing.T) {
+	lh, _, w := rosterTickNode(t)
+	t0 := time.Now()
+	lh.rosterTick(t0)
+	assert.Equal(t, 1, w.count(rosL2))
+	lh.rosterTick(t0.Add(5 * time.Second))
+	assert.Equal(t, 1, w.count(rosL2))
+	lh.rosterTick(t0.Add(31 * time.Second))
+	assert.Equal(t, 2, w.count(rosL2))
+	assert.Equal(t, 0, w.count(rosL1), "config lighthouses are not probed")
+}
+
+func Test_Roster_TickPromotesWithGroup(t *testing.T) {
+	lh, _, w := rosterTickNode(t)
+	w.tunnel(rosL2, "lh")
+	lh.rosterTick(time.Now())
+	assert.Equal(t, []string{rosL1, rosL2}, lhStrings(lh))
+	assert.True(t, lh.IsLighthouseAddr(netip.MustParseAddr(rosL2)))
+	assert.Equal(t, rosterActive, rosterEntryOf(lh, rosL2).state)
+	assert.Equal(t, 0, w.count(rosL2))
+}
+
+type warnCounter struct {
+	slog.Handler
+	mu sync.Mutex
+	n  int
+}
+
+func (h *warnCounter) Enabled(context.Context, slog.Level) bool { return true }
+func (h *warnCounter) Handle(_ context.Context, r slog.Record) error {
+	if r.Level == slog.LevelWarn {
+		h.mu.Lock()
+		h.n++
+		h.mu.Unlock()
+	}
+	return nil
+}
+
+func Test_Roster_TickRejectsWithoutGroup(t *testing.T) {
+	lh, _, w := rosterTickNode(t)
+	wc := &warnCounter{}
+	lh.l = slog.New(wc)
+	w.tunnel(rosL2, "front")
+	now := time.Now()
+	lh.rosterTick(now)
+	lh.rosterTick(now.Add(5 * time.Second))
+	assert.Equal(t, rosterRejected, rosterEntryOf(lh, rosL2).state)
+	assert.Empty(t, rosterAddrs(lh, rosL2))
+	assert.Equal(t, []string{rosL1}, lhStrings(lh))
+	assert.Equal(t, 1, wc.n)
+	assert.True(t, rosterEntryOf(lh, rosL2).logged)
+}
+
+func Test_Roster_RejectedPromotedLater(t *testing.T) {
+	lh, _, w := rosterTickNode(t)
+	w.tunnel(rosL2, "front")
+	now := time.Now()
+	lh.rosterTick(now)
+	require.Equal(t, rosterRejected, rosterEntryOf(lh, rosL2).state)
+	w.tunnel(rosL2, "lh")
+	lh.rosterTick(now.Add(5 * time.Second))
+	assert.Equal(t, rosterActive, rosterEntryOf(lh, rosL2).state)
+	assert.Equal(t, []string{rosL1, rosL2}, lhStrings(lh))
+	assert.Equal(t, []string{"203.0.113.3:4242"}, rosterAddrs(lh, rosL2), "addresses come back")
+}
+
+func Test_Roster_AcceptsRosterFromPromoted(t *testing.T) {
+	lh, _, w := rosterTickNode(t)
+	sendRoster(lh, rosL2, testRosterEntry(rosL3, []string{"203.0.113.5:4242"}, nil))
+	assert.Nil(t, rosterEntryOf(lh, rosL3), "candidate is not trusted yet")
+	w.tunnel(rosL2, "lh")
+	lh.rosterTick(time.Now())
+	sendRoster(lh, rosL2, testRosterEntry(rosL3, []string{"203.0.113.5:4242"}, nil))
+	require.NotNil(t, rosterEntryOf(lh, rosL3))
+	assert.Equal(t, []string{"203.0.113.5:4242"}, rosterAddrs(lh, rosL3))
+}
+
+func Test_Roster_HostsReloadKeepsLearned(t *testing.T) {
+	lh, c, w := rosterTickNode(t)
+	w.tunnel(rosL2, "lh")
+	lh.rosterTick(time.Now())
+	require.NoError(t, c.ReloadConfigString(rosterNodeYAML("lh", rosL1, rosL3)))
+	assert.Equal(t, []string{rosL1, rosL3, rosL2}, lhStrings(lh))
+}
+
+func Test_Roster_HostsReloadLearnedBecomesConfig(t *testing.T) {
+	lh, c, w := rosterTickNode(t)
+	w.tunnel(rosL2, "lh")
+	lh.rosterTick(time.Now())
+	require.NoError(t, c.ReloadConfigString(rosterNodeYAML("lh", rosL1, rosL2)))
+	assert.Equal(t, []string{rosL1, rosL2}, lhStrings(lh))
+	assert.Equal(t, rosterFromConfig, rosterEntryOf(lh, rosL2).source)
+}
+
+func Test_Roster_HostsReloadDropsConfigLighthouse(t *testing.T) {
+	lh, c, w := rosterTickNode(t)
+	require.NoError(t, c.ReloadConfigString(rosterNodeYAML("lh")))
+	assert.Empty(t, lhStrings(lh))
+	assert.Equal(t, rosterCandidate, rosterEntryOf(lh, rosL1).state)
+	assert.Equal(t, rosterCandidate, rosterEntryOf(lh, rosL2).state)
+	w.tunnel(rosL2, "lh")
+	w.tunnel(rosL1, "lh")
+	lh.rosterTick(time.Now().Add(time.Second))
+	assert.Equal(t, []string{rosL1, rosL2}, lhStrings(lh))
+}
+
+func Test_Roster_GroupOffDemotes(t *testing.T) {
+	lh, c, w := rosterTickNode(t)
+	w.tunnel(rosL2, "lh")
+	lh.rosterTick(time.Now())
+	require.Len(t, lh.GetLighthouses(), 2)
+	require.NoError(t, c.ReloadConfigString(rosterNodeYAML("", rosL1)))
+	assert.Equal(t, []string{rosL1}, lhStrings(lh))
+}
+
+func Test_Roster_TickWithoutInterface(t *testing.T) {
+	lh, _ := rosterNode(t, "lh", rosL1)
+	lh.ifce = nil
+	assert.NotPanics(t, func() { lh.rosterTick(time.Now()) })
+}
+
+func Test_Roster_TickConcurrentWithAck(t *testing.T) {
+	lh, _, w := rosterTickNode(t)
+	w.tunnel(rosL2, "lh")
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			sendRoster(lh, rosL1, testRosterEntry(rosL1, nil, nil), testRosterEntry(rosL2, []string{fmt.Sprintf("203.0.113.3:%d", 4000+i%3)}, nil))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		now := time.Now()
+		for i := 0; i < 200; i++ {
+			lh.rosterTick(now.Add(time.Duration(i) * time.Second))
+		}
+	}()
+	wg.Wait()
+	assert.Equal(t, []string{rosL1, rosL2}, lhStrings(lh))
 }

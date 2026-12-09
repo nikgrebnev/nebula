@@ -13,6 +13,11 @@ import (
 	"github.com/slackhq/nebula/util"
 )
 
+const (
+	rosterTick     = 5 * time.Second
+	rosterRetryGap = 30 * time.Second // between handshake attempts to one candidate
+)
+
 // A roster rides in every HostUpdateNotificationAck, so it must stay small:
 // well under one underlay packet even on the lowmtu path to fi1.
 const (
@@ -153,7 +158,8 @@ type rosterEntry struct {
 	bySender map[netip.Addr][]netip.AddrPort // last list from each lighthouse
 	applied  []netip.AddrPort                // union last written to the RemoteList
 	lastSeen time.Time
-	logged   bool // rejection already logged once
+	logged   bool      // rejection already logged once
+	nextTry  time.Time // earliest next handshake attempt to a candidate
 }
 
 // lhRoster is what this node learned from lighthouse rosters.
@@ -428,7 +434,250 @@ func (lh *LightHouse) reloadRosterGroup(group string, initial bool) {
 	for _, vpn := range forgotten {
 		lh.clearRosterAddrs(vpn)
 	}
+	if len(forgotten) > 0 {
+		lh.applyEffectiveLighthouses()
+	}
 	if !initial && group != old {
 		lh.l.Info("lighthouse.roster_group has changed", "group", group, "forgotten", len(forgotten))
 	}
+}
+
+// applyEffectiveLighthouses is the only writer of lh.lighthouses: the
+// lighthouses of the config in config order, then the verified ones learned
+// from rosters by ascending address. It reports whether the list changed.
+func (lh *LightHouse) applyEffectiveLighthouses() bool {
+	r := lh.roster
+	if r == nil { // a LightHouse built by hand in a test
+		return lh.storeEffective(nil)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return lh.applyEffectiveLocked()
+}
+
+// applyEffectiveLocked needs roster.mu. Storing under it keeps two callers
+// from publishing their lists in the opposite order of computing them.
+func (lh *LightHouse) applyEffectiveLocked() bool {
+	var cfg []netip.Addr
+	if p := lh.configLighthouses.Load(); p != nil {
+		cfg = *p
+	}
+	var learned []netip.Addr
+	for vpn, e := range lh.roster.entries {
+		if e.state == rosterActive && !slices.Contains(cfg, vpn) {
+			learned = append(learned, vpn)
+		}
+	}
+	slices.SortFunc(learned, func(a, b netip.Addr) int { return a.Compare(b) })
+	return lh.storeEffective(append(slices.Clone(cfg), learned...))
+}
+
+func (lh *LightHouse) storeEffective(list []netip.Addr) bool {
+	if list == nil {
+		if p := lh.configLighthouses.Load(); p != nil {
+			list = slices.Clone(*p)
+		} else {
+			list = []netip.Addr{}
+		}
+	}
+	var old []netip.Addr
+	if p := lh.lighthouses.Load(); p != nil {
+		old = *p
+	}
+	lh.lighthouses.Store(&list)
+	return !slices.Equal(old, list)
+}
+
+// reloadRosterSources runs after lighthouse.hosts changed: an entry now in
+// the config is trusted as such, one that left it must prove itself again.
+func (lh *LightHouse) reloadRosterSources(cfg []netip.Addr) {
+	r := lh.roster
+	if r == nil {
+		lh.applyEffectiveLighthouses()
+		return
+	}
+	r.applyMu.Lock()
+	defer r.applyMu.Unlock()
+	r.mu.Lock()
+	for vpn, e := range r.entries {
+		inCfg := slices.Contains(cfg, vpn)
+		switch {
+		case inCfg && e.source != rosterFromConfig:
+			e.source, e.state, e.applied = rosterFromConfig, rosterActive, nil
+		case !inCfg && e.source == rosterFromConfig:
+			e.source, e.state = rosterFromRoster, rosterCandidate
+		}
+	}
+	r.dirty = true
+	lh.applyEffectiveLocked()
+	r.mu.Unlock()
+	lh.writeRosterUnions()
+}
+
+// writeRosterUnions writes the addresses that are due. Needs applyMu.
+func (lh *LightHouse) writeRosterUnions() {
+	r := lh.roster
+	r.mu.Lock()
+	due := r.changedUnions()
+	r.mu.Unlock()
+	for _, a := range due {
+		lh.setRosterAddrs(a.vpn, a.addrs)
+	}
+}
+
+// startRosterWorker is started once from StartUpdateWorker.
+func (lh *LightHouse) startRosterWorker() {
+	go func() {
+		t := time.NewTicker(rosterTick)
+		defer t.Stop()
+		for {
+			select {
+			case <-lh.ctx.Done():
+				return
+			case now := <-t.C:
+				lh.rosterTick(now)
+			}
+		}
+	}()
+}
+
+type rosterSnap struct {
+	vpn     netip.Addr
+	state   rosterState
+	nextTry time.Time
+}
+
+// rosterVerdict is what one tick decided about one entry.
+type rosterVerdict struct {
+	snap    rosterSnap
+	promote bool
+	reject  bool
+	name    string
+	retry   bool // a handshake was started
+}
+
+// rosterTick is one pass over the candidates: start a tunnel to each, and once
+// a tunnel exists, trust the host as a lighthouse only if its certificate
+// carries roster_group. Only our CA can sign such a certificate, so a wrong or
+// forged roster cannot make a stranger a lighthouse (plan-mesh Р28).
+func (lh *LightHouse) rosterTick(now time.Time) {
+	w := lh.ifce
+	r := lh.roster
+	if w == nil || r == nil || lh.amLighthouse {
+		return
+	}
+	group, snaps := r.snapshot()
+	if group == "" {
+		return
+	}
+	var verdicts []rosterVerdict
+	for _, s := range snaps {
+		if v, ok := lh.judge(w, s, group, now); ok {
+			verdicts = append(verdicts, v)
+		}
+	}
+	if len(verdicts) > 0 {
+		lh.finishRosterTick(verdicts, group)
+	}
+}
+
+func (r *lhRoster) snapshot() (string, []rosterSnap) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []rosterSnap
+	for vpn, e := range r.entries {
+		if e.state != rosterActive {
+			out = append(out, rosterSnap{vpn: vpn, state: e.state, nextTry: e.nextTry})
+		}
+	}
+	slices.SortFunc(out, func(a, b rosterSnap) int { return a.vpn.Compare(b.vpn) })
+	return r.group, out
+}
+
+func (lh *LightHouse) judge(w EncWriter, s rosterSnap, group string, now time.Time) (rosterVerdict, bool) {
+	v := rosterVerdict{snap: s}
+	hi := w.GetHostInfo(s.vpn)
+	if hi == nil {
+		if s.state != rosterCandidate || now.Before(s.nextTry) {
+			return v, false
+		}
+		w.Handshake(s.vpn)
+		v.retry = true
+		v.snap.nextTry = now.Add(rosterRetryGap)
+		return v, true
+	}
+	c := hi.GetCert()
+	if c == nil {
+		return v, false
+	}
+	v.name = c.Certificate.Name()
+	if _, ok := c.InvertedGroups[group]; ok {
+		v.promote = true
+	} else if s.state == rosterCandidate {
+		v.reject = true
+	} else {
+		return v, false
+	}
+	return v, true
+}
+
+func (lh *LightHouse) finishRosterTick(verdicts []rosterVerdict, group string) {
+	r := lh.roster
+	r.applyMu.Lock()
+	defer r.applyMu.Unlock()
+
+	var promoted, rejected []rosterVerdict
+	senders := map[netip.Addr][]netip.Addr{}
+	warn := map[netip.Addr]bool{}
+	r.mu.Lock()
+	for _, v := range verdicts {
+		e := r.entries[v.snap.vpn]
+		if e == nil || e.state != v.snap.state {
+			continue
+		}
+		switch {
+		case v.retry:
+			e.nextTry = v.snap.nextTry
+		case v.promote:
+			e.state, e.applied, e.logged, r.dirty = rosterActive, nil, false, true
+			promoted = append(promoted, v)
+			senders[e.vpn] = sortedSenders(e)
+		case v.reject:
+			e.state, e.applied, r.dirty = rosterRejected, nil, true
+			rejected = append(rejected, v)
+			senders[e.vpn] = sortedSenders(e)
+			warn[e.vpn], e.logged = !e.logged, true
+		}
+	}
+	changed := false
+	if len(promoted) > 0 {
+		changed = lh.applyEffectiveLocked()
+	}
+	r.mu.Unlock()
+
+	for _, v := range rejected {
+		lh.clearRosterAddrs(v.snap.vpn)
+		if warn[v.snap.vpn] {
+			lh.l.Warn(fmt.Sprintf("roster lists %s as a lighthouse, but its certificate lacks group %q; ignoring it", v.snap.vpn, group),
+				"name", v.name, "senders", senders[v.snap.vpn])
+		}
+	}
+	if len(promoted) > 0 {
+		lh.writeRosterUnions()
+	}
+	for _, v := range promoted {
+		lh.l.Info("learned lighthouse", "vpnAddr", v.snap.vpn, "name", v.name, "senders", senders[v.snap.vpn])
+	}
+	if changed {
+		lh.TriggerUpdate()
+	}
+}
+
+func sortedSenders(e *rosterEntry) []netip.Addr {
+	out := make([]netip.Addr, 0, len(e.bySender))
+	for s := range e.bySender {
+		out = append(out, s)
+	}
+	slices.SortFunc(out, func(a, b netip.Addr) int { return a.Compare(b) })
+	return out
 }

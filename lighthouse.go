@@ -67,7 +67,8 @@ type LightHouse struct {
 	configLighthouses atomic.Pointer[[]netip.Addr]
 
 	// roster is what this node learned from lighthouse rosters (plan-mesh Р26).
-	roster *lhRoster
+	roster     *lhRoster
+	rosterOnce sync.Once
 
 	// rosterOut is what a lighthouse puts in every host update ack (plan-mesh Р26).
 	rosterOut atomic.Pointer[[]*LighthouseEntry]
@@ -348,8 +349,8 @@ func (lh *LightHouse) reload(c *config.C, initial bool) error {
 			return err
 		}
 
-		lh.lighthouses.Store(&lhList)
 		lh.configLighthouses.Store(&lhList)
+		lh.reloadRosterSources(lhList)
 		if !initial {
 			//NOTE: we are not tearing down existing lighthouse connections because they might be used for non lighthouse traffic
 			lh.l.Info("lighthouse.hosts has changed")
@@ -907,6 +908,12 @@ func (lh *LightHouse) innerQueryServer(addr netip.Addr, nb, out []byte) {
 }
 
 func (lh *LightHouse) StartUpdateWorker() {
+	// StartUpdateWorker is called again whenever the interval changes, hence
+	// the Once. The roster block also runs with interval 0.
+	if !lh.amLighthouse {
+		lh.rosterOnce.Do(lh.startRosterWorker)
+	}
+
 	interval := lh.GetUpdateInterval()
 	if lh.amLighthouse || interval == 0 {
 		return
