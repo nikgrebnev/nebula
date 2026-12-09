@@ -4,6 +4,7 @@ package nebula
 
 import (
 	"net/netip"
+	"time"
 
 	"github.com/slackhq/nebula/header"
 	"github.com/slackhq/nebula/overlay"
@@ -165,4 +166,24 @@ func (c *Control) GetCertState() *CertState {
 
 func (c *Control) ReHandshake(vpnIp netip.Addr) {
 	c.f.handshakeManager.StartHandshake(vpnIp, nil)
+}
+
+// LinkMapOrigins lists the origins the lighthouse holds fresh rows for.
+func (c *Control) LinkMapOrigins() []netip.Addr {
+	var out []netip.Addr
+	for _, row := range c.f.lightHouse.linkMap.snapshot(time.Now()) {
+		out = append(out, row.Origin)
+	}
+	return out
+}
+
+// LinkMapEntries is the number of fresh entries in origin's row, -1 if
+// there is no row.
+func (c *Control) LinkMapEntries(origin netip.Addr) int {
+	for _, row := range c.f.lightHouse.linkMap.snapshot(time.Now()) {
+		if row.Origin == origin {
+			return len(row.Entries)
+		}
+	}
+	return -1
 }

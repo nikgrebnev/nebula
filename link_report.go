@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"math"
+	"net/netip"
 	"slices"
 	"sync/atomic"
 	"time"
@@ -77,6 +78,7 @@ type linkReporter struct {
 	hostMap       *HostMap
 	lh            *LightHouse
 	w             EncWriter
+	self          netip.Addr // first vpn address of this node
 	amRelay       func() bool
 	probeInterval func() time.Duration
 
@@ -94,12 +96,13 @@ type linkReporter struct {
 }
 
 func newLinkReporterFromConfig(l *slog.Logger, c *config.C, hm *HostMap, lh *LightHouse, w EncWriter,
-	amRelay func() bool, probeInterval func() time.Duration) *linkReporter {
+	self netip.Addr, amRelay func() bool, probeInterval func() time.Duration) *linkReporter {
 	r := &linkReporter{
 		l:             l,
 		hostMap:       hm,
 		lh:            lh,
 		w:             w,
+		self:          self,
 		amRelay:       amRelay,
 		probeInterval: probeInterval,
 		trigger:       make(chan struct{}, 1),
@@ -143,7 +146,7 @@ func (r *linkReporter) report(now time.Time) {
 		r.deliver(&NebulaMeta{
 			Type:    NebulaMeta_LinkReport,
 			Details: &NebulaMetaDetails{Links: chunk, Seq: seq, Flags: flags},
-		})
+		}, now)
 	}
 	if r.l.Enabled(context.Background(), slog.LevelDebug) {
 		r.l.Debug("Link report sent", "seq", seq, "entries", len(entries), "messages", len(chunks))
@@ -158,9 +161,14 @@ func (r *linkReporter) flags() uint32 {
 	return f
 }
 
-// deliver sends one message to each lighthouse. On a lighthouse the list is
-// empty and nothing leaves; its own report is handled by the map code (043b).
-func (r *linkReporter) deliver(meta *NebulaMeta) {
+// deliver sends one message to each lighthouse. A lighthouse has no
+// lighthouse.hosts, so it stores its own report itself and tells the other
+// lighthouses about it as a forward from itself (README Р11).
+func (r *linkReporter) deliver(meta *NebulaMeta, now time.Time) {
+	if r.lh.linkMap != nil {
+		r.deliverOwn(meta, now)
+		return
+	}
 	n, err := meta.MarshalTo(r.pb)
 	if err != nil {
 		r.l.Error("Failed to marshal link report", "error", err)
@@ -171,6 +179,14 @@ func (r *linkReporter) deliver(meta *NebulaMeta) {
 		r.w.SendMessageToVpnAddr(header.LightHouse, 0, addr, r.pb[:n], r.nb, r.out)
 	}
 	r.lh.metricTx(NebulaMeta_LinkReport, int64(len(lighthouses)))
+}
+
+// deliverOwn applies the report to the local map and then forwards it. The
+// order matters: forwardLinkReport rewrites Type and Origin of meta in place.
+func (r *linkReporter) deliverOwn(meta *NebulaMeta, now time.Time) {
+	d := meta.Details
+	r.lh.linkMap.apply(r.self, d.Seq, d.Flags, d.Links, now)
+	r.lh.forwardLinkReport(r.w, meta, r.self, netip.Addr{}, r.pb, r.nb, r.out)
 }
 
 // Nudge asks for an unscheduled report. Safe on a nil reporter and never

@@ -177,3 +177,26 @@ func Test_LightHouseHandler_ForwardAcceptedOnlyFromSyncWith(t *testing.T) {
 		})
 	}
 }
+
+func Test_LinkReporter_LighthouseAppliesOwnReport(t *testing.T) {
+	lh, c, _ := syncLighthouse(t, true, syncList("10.128.0.2"))
+	t0 := time.Now()
+	hm := newHostMap(lh.l)
+	peer := netip.MustParseAddr("10.128.0.20")
+	hm.Hosts[peer] = hostWithStats(peer.String(), map[pathKey]pathStat{{}: statRTT(t0, 10*time.Millisecond, ".")})
+	w := &linkTestWriter{}
+	r := newLinkReporterFromConfig(lh.l, c, hm, lh, w, syncA,
+		func() bool { return true }, func() time.Duration { return time.Minute })
+
+	r.report(t0)
+
+	rows := lh.linkMap.snapshot(t0)
+	require.Len(t, rows, 1)
+	assert.Equal(t, syncA, rows[0].Origin)
+	assert.Len(t, rows[0].Entries, 1)
+	got := w.to(syncB)
+	require.Len(t, got, 1)
+	assert.Equal(t, NebulaMeta_LinkReportForward, got[0].Type)
+	assert.Equal(t, syncA, protoAddrOrZero(got[0].Details.Origin))
+	require.Len(t, got[0].Details.Links, 1)
+}

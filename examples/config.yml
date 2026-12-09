@@ -59,6 +59,13 @@ lighthouse:
   # (timers.path_probe_interval) to the lighthouses for the link map.
   # 0 or unset disables it. Reloadable.
   #link_report_interval: 30s
+  # sync_with lists the other lighthouses (vpn addresses). Every link
+  # report this lighthouse receives directly is passed on to them, so
+  # each lighthouse sees the whole map even when a node cannot reach it.
+  # Only for am_lighthouse: true; each entry needs a static_host_map
+  # entry. Reloadable.
+  #sync_with:
+  #  - "192.168.100.2"
 
   # hosts is a list of lighthouse hosts this node should report to and query from
   # IMPORTANT: THIS SHOULD BE EMPTY ON LIGHTHOUSE NODES

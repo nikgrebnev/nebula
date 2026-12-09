@@ -334,7 +334,7 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 	networkChanges := udp.NewNetworkChangeMonitor(ctx, l, c)
 
 	linkReporter := newLinkReporterFromConfig(l, c, hostMap, lightHouse, ifce,
-		ifce.relayManager.GetAmRelay, connManager.probeInterval)
+		ifce.myVpnAddrs[0], ifce.relayManager.GetAmRelay, connManager.probeInterval)
 	// Set before ctrl.Start(), so judgePathProbe never races with this write.
 	connManager.linkReporter = linkReporter
 

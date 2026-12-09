@@ -202,7 +202,7 @@ func newTestReporter(t *testing.T, n int, lighthouses ...netip.Addr) (*linkRepor
 	lh.lighthouses.Store(&lighthouses)
 	w := &linkTestWriter{}
 	c := config.NewC(l)
-	r := newLinkReporterFromConfig(l, c, hm, lh, w, func() bool { return true },
+	r := newLinkReporterFromConfig(l, c, hm, lh, w, netip.Addr{}, func() bool { return true },
 		func() time.Duration { return time.Minute })
 	return r, w, t0
 }
@@ -274,7 +274,7 @@ func Test_LinkReporter_Reload(t *testing.T) {
 	c := config.NewC(l)
 	require.NoError(t, c.LoadString("lighthouse:\n  interval: 60\n"))
 	r := newLinkReporterFromConfig(l, c, newHostMap(l), newTestLighthouse(), &linkTestWriter{},
-		func() bool { return false }, func() time.Duration { return time.Minute })
+		netip.Addr{}, func() bool { return false }, func() time.Duration { return time.Minute })
 	assert.Equal(t, int64(0), r.interval.Load())
 
 	require.NoError(t, c.ReloadConfigString("lighthouse:\n  link_report_interval: 30s\n"))
