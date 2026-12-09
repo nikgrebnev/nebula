@@ -116,7 +116,8 @@ func (cm *connectionManager) reload(c *config.C, initial bool) {
 		}
 	}
 
-	if initial || c.HasChanged("timers.path_probe_interval") || c.HasChanged("timers.path_probe_margin") {
+	if initial || c.HasChanged("timers.path_probe_interval") || c.HasChanged("timers.path_probe_margin") ||
+		c.HasChanged("timers.path_probe_spread") {
 		old := time.Duration(cm.pathProbeInterval.Load())
 		cm.pathProbeInterval.Store((int64)(c.GetDuration("timers.path_probe_interval", 0)))
 		cm.pathProbeMargin.Store((int64)(c.GetDuration("timers.path_probe_margin", 10*time.Millisecond)))
@@ -125,12 +126,14 @@ func (cm *connectionManager) reload(c *config.C, initial bool) {
 			cm.l.Info("Path probe configured",
 				"interval", time.Duration(cm.pathProbeInterval.Load()),
 				"margin", time.Duration(cm.pathProbeMargin.Load()),
+				"spread", cm.pathProbeSpread.Load(),
 			)
 		} else {
 			cm.l.Info("Path probe interval has changed",
 				"oldDuration", old,
 				"newDuration", time.Duration(cm.pathProbeInterval.Load()),
 				"margin", time.Duration(cm.pathProbeMargin.Load()),
+				"spread", cm.pathProbeSpread.Load(),
 			)
 		}
 	}

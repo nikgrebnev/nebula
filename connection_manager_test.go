@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"net/netip"
+	"strconv"
 	"testing"
 	"time"
 
@@ -650,4 +651,44 @@ func Test_ConnectionManager_PathRecheck(t *testing.T) {
 	nc.pathRecheckInterval.Store(0)
 	nc.tryRehandshake(newPeer("172.1.1.8", time.Hour))
 	assert.Equal(t, 1, pending(), "with the interval unset nothing new should start")
+}
+
+// A changed path_probe_spread alone must take effect on reload; before, only interval or margin
+// changes re-read the probe settings and a spread-only HUP was silently ignored.
+func Test_ConnectionManager_ReloadSpreadAlone(t *testing.T) {
+	yaml := func(interval string, spread int) string {
+		s := "timers:\n  path_probe_interval: " + interval + "\n  path_probe_margin: 10ms\n"
+		if spread >= 0 {
+			s += "  path_probe_spread: " + strconv.Itoa(spread) + "\n"
+		}
+		return s
+	}
+
+	tests := []struct {
+		name         string
+		start, after string
+		wantInterval time.Duration
+		wantSpread   int64
+	}{
+		{"spread alone", yaml("2m", 0), yaml("2m", 15), 2 * time.Minute, 15},
+		{"interval alone keeps spread", yaml("2m", 15), yaml("3m", 15), 3 * time.Minute, 15},
+		{"nothing changed", yaml("2m", 15), yaml("2m", 15), 2 * time.Minute, 15},
+		{"spread removed", yaml("2m", 15), yaml("2m", -1), 2 * time.Minute, 0},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			l := test.NewLogger()
+			conf := config.NewC(l)
+			require.NoError(t, conf.LoadString(tc.start))
+			hostMap := newHostMap(l)
+			punchy := NewPunchyFromConfig(l, conf, nil)
+			nc := newConnectionManagerFromConfig(l, conf, hostMap, punchy)
+
+			require.NoError(t, conf.ReloadConfigString(tc.after))
+			assert.Equal(t, int64(tc.wantInterval), nc.pathProbeInterval.Load())
+			assert.Equal(t, int64(10*time.Millisecond), nc.pathProbeMargin.Load())
+			assert.Equal(t, tc.wantSpread, nc.pathProbeSpread.Load())
+		})
+	}
 }
