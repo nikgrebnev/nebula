@@ -108,6 +108,11 @@ type LightHouse struct {
 	// replaced whole, never edited, so readers need no lock.
 	detours atomic.Pointer[detourSnap]
 
+	// pinnedChains are two-relay detours written by hand. In production it
+	// stays empty: only InjectChainDetour (the e2e tester) fills it, until
+	// the calculation of chains (069) exists. Nothing but chainDetours reads it.
+	pinnedChains atomic.Pointer[map[netip.Addr][]detour]
+
 	// lastMapPushWarn is the time (UnixNano) of the last "MapPush from a
 	// non-lighthouse" log line. It lives here, not in the handler, because
 	// there are several handlers and the limit is per process.

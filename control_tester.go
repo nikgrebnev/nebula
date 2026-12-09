@@ -4,6 +4,7 @@ package nebula
 
 import (
 	"net/netip"
+	"slices"
 	"time"
 
 	"github.com/slackhq/nebula/header"
@@ -186,4 +187,24 @@ func (c *Control) LinkMapEntries(origin netip.Addr) int {
 		}
 	}
 	return -1
+}
+
+// InjectChainDetour adds a two-relay detour to target (through relay, then
+// next) by hand. The detour cache is left alone: chainDetours reads the
+// injected set itself, so the chain is visible at once.
+func (c *Control) InjectChainDetour(target, relay, next netip.Addr) {
+	lh := c.f.lightHouse
+	for {
+		old := lh.pinnedChains.Load()
+		m := map[netip.Addr][]detour{}
+		if old != nil {
+			for k, v := range *old {
+				m[k] = slices.Clone(v)
+			}
+		}
+		m[target] = append(m[target], detour{Target: target, Relay: relay, Chain: next})
+		if lh.pinnedChains.CompareAndSwap(old, &m) {
+			return
+		}
+	}
 }

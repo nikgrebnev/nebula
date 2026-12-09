@@ -624,8 +624,10 @@ func (cm *connectionManager) maybePathProbe(hostinfo *HostInfo, nb, out []byte, 
 
 	round := cm.probeRound.Add(1)
 	relays := cm.probeCandidates(hostinfo, now)
-	legs := hostinfo.startPathProbe(round, now, relays)
+	legs := hostinfo.startPathProbeChains(round, now, relays, cm.chainLegs(hostinfo, relays))
 	if len(legs) == 0 {
+		// No path at all is the case chains exist for.
+		hostinfo.wantChain.Store(true)
 		// Say why nothing was measured. Silence here is indistinguishable from
 		// a broken feature, which cost real time to work out once already.
 		cm.l.Debug("Path probe skipped",
@@ -704,6 +706,59 @@ func (cm *connectionManager) probeCandidates(hostinfo *HostInfo, now time.Time) 
 	}
 	for _, r := range cm.mapCandidates(hostinfo, now) {
 		add(r)
+	}
+	for _, r := range cm.chainCandidates(hostinfo, now) {
+		add(r)
+	}
+	return out
+}
+
+// chainCandidates orders chains to this peer when the last round found no
+// path that answers, and returns the first relays of the chains that are
+// already established. The order is repeated every round until it is
+// answered, as askForRelay does for a one-hop relay.
+func (cm *connectionManager) chainCandidates(hostinfo *HostInfo, now time.Time) []netip.Addr {
+	rm, lh := cm.intf.relayManager, cm.intf.lightHouse
+	if rm == nil || lh == nil || !hostinfo.wantChain.Load() || !rm.GetUseChains() || !rm.GetUseRelays() {
+		return nil
+	}
+	target := hostinfo.vpnAddrs[0]
+	var out []netip.Addr
+	for _, d := range lh.chainDetours(target, now, maxChainsPerTarget) {
+		if !rm.chainUsable(cm.intf, hostinfo, target, d) {
+			continue
+		}
+		hiR1 := cm.intf.hostMap.QueryVpnAddr(d.Relay)
+		if hiR1 == nil || !hiR1.GetRemote().IsValid() {
+			cm.reachMapRelay(d.Relay)
+			continue
+		}
+		if rec, ok := hiR1.relayState.QueryRelayForByIp(target); ok && rec.State == Established && rec.ChainNext == d.Chain {
+			out = append(out, d.Relay)
+			continue
+		}
+		rm.requestChainRelay(cm.intf, hostinfo.logger(cm.l), slog.LevelDebug, hiR1, target, d.Chain)
+	}
+	return out
+}
+
+// chainLegs names, for each relay of the round, the second relay when the
+// relay record kept for this peer is a chain.
+func (cm *connectionManager) chainLegs(hostinfo *HostInfo, relays []netip.Addr) map[netip.Addr]netip.Addr {
+	var out map[netip.Addr]netip.Addr
+	for _, r := range relays {
+		hi := cm.intf.hostMap.QueryVpnAddr(r)
+		if hi == nil {
+			continue
+		}
+		rec, ok := hi.relayState.QueryRelayForByIp(hostinfo.vpnAddrs[0])
+		if !ok || rec.State != Established || !rec.ChainNext.IsValid() {
+			continue
+		}
+		if out == nil {
+			out = map[netip.Addr]netip.Addr{}
+		}
+		out[r] = rec.ChainNext
 	}
 	return out
 }
@@ -823,6 +878,8 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 	}
 
 	if p.measureOnly {
+		// A lone path that stayed silent is a reason to look for a chain.
+		hostinfo.wantChain.Store(!p.legs[0].got)
 		// One path offers no choice: the round exists to feed the link map.
 		// Judging it would only ever confirm the path or log silence as news.
 		if cm.l.Enabled(context.Background(), slog.LevelDebug) {
@@ -848,12 +905,17 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 		if !ok {
 			continue
 		}
-		live = append(live, probeLeg{relay: l.relay, rtt: typ, got: true})
+		live = append(live, probeLeg{relay: l.relay, chainNext: l.chainNext, rtt: typ, got: true})
 	}
+	live = dropChainsWhenSingleHop(live)
 
 	// Among paths that measure the same, spread the load instead of piling every
 	// pair onto the single fastest relay. See chooseLeg for why.
 	best, haveBest := chooseLeg(live, int(cm.pathProbeSpread.Load()), cm.pairSeed(hostinfo))
+
+	// Chains are the last resort: ask for them while nothing live remains
+	// that is not a chain, and stop asking once a round chose a path.
+	hostinfo.wantChain.Store(!haveBest)
 
 	if !haveBest {
 		// Silence is not evidence that the path in use is bad, so nothing moves.
@@ -874,11 +936,12 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 	// cost when it is answering.
 	current, haveCurrent := p.leg(pinned)
 	if haveCurrent {
-		if typ, ok := hostinfo.pathTypical(pathKey{relay: pinned}); ok {
+		if typ, ok := hostinfo.pathTypical(current.key()); ok {
 			current.rtt = typ
 		}
 	}
-	if haveCurrent && best.rtt+margin >= current.rtt {
+	chainToSingle := haveCurrent && current.isChain() && !best.isChain()
+	if haveCurrent && !chainToSingle && best.rtt+margin >= current.rtt {
 		cm.l.Debug("Path probe kept the same path",
 			"vpnAddrs", hostinfo.vpnAddrs,
 			"paths", p.describe(),
@@ -901,6 +964,9 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 	// Three different things can move a tunnel, and flattening them into one
 	// line makes the log useless for telling a healthy network from a sick one.
 	reason := "faster by more than the margin"
+	if chainToSingle {
+		reason = "a chain gives way to a direct or one-hop path"
+	}
 	if !haveCurrent {
 		switch {
 		case !pinned.IsValid():

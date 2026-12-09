@@ -367,6 +367,11 @@ type HostInfo struct {
 	// which measures the paths instead of trusting the handshake race.
 	pinnedRelay atomic.Pointer[netip.Addr]
 
+	// wantChain is set when the last probe round found no live direct path and
+	// no live one-hop relay, and cleared when a round chose a path (Р18). While
+	// it is set the probe orders chains.
+	wantChain atomic.Bool
+
 	// probeMu guards the path probe round in flight, the stamp of the last one
 	// and the per-path statistics. The round is touched by the connection
 	// manager tick and by replies arriving on the read path; the statistics are

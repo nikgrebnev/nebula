@@ -136,3 +136,58 @@ func (lh *LightHouse) detourCost(target, relay netip.Addr, now time.Time) (cost 
 	}
 	return cost, listed, any
 }
+
+// maxChainsPerTarget is how many chains one attempt or probe round may order
+// for a target. Two is enough to survive one bad pair of relays, and every
+// chain costs a request through two transits.
+const maxChainsPerTarget = 2
+
+// chainDetours returns our own two-relay detours to target, cheapest
+// first. Chains are the last resort (README Р18): callers ask only when
+// no direct path and no single relay answers.
+func (lh *LightHouse) chainDetours(target netip.Addr, now time.Time, max int) []detour {
+	if lh == nil || max <= 0 {
+		return nil
+	}
+	var out []detour
+	if snap := lh.detourSnapshot(now); snap != nil {
+		for _, d := range snap.by[target] {
+			if d.Chain.IsValid() {
+				out = appendChain(out, d)
+			}
+		}
+	}
+	if p := lh.pinnedChains.Load(); p != nil {
+		for _, d := range (*p)[target] {
+			if d.Chain.IsValid() {
+				out = appendChain(out, d)
+			}
+		}
+	}
+	if len(out) > max {
+		out = out[:max]
+	}
+	return out
+}
+
+// appendChain adds d unless the same (Relay, Chain) pair is already there.
+func appendChain(out []detour, d detour) []detour {
+	for _, o := range out {
+		if o.Relay == d.Relay && o.Chain == d.Chain {
+			return out
+		}
+	}
+	return append(out, d)
+}
+
+// chainListed reports whether our detours to target still include the chain
+// relay -> next. A repeated request keeps asking for the chain only while it
+// does.
+func (lh *LightHouse) chainListed(target, relay, next netip.Addr, now time.Time) bool {
+	for _, d := range lh.chainDetours(target, now, maxChainsPerTarget) {
+		if d.Relay == relay && d.Chain == next {
+			return true
+		}
+	}
+	return false
+}

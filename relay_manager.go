@@ -148,6 +148,23 @@ func (rm *relayManager) GetUseMap() bool {
 // the candidate list; bring it back and nothing noticed until the next
 // rehandshake, which on a long interval is a long time to sit on a worse path.
 func (rm *relayManager) requestRelay(f *Interface, hl *slog.Logger, level slog.Level, relayHostInfo *HostInfo, peerAddr netip.Addr) {
+	rm.sendRelayRequest(f, hl, level, relayHostInfo, peerAddr, netip.Addr{})
+}
+
+// requestChainRelay asks hiR1 to build a chain to target through next (the
+// second relay). A live single-hop relay for target on hiR1 is left alone: the
+// path through R1 works and a chain must not replace it.
+func (rm *relayManager) requestChainRelay(f *Interface, hl *slog.Logger, level slog.Level, hiR1 *HostInfo, target, next netip.Addr) {
+	if existing, ok := hiR1.relayState.QueryRelayForByIp(target); ok && existing.State == Established {
+		return
+	}
+	rm.sendRelayRequest(f, hl, level, hiR1, target, next)
+}
+
+// sendRelayRequest is the body of requestRelay and requestChainRelay. A
+// non-zero chainNext makes the request a chain order and is remembered on the
+// relay record, so a re-send repeats it.
+func (rm *relayManager) sendRelayRequest(f *Interface, hl *slog.Logger, level slog.Level, relayHostInfo *HostInfo, peerAddr, chainNext netip.Addr) {
 	vpnIp := peerAddr
 	relay := relayHostInfo.vpnAddrs[0]
 
@@ -159,6 +176,7 @@ func (rm *relayManager) requestRelay(f *Interface, hl *slog.Logger, level slog.L
 		if existing.State == Disestablished {
 			relayHostInfo.relayState.UpdateRelayForByIpState(vpnIp, Requested)
 		}
+		chainNext = rm.settleChainNext(f, relayHostInfo, existing, chainNext)
 		// Send the same request again, with the index the peer was already
 		// handed. A CreateRelayRequest can be lost, and without a re-send the
 		// relay stays Requested for good - which, for a caller that is not a
@@ -174,9 +192,16 @@ func (rm *relayManager) requestRelay(f *Interface, hl *slog.Logger, level slog.L
 			hl.Info("Failed to add relay to hostmap", "relay", relay.String(), "error", err)
 			return
 		}
+		if chainNext.IsValid() {
+			relayHostInfo.relayState.SetChainNext(vpnIp, chainNext)
+		}
 	}
 
-	m, err := buildRelayRequest(relayHostInfo.GetCert().Certificate.Version(), idx, f.myVpnAddrs[0], vpnIp)
+	v := cert.Version2
+	if c := relayHostInfo.GetCert(); c != nil {
+		v = c.Certificate.Version()
+	}
+	m, err := buildRelayRequest(v, idx, f.myVpnAddrs[0], vpnIp, chainNext)
 	if err != nil {
 		hl.Error("Failed to build the CreateRelayRequest", "relay", relay.String(), "error", err)
 		return
@@ -186,24 +211,48 @@ func (rm *relayManager) requestRelay(f *Interface, hl *slog.Logger, level slog.L
 	if err != nil {
 		hl.Error("Failed to marshal Control message to create relay", "error", err)
 	} else {
-		f.SendMessageToHostInfo(header.Control, 0, relayHostInfo, msg, make([]byte, 12), make([]byte, mtu))
+		rm.sendToHost(f, relayHostInfo, msg)
 		rm.l.Log(context.Background(), level, "send CreateRelayRequest",
 			"relayFrom", f.myVpnAddrs[0],
 			"relayTo", vpnIp,
 			"initiatorRelayIndex", idx,
 			"relay", relay,
+			"chainNext", chainNext,
 		)
 	}
+}
+
+// settleChainNext decides what a repeated request for an existing record
+// carries. An order for a chain is stored on the record. A plain re-send keeps
+// the stored next relay only while our own detours still list that chain;
+// once the detour is gone the record goes back to an ordinary one-hop request.
+func (rm *relayManager) settleChainNext(f *Interface, hi *HostInfo, existing *Relay, chainNext netip.Addr) netip.Addr {
+	peer := existing.PeerAddr
+	if chainNext.IsValid() {
+		hi.relayState.SetChainNext(peer, chainNext)
+		return chainNext
+	}
+	if !existing.ChainNext.IsValid() {
+		return chainNext
+	}
+	if f.lightHouse.chainListed(peer, hi.vpnAddrs[0], existing.ChainNext, time.Now()) {
+		return existing.ChainNext
+	}
+	hi.relayState.SetChainNext(peer, netip.Addr{})
+	return netip.Addr{}
 }
 
 // buildRelayRequest makes a CreateRelayRequest in the address form the peer
 // understands: v1 carries IPv4 addresses in the Old* fields, v2 carries Addr
 // messages. The one switch lives here so a request built for a chain is the
 // same message as one built for a plain relay.
-func buildRelayRequest(v cert.Version, idx uint32, from, to netip.Addr) (NebulaControl, error) {
+func buildRelayRequest(v cert.Version, idx uint32, from, to netip.Addr, chainNext ...netip.Addr) (NebulaControl, error) {
 	m := NebulaControl{
 		Type:                NebulaControl_CreateRelayRequest,
 		InitiatorRelayIndex: idx,
+	}
+	if len(chainNext) > 0 && chainNext[0].IsValid() {
+		m.ChainNext = netAddrToProtoAddr(chainNext[0])
 	}
 	switch v {
 	case cert.Version1:
@@ -244,6 +293,7 @@ func (rm *relayManager) handshakeWith(f *Interface, addr netip.Addr) {
 func (rm *relayManager) StartRelays(f *Interface, vpnIp netip.Addr, hh *HandshakeHostInfo, stage0 []byte) {
 	hostinfo := hh.hostinfo
 	relays := rm.addMapRelays(f, vpnIp, relaysToTry(f, vpnIp, hostinfo), hh.counter, time.Now())
+	rm.startChains(f, vpnIp, hh, relays, stage0)
 	if !rm.GetUseRelays() || len(relays) == 0 {
 		hh.lastRelays = nil
 		return

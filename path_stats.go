@@ -14,6 +14,10 @@ import (
 // the struct stays comparable so it keeps working as a map key.
 type pathKey struct {
 	relay netip.Addr
+	// chainNext is the second relay when the path is a chain through relay.
+	// A chain and a one-hop path through the same first relay are two paths,
+	// so their numbers are kept apart.
+	chainNext netip.Addr
 }
 
 // pathOutcomeRounds is how many rounds the loss ratio looks back over.
@@ -80,7 +84,7 @@ func (s pathStat) lossRatio() float64 {
 
 // key returns the path this leg measured.
 func (l probeLeg) key() pathKey {
-	return pathKey{relay: l.relay}
+	return pathKey{relay: l.relay, chainNext: l.chainNext}
 }
 
 // notePathRound files a finished round under each path it measured and forgets
@@ -197,7 +201,10 @@ func (i *HostInfo) pathSnapshots(now time.Time) []pathSnapshot {
 	}
 	slices.SortFunc(out, func(a, b pathSnapshot) int {
 		// The zero Addr sorts before any valid one, which puts direct first.
-		return a.key.relay.Compare(b.key.relay)
+		if c := a.key.relay.Compare(b.key.relay); c != 0 {
+			return c
+		}
+		return a.key.chainNext.Compare(b.key.chainNext)
 	})
 	return out
 }
@@ -218,6 +225,21 @@ func (i *HostInfo) currentPathKey() (pathKey, bool) {
 	return pathKey{}, false
 }
 
+// statFor finds the numbers of path k. currentPathKey knows only the relay a
+// pin names, not whether the path through it is a chain, so a miss falls back
+// to the one path with that relay. The caller holds probeMu.
+func (i *HostInfo) statFor(k pathKey) (pathStat, bool) {
+	if s, ok := i.pathStats[k]; ok || !k.relay.IsValid() {
+		return s, ok
+	}
+	for pk, s := range i.pathStats {
+		if pk.relay == k.relay {
+			return s, true
+		}
+	}
+	return pathStat{}, false
+}
+
 // lossyPathRatio is where a path starts to count as lossy for
 // path.peers_lossy (README Р6: 5 %).
 const lossyPathRatio = 0.05
@@ -233,7 +255,7 @@ func countPathPeers(hosts []*HostInfo) (measured, lossy int) {
 			continue
 		}
 		h.probeMu.Lock()
-		s, have := h.pathStats[k]
+		s, have := h.statFor(k)
 		h.probeMu.Unlock()
 		if !have {
 			continue

@@ -3,6 +3,7 @@ package nebula
 import (
 	"encoding/binary"
 	"net/netip"
+	"slices"
 	"sort"
 	"time"
 )
@@ -44,8 +45,10 @@ type probeLeg struct {
 	// relay is the relay this leg is sent through. An invalid address means the
 	// leg goes straight to the direct remote.
 	relay netip.Addr
-	rtt   time.Duration
-	got   bool
+	// chainNext is the second relay when this leg is a chain through relay.
+	chainNext netip.Addr
+	rtt       time.Duration
+	got       bool
 }
 
 // pathProbeState is the round in flight for one peer.
@@ -57,6 +60,9 @@ type pathProbeState struct {
 	// link map with numbers, not to choose a path: there is nothing to choose.
 	measureOnly bool
 }
+
+// isChain reports whether the leg goes through two relays.
+func (l probeLeg) isChain() bool { return l.chainNext.IsValid() }
 
 // hasRelay reports whether this peer is still reachable through the given
 // relay. Unlike CopyRelayIps it allocates nothing, so the send path can ask.
@@ -120,13 +126,19 @@ func (i *HostInfo) probeDue(now time.Time, interval time.Duration) bool {
 // relays are configured, reachable, and faster — which is the very case worth
 // finding.
 func (i *HostInfo) startPathProbe(round uint64, now time.Time, relays []netip.Addr) []probeLeg {
+	return i.startPathProbeChains(round, now, relays, nil)
+}
+
+// startPathProbeChains is startPathProbe where some of the relays are first
+// relays of chains: chains maps such a relay to the second one.
+func (i *HostInfo) startPathProbeChains(round uint64, now time.Time, relays []netip.Addr, chains map[netip.Addr]netip.Addr) []probeLeg {
 	legs := make([]probeLeg, 0, len(relays)+1)
 	if i.GetRemote().IsValid() {
 		// The direct remote is always leg 0 when there is one.
 		legs = append(legs, probeLeg{})
 	}
 	for _, r := range relays {
-		legs = append(legs, probeLeg{relay: r})
+		legs = append(legs, probeLeg{relay: r, chainNext: chains[r]})
 	}
 	if len(legs) == 0 {
 		return nil
@@ -400,4 +412,14 @@ func (i *HostInfo) noteMap(o mapObs, now time.Time) bool {
 	i.mapWarnAt = now
 	i.lastProbeAt = time.Time{}
 	return true
+}
+
+// dropChainsWhenSingleHop removes the chain legs when any live leg is direct or
+// one-hop: a chain is the last resort (Р18) and never beats a working path,
+// however small its round trip looks.
+func dropChainsWhenSingleHop(live []probeLeg) []probeLeg {
+	if !slices.ContainsFunc(live, func(l probeLeg) bool { return !l.isChain() }) {
+		return live
+	}
+	return slices.DeleteFunc(live, probeLeg.isChain)
 }
