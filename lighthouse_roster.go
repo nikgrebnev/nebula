@@ -1,9 +1,13 @@
 package nebula
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"slices"
+	"sync"
+	"time"
 
 	"github.com/gaissmai/bart"
 	"github.com/slackhq/nebula/util"
@@ -124,4 +128,307 @@ func (lh *LightHouse) reloadRoster(raw any, initial bool) error {
 		lh.l.Info("lighthouse.roster has changed", "entries", len(list))
 	}
 	return nil
+}
+
+type rosterSource uint8
+
+const (
+	rosterFromConfig rosterSource = iota
+	rosterFromRoster
+	rosterFromCache
+)
+
+type rosterState uint8
+
+const (
+	rosterCandidate rosterState = iota
+	rosterActive
+	rosterRejected
+)
+
+type rosterEntry struct {
+	vpn      netip.Addr
+	source   rosterSource
+	state    rosterState
+	bySender map[netip.Addr][]netip.AddrPort // last list from each lighthouse
+	applied  []netip.AddrPort                // union last written to the RemoteList
+	lastSeen time.Time
+	logged   bool // rejection already logged once
+}
+
+// lhRoster is what this node learned from lighthouse rosters.
+// mu is a leaf lock: never take lh's lock, a RemoteList lock or call into
+// the interface while holding it.
+type lhRoster struct {
+	// applyMu keeps two acks from writing their unions to the RemoteLists in
+	// the opposite order of the one they were computed in. It is taken before
+	// mu and before lh's lock, and nothing takes it while holding either.
+	applyMu sync.Mutex
+
+	mu           sync.Mutex
+	group        string
+	entries      map[netip.Addr]*rosterEntry
+	lastRosterAt time.Time
+	dirty        bool // for the cache, phase 034
+}
+
+func newLhRoster() *lhRoster {
+	return &lhRoster{entries: make(map[netip.Addr]*rosterEntry)}
+}
+
+// rosterRecord is one lighthouse of a received roster, copied out of the
+// message: the message arrays are reused once the handler returns.
+type rosterRecord struct {
+	vpn   netip.Addr
+	addrs []netip.AddrPort
+}
+
+// rosterApply is the address list to write for one lighthouse.
+type rosterApply struct {
+	vpn   netip.Addr
+	addrs []netip.AddrPort
+}
+
+// keeps reports whether any of addrs is a lighthouse we learned from a roster
+// and still trust (not rejected). See DeleteVpnAddrs.
+func (r *lhRoster) keeps(addrs []netip.Addr) bool {
+	if r == nil { // a LightHouse built by hand in a test
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, a := range addrs {
+		if e, ok := r.entries[a]; ok && e.state != rosterRejected {
+			return true
+		}
+	}
+	return false
+}
+
+// union is every address the senders gave, senders in a fixed order so the
+// result is stable and comparable between acks.
+func (e *rosterEntry) union() []netip.AddrPort {
+	senders := make([]netip.Addr, 0, len(e.bySender))
+	for s := range e.bySender {
+		senders = append(senders, s)
+	}
+	slices.SortFunc(senders, func(a, b netip.Addr) int { return a.Compare(b) })
+	var out []netip.AddrPort
+	for _, s := range senders {
+		for _, ap := range e.bySender[s] {
+			if !slices.Contains(out, ap) {
+				out = append(out, ap)
+			}
+		}
+	}
+	return out
+}
+
+// merge records a roster from sender and returns the lists that changed and
+// must be written to the RemoteLists. Rejected lighthouses are remembered but
+// never written.
+func (r *lhRoster) merge(l *slog.Logger, sender netip.Addr, recs []rosterRecord, cfg []netip.Addr, now time.Time) []rosterApply {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.group == "" {
+		return nil
+	}
+	r.lastRosterAt = now
+	listed := make(map[netip.Addr]struct{}, len(recs))
+	for _, rec := range recs {
+		listed[rec.vpn] = struct{}{}
+		e := r.entryFor(l, rec.vpn, cfg)
+		if prev, ok := e.bySender[sender]; !ok || !slices.Equal(prev, rec.addrs) {
+			r.dirty = true
+		}
+		e.bySender[sender] = rec.addrs
+		e.lastSeen = now
+	}
+	for vpn, e := range r.entries {
+		if _, ok := listed[vpn]; ok {
+			continue
+		}
+		if _, had := e.bySender[sender]; had {
+			delete(e.bySender, sender)
+			r.dirty = true
+		}
+	}
+	return r.changedUnions()
+}
+
+func (r *lhRoster) entryFor(l *slog.Logger, vpn netip.Addr, cfg []netip.Addr) *rosterEntry {
+	if e, ok := r.entries[vpn]; ok {
+		return e
+	}
+	e := &rosterEntry{vpn: vpn, bySender: make(map[netip.Addr][]netip.AddrPort)}
+	if slices.Contains(cfg, vpn) {
+		e.source, e.state = rosterFromConfig, rosterActive
+	} else {
+		e.source, e.state = rosterFromRoster, rosterCandidate
+		l.Info("lighthouse roster: new candidate", "vpnAddr", vpn)
+	}
+	r.entries[vpn] = e
+	r.dirty = true
+	return e
+}
+
+func (r *lhRoster) changedUnions() []rosterApply {
+	var out []rosterApply
+	for vpn, e := range r.entries {
+		if e.state == rosterRejected {
+			continue
+		}
+		u := e.union()
+		if slices.Equal(u, e.applied) {
+			continue
+		}
+		e.applied = u
+		out = append(out, rosterApply{vpn: vpn, addrs: u})
+	}
+	return out
+}
+
+// parseRosterRecords copies a received roster out of the message, dropping
+// what a node cannot use. A record without addresses stays: it still tells us
+// the lighthouse is alive (phase 034).
+func (lh *LightHouse) parseRosterRecords(in []*LighthouseEntry) []rosterRecord {
+	if len(in) > rosterMaxEntries {
+		in = in[:rosterMaxEntries]
+	}
+	out := make([]rosterRecord, 0, len(in))
+	for _, e := range in {
+		if e == nil || e.Vpn == nil {
+			continue
+		}
+		vpn := protoAddrToNetAddr(e.Vpn)
+		if !lh.myVpnNetworksTable.Contains(vpn) || lh.isMyVpnAddr(vpn) {
+			continue
+		}
+		out = append(out, rosterRecord{vpn: vpn, addrs: rosterEntryAddrs(e)})
+	}
+	return out
+}
+
+func (lh *LightHouse) isMyVpnAddr(a netip.Addr) bool {
+	for _, p := range lh.myVpnNetworks {
+		if p.Addr() == a {
+			return true
+		}
+	}
+	return false
+}
+
+func rosterEntryAddrs(e *LighthouseEntry) []netip.AddrPort {
+	var out []netip.AddrPort
+	for _, a := range e.V4AddrPorts {
+		if a != nil && len(out) < rosterMaxAddrs {
+			out = append(out, protoV4AddrPortToNetAddrPort(a))
+		}
+	}
+	for _, a := range e.V6AddrPorts {
+		if a != nil && len(out) < rosterMaxAddrs {
+			out = append(out, protoV6AddrPortToNetAddrPort(a))
+		}
+	}
+	return out
+}
+
+// handleHostUpdateNotificationAck takes a roster from a lighthouse we already
+// trust. It only stores and writes addresses; making a candidate a lighthouse
+// is phase 033.
+func (lhh *LightHouseHandler) handleHostUpdateNotificationAck(n *NebulaMeta, fromVpnAddrs []netip.Addr) {
+	lh := lhh.lh
+	if lh.amLighthouse || lh.roster == nil || len(n.Details.Roster) == 0 {
+		return
+	}
+	if !lh.IsAnyLighthouseAddr(fromVpnAddrs) {
+		if lhh.l.Enabled(context.Background(), slog.LevelDebug) {
+			lhh.l.Debug("ignoring roster from a host that is not a lighthouse", "vpnAddrs", fromVpnAddrs)
+		}
+		return
+	}
+	recs := lh.parseRosterRecords(n.Details.Roster)
+	lh.acceptRoster(fromVpnAddrs[0], recs, time.Now())
+}
+
+func (lh *LightHouse) acceptRoster(sender netip.Addr, recs []rosterRecord, now time.Time) {
+	r := lh.roster
+	r.applyMu.Lock()
+	defer r.applyMu.Unlock()
+
+	var cfg []netip.Addr
+	if p := lh.configLighthouses.Load(); p != nil {
+		cfg = *p
+	}
+	for _, a := range r.merge(lh.l, sender, recs, cfg, now) {
+		lh.setRosterAddrs(a.vpn, a.addrs)
+	}
+}
+
+// setRosterAddrs puts the addresses of a roster lighthouse where the handshake
+// looks for them. The owner is the lighthouse itself, not the sender: a
+// HostQueryReply from the sender about this lighthouse resets only the
+// sender's own slot and so cannot wipe these (phase 032).
+func (lh *LightHouse) setRosterAddrs(vpn netip.Addr, addrs []netip.AddrPort) {
+	var v4 []*V4AddrPort
+	var v6 []*V6AddrPort
+	for _, ap := range addrs {
+		if ap.Addr().Is4() {
+			v4 = append(v4, netAddrToProtoV4AddrPort(ap.Addr(), ap.Port()))
+		} else {
+			v6 = append(v6, netAddrToProtoV6AddrPort(ap.Addr(), ap.Port()))
+		}
+	}
+	lh.Lock()
+	am := lh.unlockedGetRemoteList([]netip.Addr{vpn})
+	am.Lock()
+	lh.Unlock()
+	am.unlockedSetV4(vpn, vpn, v4, lh.unlockedShouldAddV4)
+	am.unlockedSetV6(vpn, vpn, v6, lh.unlockedShouldAddV6)
+	am.Unlock()
+}
+
+// clearRosterAddrs takes back what setRosterAddrs wrote.
+func (lh *LightHouse) clearRosterAddrs(vpn netip.Addr) {
+	lh.Lock()
+	am, ok := lh.addrMap[vpn]
+	if !ok {
+		lh.Unlock()
+		return
+	}
+	am.Lock()
+	lh.Unlock()
+	am.unlockedSetV4(vpn, vpn, nil, nil)
+	am.unlockedSetV6(vpn, vpn, nil, nil)
+	am.Unlock()
+}
+
+// reloadRosterGroup applies lighthouse.roster_group. Emptying it on a HUP is
+// the emergency switch: everything learned is forgotten without a restart.
+// Any change forgets every entry, config ones included; the next ack brings
+// the config ones back within one update interval.
+func (lh *LightHouse) reloadRosterGroup(group string, initial bool) {
+	r := lh.roster
+	r.applyMu.Lock()
+	defer r.applyMu.Unlock()
+
+	r.mu.Lock()
+	old := r.group
+	r.group = group
+	var forgotten []netip.Addr
+	if group != old {
+		for vpn := range r.entries {
+			forgotten = append(forgotten, vpn)
+		}
+		r.entries = make(map[netip.Addr]*rosterEntry)
+		r.dirty = true
+	}
+	r.mu.Unlock()
+
+	for _, vpn := range forgotten {
+		lh.clearRosterAddrs(vpn)
+	}
+	if !initial && group != old {
+		lh.l.Info("lighthouse.roster_group has changed", "group", group, "forgotten", len(forgotten))
+	}
 }

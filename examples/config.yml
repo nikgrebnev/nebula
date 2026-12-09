@@ -67,6 +67,11 @@ lighthouse:
   #roster:
     #- vpn: "192.168.100.1"
     #  addrs: ["100.64.22.11:4242"]
+  # roster_group turns on learning lighthouses from the rosters lighthouses
+  # send. A listed host becomes a lighthouse for this node only after a
+  # tunnel to it shows this group in its certificate. Empty or unset: off,
+  # rosters are ignored. Reloadable; emptying it forgets learned lighthouses.
+  #roster_group: lh
 
   # remote_allow_list allows you to control ip ranges that this node will
   # consider when handshaking to another node. By default, any remote IPs are

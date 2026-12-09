@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net/netip"
+	"slices"
 	"testing"
 
 	"github.com/gaissmai/bart"
@@ -327,4 +328,197 @@ func Test_LightHouseHandler_RosterNotCorrupted(t *testing.T) {
 	require.Len(t, w.lastReply.msg.Details.Roster, 2)
 	assert.Equal(t, want, w.lastReply.msg.Details.Roster)
 	assert.Equal(t, want, *lh.rosterOut.Load())
+}
+
+const (
+	rosL1 = "10.1.0.2"
+	rosL2 = "10.1.0.3"
+	rosL3 = "10.1.0.4"
+)
+
+func rosterNodeYAML(group string, hosts ...string) string {
+	h := ""
+	sm := ""
+	for _, a := range hosts {
+		h += fmt.Sprintf("    - \"%s\"\n", a)
+		sm += fmt.Sprintf("  \"%s\": [\"198.51.100.%s:4242\"]\n", a, a[len(a)-1:])
+	}
+	return "lighthouse:\n  interval: 1s\n  roster_group: \"" + group + "\"\n  hosts:\n" + h +
+		"listen:\n  port: 4242\nstatic_host_map:\n" + sm
+}
+
+func rosterNode(t *testing.T, group string, hosts ...string) (*LightHouse, *config.C) {
+	l := test.NewLogger()
+	c := config.NewC(l)
+	require.NoError(t, c.LoadString(rosterNodeYAML(group, hosts...)))
+	myVpnNet := netip.MustParsePrefix("10.1.0.1/24")
+	nt := new(bart.Lite)
+	nt.Insert(myVpnNet)
+	cs := &CertState{myVpnNetworks: []netip.Prefix{myVpnNet}, myVpnNetworksTable: nt}
+	lh, err := NewLightHouseFromConfig(t.Context(), l, c, cs, nil, nil)
+	require.NoError(t, err)
+	lh.ifce = &mockEncWriter{}
+	return lh, c
+}
+
+func sendRoster(lh *LightHouse, from string, entries ...*LighthouseEntry) {
+	b, err := (&NebulaMeta{Type: NebulaMeta_HostUpdateNotificationAck, Details: &NebulaMetaDetails{Roster: entries}}).Marshal()
+	if err != nil {
+		panic(err)
+	}
+	lh.NewRequestHandler().HandleRequest(netip.MustParseAddrPort("192.0.2.9:4242"), []netip.Addr{netip.MustParseAddr(from)}, b, &testEncWriter{})
+}
+
+// rosterAddrs lists what the node would dial for vpn, sorted.
+func rosterAddrs(lh *LightHouse, vpn string) []string {
+	lh.RLock()
+	am := lh.addrMap[netip.MustParseAddr(vpn)]
+	lh.RUnlock()
+	var out []string
+	for _, a := range am.CopyAddrs(nil) {
+		out = append(out, a.String())
+	}
+	slices.Sort(out)
+	return out
+}
+
+func rosterEntryOf(lh *LightHouse, vpn string) *rosterEntry {
+	lh.roster.mu.Lock()
+	defer lh.roster.mu.Unlock()
+	return lh.roster.entries[netip.MustParseAddr(vpn)]
+}
+
+func Test_Roster_NodeAcceptsFromLighthouse(t *testing.T) {
+	lh, _ := rosterNode(t, "lh", rosL1)
+	sendRoster(lh, rosL1,
+		testRosterEntry(rosL1, []string{"203.0.113.2:4242"}, nil),
+		testRosterEntry(rosL2, []string{"203.0.113.3:4242", "203.0.113.4:4242"}, nil))
+	assert.Equal(t, []string{"203.0.113.3:4242", "203.0.113.4:4242"}, rosterAddrs(lh, rosL2))
+	assert.Equal(t, []string{"198.51.100.2:4242", "203.0.113.2:4242"}, rosterAddrs(lh, rosL1))
+	e2, e1 := rosterEntryOf(lh, rosL2), rosterEntryOf(lh, rosL1)
+	require.NotNil(t, e2)
+	require.NotNil(t, e1)
+	assert.Equal(t, rosterCandidate, e2.state)
+	assert.Equal(t, rosterFromRoster, e2.source)
+	assert.Equal(t, rosterActive, e1.state)
+	assert.Equal(t, rosterFromConfig, e1.source)
+	assert.NotContains(t, lh.GetLighthouses(), netip.MustParseAddr(rosL2))
+}
+
+func Test_Roster_NodeIgnoresNonLighthouse(t *testing.T) {
+	lh, _ := rosterNode(t, "lh", rosL1)
+	sendRoster(lh, rosL3, testRosterEntry(rosL2, []string{"203.0.113.3:4242"}, nil))
+	assert.Nil(t, rosterEntryOf(lh, rosL2))
+	assert.Nil(t, lh.addrMap[netip.MustParseAddr(rosL2)])
+}
+
+func Test_Roster_DisabledByDefault(t *testing.T) {
+	lh, _ := rosterNode(t, "", rosL1)
+	sendRoster(lh, rosL1, testRosterEntry(rosL2, []string{"203.0.113.3:4242"}, nil))
+	assert.Nil(t, rosterEntryOf(lh, rosL2))
+	assert.Nil(t, lh.addrMap[netip.MustParseAddr(rosL2)])
+}
+
+func Test_Roster_SkipsBadEntries(t *testing.T) {
+	many := []*LighthouseEntry{}
+	for i := 0; i < 20; i++ {
+		many = append(many, testRosterEntry(fmt.Sprintf("10.1.0.%d", 100+i), []string{"203.0.113.9:4242"}, nil))
+	}
+	six := testRosterEntry(rosL2, []string{"203.0.113.1:1", "203.0.113.2:1", "203.0.113.3:1", "203.0.113.4:1"}, []string{"[2001:db8::1]:1", "[2001:db8::2]:1"})
+	tests := []struct {
+		name    string
+		entries []*LighthouseEntry
+		want    int
+	}{
+		{"nil vpn", []*LighthouseEntry{{V4AddrPorts: testRosterEntry(rosL2, []string{"203.0.113.1:1"}, nil).V4AddrPorts}}, 0},
+		{"outside our network", []*LighthouseEntry{testRosterEntry("10.9.0.3", []string{"203.0.113.1:1"}, nil)}, 0},
+		{"our own vpn", []*LighthouseEntry{testRosterEntry("10.1.0.1", []string{"203.0.113.1:1"}, nil)}, 0},
+		{"twenty entries", many, rosterMaxEntries},
+		{"no addrs kept", []*LighthouseEntry{testRosterEntry(rosL2, nil, nil)}, 1},
+		{"six addrs", []*LighthouseEntry{six}, 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			lh, _ := rosterNode(t, "lh", rosL1)
+			sendRoster(lh, rosL1, tc.entries...)
+			lh.roster.mu.Lock()
+			assert.Len(t, lh.roster.entries, tc.want)
+			lh.roster.mu.Unlock()
+		})
+	}
+	lh, _ := rosterNode(t, "lh", rosL1)
+	sendRoster(lh, rosL1, six)
+	assert.Len(t, rosterEntryOf(lh, rosL2).bySender[netip.MustParseAddr(rosL1)], rosterMaxAddrs)
+}
+
+func Test_Roster_SenderDropsEntry(t *testing.T) {
+	lh, _ := rosterNode(t, "lh", rosL1)
+	sendRoster(lh, rosL1, testRosterEntry(rosL1, nil, nil), testRosterEntry(rosL2, []string{"203.0.113.3:4242"}, nil))
+	assert.Equal(t, []string{"203.0.113.3:4242"}, rosterAddrs(lh, rosL2))
+	sendRoster(lh, rosL1, testRosterEntry(rosL1, nil, nil))
+	assert.Empty(t, rosterAddrs(lh, rosL2))
+}
+
+func Test_Roster_UnionAcrossSenders(t *testing.T) {
+	lh, _ := rosterNode(t, "lh", rosL1, rosL3)
+	sendRoster(lh, rosL1, testRosterEntry(rosL2, []string{"203.0.113.1:1"}, nil))
+	sendRoster(lh, rosL3, testRosterEntry(rosL2, []string{"203.0.113.2:1"}, nil))
+	assert.Equal(t, []string{"203.0.113.1:1", "203.0.113.2:1"}, rosterAddrs(lh, rosL2))
+	sendRoster(lh, rosL1, testRosterEntry(rosL2, []string{"203.0.113.3:1"}, nil))
+	assert.Equal(t, []string{"203.0.113.2:1", "203.0.113.3:1"}, rosterAddrs(lh, rosL2))
+}
+
+func Test_Roster_AddrChangeForConfigLighthouse(t *testing.T) {
+	lh, _ := rosterNode(t, "lh", rosL1)
+	sendRoster(lh, rosL1, testRosterEntry(rosL1, []string{"203.0.113.77:4242"}, nil))
+	assert.Equal(t, []string{"198.51.100.2:4242", "203.0.113.77:4242"}, rosterAddrs(lh, rosL1))
+}
+
+func Test_Roster_QueryReplyDoesNotClobber(t *testing.T) {
+	lh, _ := rosterNode(t, "lh", rosL1)
+	sendRoster(lh, rosL1, testRosterEntry(rosL2, []string{"203.0.113.3:4242"}, nil))
+	reply := &NebulaMeta{Type: NebulaMeta_HostQueryReply, Details: &NebulaMetaDetails{VpnAddr: netAddrToProtoAddr(netip.MustParseAddr(rosL2))}}
+	b, err := reply.Marshal()
+	require.NoError(t, err)
+	lh.NewRequestHandler().HandleRequest(netip.MustParseAddrPort("192.0.2.9:4242"), []netip.Addr{netip.MustParseAddr(rosL1)}, b, &testEncWriter{})
+	assert.Equal(t, []string{"203.0.113.3:4242"}, rosterAddrs(lh, rosL2))
+}
+
+func Test_Roster_DeleteVpnAddrsKeepsRosterHost(t *testing.T) {
+	lh, _ := rosterNode(t, "lh", rosL1)
+	sendRoster(lh, rosL1, testRosterEntry(rosL2, []string{"203.0.113.3:4242"}, nil))
+	other := netip.MustParseAddr("10.1.0.60")
+	lh.Lock()
+	lh.unlockedGetRemoteList([]netip.Addr{other})
+	lh.Unlock()
+
+	lh.DeleteVpnAddrs([]netip.Addr{netip.MustParseAddr(rosL2)})
+	lh.DeleteVpnAddrs([]netip.Addr{other})
+	lh.RLock()
+	defer lh.RUnlock()
+	assert.Contains(t, lh.addrMap, netip.MustParseAddr(rosL2))
+	assert.NotContains(t, lh.addrMap, other)
+}
+
+func Test_Roster_GroupChangeForgets(t *testing.T) {
+	lh, c := rosterNode(t, "lh", rosL1)
+	sendRoster(lh, rosL1, testRosterEntry(rosL1, nil, nil), testRosterEntry(rosL2, []string{"203.0.113.3:4242"}, nil))
+	require.NotEmpty(t, rosterAddrs(lh, rosL2))
+
+	require.NoError(t, c.ReloadConfigString(rosterNodeYAML("", rosL1)))
+	assert.Nil(t, rosterEntryOf(lh, rosL2))
+	assert.Empty(t, rosterAddrs(lh, rosL2))
+	assert.Equal(t, []string{"198.51.100.2:4242"}, rosterAddrs(lh, rosL1))
+
+	// Off now: a new roster changes nothing.
+	sendRoster(lh, rosL1, testRosterEntry(rosL2, []string{"203.0.113.3:4242"}, nil))
+	assert.Nil(t, rosterEntryOf(lh, rosL2))
+}
+
+func Test_Roster_AckOnLighthouseIgnored(t *testing.T) {
+	lh, _ := rosterLH(t, true, nil)
+	lh.roster.group = "lh"
+	sendRoster(lh, rosL1, testRosterEntry(rosL2, []string{"203.0.113.3:4242"}, nil))
+	assert.Empty(t, lh.roster.entries)
+	assert.Empty(t, lh.addrMap)
 }

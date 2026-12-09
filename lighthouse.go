@@ -62,6 +62,13 @@ type LightHouse struct {
 	staticList  atomic.Pointer[map[netip.Addr]struct{}]
 	lighthouses atomic.Pointer[[]netip.Addr]
 
+	// configLighthouses is lighthouse.hosts as written in the config. lighthouses
+	// will also hold verified lighthouses learned from rosters (plan-mesh 033).
+	configLighthouses atomic.Pointer[[]netip.Addr]
+
+	// roster is what this node learned from lighthouse rosters (plan-mesh Р26).
+	roster *lhRoster
+
 	// rosterOut is what a lighthouse puts in every host update ack (plan-mesh Р26).
 	rosterOut atomic.Pointer[[]*LighthouseEntry]
 
@@ -113,6 +120,7 @@ func NewLightHouseFromConfig(ctx context.Context, l *slog.Logger, c *config.C, c
 		updateTrigger:      make(chan struct{}, 1),
 		queryChan:          make(chan netip.Addr, c.GetUint32("handshakes.query_buffer", 64)),
 		l:                  l,
+		roster:             newLhRoster(),
 	}
 	h.localAddrsFn = func(al *LocalAllowList) []netip.Addr {
 		return localAddrs(h.l, al)
@@ -341,6 +349,7 @@ func (lh *LightHouse) reload(c *config.C, initial bool) error {
 		}
 
 		lh.lighthouses.Store(&lhList)
+		lh.configLighthouses.Store(&lhList)
 		if !initial {
 			//NOTE: we are not tearing down existing lighthouse connections because they might be used for non lighthouse traffic
 			lh.l.Info("lighthouse.hosts has changed")
@@ -381,6 +390,11 @@ func (lh *LightHouse) reload(c *config.C, initial bool) error {
 		if err := lh.reloadRoster(c.Get("lighthouse.roster"), initial); err != nil {
 			return err
 		}
+	}
+
+	// Very last: it forgets everything learned, and must see the final hosts list.
+	if initial || c.HasChanged("lighthouse.roster_group") {
+		lh.reloadRosterGroup(c.GetString("lighthouse.roster_group", ""), initial)
 	}
 
 	return nil
@@ -573,6 +587,13 @@ func (lh *LightHouse) DeleteVpnAddrs(allVpnAddrs []netip.Addr) {
 		if _, ok := staticList[addr]; ok {
 			return
 		}
+	}
+
+	// A lighthouse learned from a roster has no static entry and its addresses
+	// did not come from a query. The tunnel to it closing must not lose them,
+	// or the node could never find that lighthouse again.
+	if lh.roster.keeps(allVpnAddrs) {
+		return
 	}
 
 	// None of the VpnAddrs were present. Now we can do the deletes.
@@ -1140,7 +1161,7 @@ func (lhh *LightHouseHandler) HandleRequest(rAddr netip.AddrPort, fromVpnAddrs [
 		lhh.handleHostPunchNotification(n, fromVpnAddrs, w)
 
 	case NebulaMeta_HostUpdateNotificationAck:
-		// noop
+		lhh.handleHostUpdateNotificationAck(n, fromVpnAddrs)
 	}
 }
 
