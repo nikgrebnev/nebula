@@ -221,6 +221,19 @@ func (hm *HandshakeManager) NextOutboundHandshakeTimerTick(now time.Time) {
 	}
 }
 
+// refreshRemotes points a pending handshake at the lighthouse's current remote list for vpnIp.
+//
+// The first call is how the hostinfo gets its list. Later calls matter because the lighthouse drops
+// the list of a peer whenever a tunnel to it closes (LightHouse.DeleteVpnAddrs), and whatever it
+// learns about that peer afterwards, a lighthouse reply or an injected address, lands in a new list.
+// A handshake that kept the old one would retry to the addresses it had at the start, usually none,
+// until it timed out, and the packet it stored would be lost with it.
+func (hm *HandshakeManager) refreshRemotes(hostinfo *HostInfo, vpnIp netip.Addr) {
+	if current := hm.lightHouse.QueryCache([]netip.Addr{vpnIp}); current != hostinfo.remotes {
+		hostinfo.remotes = current
+	}
+}
+
 func (hm *HandshakeManager) handleOutbound(vpnIp netip.Addr, lighthouseTriggered bool) {
 	hh := hm.queryVpnIp(vpnIp)
 	if hh == nil {
@@ -276,13 +289,7 @@ func (hm *HandshakeManager) handleOutbound(vpnIp netip.Addr, lighthouseTriggered
 		"style": header.SubTypeName(header.Handshake, hh.machine.Subtype()),
 	}
 
-	// Get a remotes object if we don't already have one.
-	// This is mainly to protect us as this should never be the case
-	// NB ^ This comment doesn't jive. It's how the thing gets initialized.
-	// It's the common path. Should it update every time, in case a future LH query/queries give us more info?
-	if hostinfo.remotes == nil {
-		hostinfo.remotes = hm.lightHouse.QueryCache([]netip.Addr{vpnIp})
-	}
+	hm.refreshRemotes(hostinfo, vpnIp)
 
 	remotes := hostinfo.remotes.CopyAddrs(hm.mainHostMap.GetPreferredRanges())
 	remotesHaveChanged := !slices.Equal(remotes, hh.lastRemotes)

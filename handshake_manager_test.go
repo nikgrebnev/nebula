@@ -235,3 +235,41 @@ func TestHandleIncomingDispatch(t *testing.T) {
 		assert.Empty(t, hm.indexes, "orphan stage-2 must not create state")
 	})
 }
+
+// A pending handshake has to follow the lighthouse's remote list for its peer. The lighthouse drops that
+// list when a tunnel to the peer closes, and what it learns afterwards goes to a new list; a handshake that
+// stayed on the old one sent to no address at all until it timed out (the flake of
+// TestRelayOverAStaleTerminalRelay: me had a pending handshake to the relay when the test closed their tunnel).
+func TestHandshakeManagerRefreshRemotes(t *testing.T) {
+	l := test.NewLogger()
+	ip := netip.MustParseAddr("172.1.1.2")
+	addr := netip.MustParseAddrPort("192.0.2.7:4242")
+
+	lh := newTestLighthouse()
+	// shouldAdd stays nil: the test lighthouse has no remote allow list to ask
+	lh.addrMap[ip] = NewRemoteList([]netip.Addr{ip}, nil)
+	hm := NewHandshakeManager(l, newHostMap(l), lh, &udp.NoopConn{}, defaultHandshakeConfig)
+	hostinfo := &HostInfo{vpnAddrs: []netip.Addr{ip}}
+
+	// the first call is how a pending hostinfo gets its list, later ones keep it while the lighthouse does
+	hm.refreshRemotes(hostinfo, ip)
+	first := hostinfo.remotes
+	assert.Same(t, lh.addrMap[ip], first)
+	hm.refreshRemotes(hostinfo, ip)
+	assert.Same(t, first, hostinfo.remotes)
+
+	// a tunnel to the peer closes: the lighthouse forgets the list
+	lh.DeleteVpnAddrs([]netip.Addr{ip})
+	assert.NotContains(t, lh.addrMap, ip)
+
+	// and learns the peer's address again, into a new list
+	lh.addrMap[ip] = NewRemoteList([]netip.Addr{ip}, nil)
+	lh.addrMap[ip].Lock()
+	lh.addrMap[ip].unlockedPrependV4(ip, netAddrToProtoV4AddrPort(addr.Addr(), addr.Port()))
+	lh.addrMap[ip].Unlock()
+	assert.Empty(t, first.CopyAddrs(nil), "the old list knows nothing of it")
+
+	hm.refreshRemotes(hostinfo, ip)
+	assert.Same(t, lh.addrMap[ip], hostinfo.remotes)
+	assert.Equal(t, []netip.AddrPort{addr}, hostinfo.remotes.CopyAddrs(nil))
+}
