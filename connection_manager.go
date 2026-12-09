@@ -288,6 +288,9 @@ func (cm *connectionManager) migrateRelayUsed(oldhostinfo, newhostinfo *HostInfo
 	relayFor := oldhostinfo.relayState.CopyAllRelayFor()
 
 	for _, r := range relayFor {
+		if r.InChain() {
+			continue // chains: phase 066
+		}
 		existing, ok := newhostinfo.relayState.QueryRelayForByIp(r.PeerAddr)
 
 		var index uint32
@@ -297,11 +300,13 @@ func (cm *connectionManager) migrateRelayUsed(oldhostinfo, newhostinfo *HostInfo
 		case ok:
 			switch existing.State {
 			case Established, PeerRequested, Disestablished:
-				// This relay already exists in newhostinfo, then do nothing.
+				// This relay already exists in newhostinfo; only its pair may need repair.
+				cm.repairForwardingPair(r, newhostinfo, existing.LocalIndex)
 				continue
 			case Requested:
 				// The relay exists in a Requested state; re-send the request
 				index = existing.LocalIndex
+				cm.repairForwardingPair(r, newhostinfo, index)
 				switch r.Type {
 				case TerminalType:
 					relayFrom = cm.intf.myVpnAddrs[0]
@@ -329,6 +334,7 @@ func (cm *connectionManager) migrateRelayUsed(oldhostinfo, newhostinfo *HostInfo
 				cm.l.Error("failed to migrate relay to new hostinfo", "error", err)
 				continue
 			}
+			cm.repairForwardingPair(r, newhostinfo, index)
 			switch r.Type {
 			case TerminalType:
 				relayFrom = cm.intf.myVpnAddrs[0]

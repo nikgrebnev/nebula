@@ -744,6 +744,9 @@ func (hm *HostMap) unlockedDisestablishVpnAddrRelayFor(hi *HostInfo) {
 	}
 	for _, rs := range hi.relayState.CopyAllRelayFor() {
 		if rs.Type == ForwardingType {
+			if hm.unlockedDisestablishPairHalf(rs) {
+				continue
+			}
 			for _, h := range hm.unlockedGetHostList(rs.PeerAddr) {
 				h.relayState.UpdateRelayForByIpState(hi.vpnAddrs[0], Disestablished)
 			}

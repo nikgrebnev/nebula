@@ -343,8 +343,11 @@ func (rm *relayManager) dropForwardingRelay(via *HostInfo, addr netip.Addr, logM
 }
 
 func (rm *relayManager) removeRelayFor(via *HostInfo, addr netip.Addr) {
+	r, _ := via.relayState.QueryRelayForByIp(addr)
 	if idx, ok := via.relayState.RemoveRelayFor(addr); ok {
 		rm.hostmap.RemoveRelayIndex(idx)
+		// The other half must not keep pointing at an index that is gone.
+		rm.hostmap.clearPairedHalf(r)
 	}
 }
 
@@ -466,14 +469,8 @@ func (rm *relayManager) handleCreateRelayResponse(v cert.Version, h *HostInfo, f
 		return
 	}
 	// I'm the middle man. Let the initiator know that the I've established the relay they requested.
-	peerHostInfo := rm.hostmap.QueryVpnAddr(relay.PeerAddr)
-	if peerHostInfo == nil {
-		rm.l.Error("Can't find a HostInfo for peer", "relayTo", relay.PeerAddr)
-		return
-	}
-	peerRelay, ok := peerHostInfo.relayState.QueryRelayForByIp(relayTo)
+	peerHostInfo, peerRelay, ok := rm.pairedHalf(relay, relayTo)
 	if !ok {
-		rm.l.Error("peerRelay does not have Relay state for relayTo", "relayTo", peerHostInfo.vpnAddrs[0])
 		return
 	}
 	switch peerRelay.State {
@@ -481,7 +478,7 @@ func (rm *relayManager) handleCreateRelayResponse(v cert.Version, h *HostInfo, f
 		// I initiated the request to this peer, but haven't heard back from the peer yet. I must wait for this peer
 		// to respond to complete the connection.
 	case PeerRequested, Disestablished, Established:
-		peerHostInfo.relayState.UpdateRelayForByIpState(relayTo, Established)
+		peerHostInfo.relayState.UpdateRelayForByIdxState(peerRelay.LocalIndex, Established)
 		resp := NebulaControl{
 			Type:                NebulaControl_CreateRelayResponse,
 			ResponderRelayIndex: peerRelay.LocalIndex,
@@ -711,18 +708,30 @@ func (rm *relayManager) handleCreateRelayRequest(v cert.Version, h *HostInfo, f 
 		}
 
 		// Also track the half-created Relay state just received
-		fromRelay, ok := h.relayState.QueryRelayForByIp(target)
-		if ok && fromRelay.Type == TerminalType {
-			// peer was checked above to be a direct tunnel.
-			rm.dropTerminalRelay(h, target, peer, logMsg)
-			ok = false
-		}
-		if !ok {
-			_, err := AddRelay(rm.l, h, f.hostMap, target, &m.InitiatorRelayIndex, ForwardingType, PeerRequested)
-			if err != nil {
-				logMsg.Error("relayManager Failed to allocate a local index for relay", "error", err)
-				return
-			}
+		idxFrom, ok := rm.ensureSenderHalf(h, peer, target, m.InitiatorRelayIndex, f.hostMap, logMsg)
+		if ok {
+			rm.pairForwardingHalves(peer, index, h, idxFrom)
 		}
 	}
+}
+
+// ensureSenderHalf makes sure I keep a forwarding half on the tunnel to the
+// sender, and returns its local index. A half that already exists keeps its
+// OLD RemoteIndex: the sender must not see its index change under it.
+func (rm *relayManager) ensureSenderHalf(h, peer *HostInfo, target netip.Addr, initiatorIdx uint32, hm *HostMap, logMsg *slog.Logger) (uint32, bool) {
+	fromRelay, ok := h.relayState.QueryRelayForByIp(target)
+	if ok && fromRelay.Type == TerminalType {
+		// peer was checked above to be a direct tunnel.
+		rm.dropTerminalRelay(h, target, peer, logMsg)
+		ok = false
+	}
+	if ok {
+		return fromRelay.LocalIndex, true
+	}
+	idx, err := AddRelay(rm.l, h, hm, target, &initiatorIdx, ForwardingType, PeerRequested)
+	if err != nil {
+		logMsg.Error("relayManager Failed to allocate a local index for relay", "error", err)
+		return 0, false
+	}
+	return idx, true
 }
