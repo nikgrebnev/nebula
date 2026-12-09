@@ -1083,6 +1083,11 @@ func (lhh *LightHouseHandler) resetMeta() *NebulaMeta {
 	details.OldRelayVpnAddrs = details.OldRelayVpnAddrs[:0]
 	details.OldVpnAddr = 0
 	details.VpnAddr = nil
+	// Roster is set to nil, not trimmed: a lighthouse puts its shared,
+	// read-only roster slice here when it answers (phase 031). Trimming would
+	// let the next Unmarshal append into that shared array and overwrite the
+	// roster every other handler is sending.
+	details.Roster = nil
 	lhh.meta.Details = details
 
 	return lhh.meta

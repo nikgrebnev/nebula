@@ -29,6 +29,11 @@ message NebulaMetaDetails {
   repeated uint32 OldRelayVpnAddrs = 5 [deprecated = true];
   repeated Addr RelayVpnAddrs = 7;
 
+  // 8-14: link map (plan-mesh block 3, README Р8).
+  // Roster: every lighthouse the sender knows, sent by a lighthouse in
+  // HostUpdateNotificationAck (plan-mesh block М, README Р26).
+  repeated LighthouseEntry Roster = 15;
+
   repeated V4AddrPort V4AddrPorts = 2;
   repeated V6AddrPort V6AddrPorts = 4;
   uint32 counter = 3;
@@ -80,4 +85,11 @@ message NebulaControl {
 
   Addr RelayToAddr = 6;
   Addr RelayFromAddr = 7;
+}
+
+// LighthouseEntry is one lighthouse and the underlay addresses it listens on.
+message LighthouseEntry {
+  Addr Vpn = 1;
+  repeated V4AddrPort V4AddrPorts = 2;
+  repeated V6AddrPort V6AddrPorts = 3;
 }
