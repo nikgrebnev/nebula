@@ -62,6 +62,9 @@ type LightHouse struct {
 	staticList  atomic.Pointer[map[netip.Addr]struct{}]
 	lighthouses atomic.Pointer[[]netip.Addr]
 
+	// rosterOut is what a lighthouse puts in every host update ack (plan-mesh Р26).
+	rosterOut atomic.Pointer[[]*LighthouseEntry]
+
 	interval     atomic.Int64
 	updateCancel context.CancelFunc
 	ifce         EncWriter
@@ -371,6 +374,13 @@ func (lh *LightHouse) reload(c *config.C, initial bool) error {
 			}
 		}
 		lh.relaysForMe.Store(&relaysForMe)
+	}
+
+	// Last, so a bad roster cannot keep the keys above from being applied.
+	if initial || c.HasChanged("lighthouse.roster") {
+		if err := lh.reloadRoster(c.Get("lighthouse.roster"), initial); err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -1397,6 +1407,12 @@ func (lhh *LightHouseHandler) handleHostUpdateNotification(n *NebulaMeta, fromVp
 	default:
 		lhh.l.Error("invalid protocol version", "useVersion", useVersion)
 		return
+	}
+
+	// Every lighthouse a node should know rides in the ack (plan-mesh Р26).
+	// The slice is shared and read-only: resetMeta drops it with nil.
+	if r := lhh.lh.rosterOut.Load(); r != nil && len(*r) > 0 {
+		n.Details.Roster = *r
 	}
 
 	ln, err := n.MarshalTo(lhh.pb)

@@ -60,6 +60,13 @@ lighthouse:
   # IMPORTANT2: THIS SHOULD BE LIGHTHOUSES' NEBULA IPs, NOT LIGHTHOUSES' REAL ROUTABLE IPs
   hosts:
     - "192.168.100.1"
+  # roster is read only by lighthouses: every lighthouse of the network with
+  # the underlay addresses nodes should try (ip:port, no names). It rides in
+  # every answer to a node's host update, so nodes learn lighthouses missing
+  # from their own config. Unset sends nothing. Reloadable.
+  #roster:
+    #- vpn: "192.168.100.1"
+    #  addrs: ["100.64.22.11:4242"]
 
   # remote_allow_list allows you to control ip ranges that this node will
   # consider when handshaking to another node. By default, any remote IPs are
