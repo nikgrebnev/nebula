@@ -85,26 +85,50 @@ func (l probeLeg) key() pathKey {
 
 // notePathRound files a finished round under each path it measured and forgets
 // the paths it did not offer, so a relay that went away cannot be chosen later
-// on stale numbers.
-func (i *HostInfo) notePathRound(p *pathProbeState) {
+// on stale numbers. It reports whether any leg changed notably (see
+// pathChangedNotably), so the caller can send an unscheduled link report.
+func (i *HostInfo) notePathRound(p *pathProbeState) bool {
 	i.probeMu.Lock()
 	defer i.probeMu.Unlock()
 	if i.pathStats == nil {
 		i.pathStats = map[pathKey]pathStat{}
 	}
 	offered := make(map[pathKey]struct{}, len(p.legs))
+	notable := false
 	for _, l := range p.legs {
 		k := l.key()
 		offered[k] = struct{}{}
 		s := i.pathStats[k]
+		before := s
 		s.record(l.rtt, l.got, p.started)
 		i.pathStats[k] = s
+		if pathChangedNotably(before, s) {
+			notable = true
+		}
 	}
 	for k := range i.pathStats {
 		if _, ok := offered[k]; !ok {
 			delete(i.pathStats, k)
 		}
 	}
+	return notable
+}
+
+// pathChangedNotably reports a change the lighthouses should hear about
+// before the next scheduled report: the path stopped answering, or its
+// typical RTT at least doubled. A path seen for the first time is not a
+// change, and neither is a recovery: the next report carries it anyway.
+func pathChangedNotably(before, after pathStat) bool {
+	if before.rounds == 0 {
+		return false
+	}
+	// Bit 0 of outcomes is the newest round and a set bit is a lost round.
+	if before.outcomes&1 == 0 && after.outcomes&1 == 1 {
+		return true
+	}
+	b, okB := before.typical()
+	a, okA := after.typical()
+	return okB && okA && a >= 2*b
 }
 
 // copyPathStats returns a copy of the statistics. pathStat holds no
@@ -226,7 +250,17 @@ func countPathPeers(hosts []*HostInfo) (measured, lossy int) {
 // under the hostmap lock and counted after it is released, so counting never
 // holds the whole swarm still.
 func (hm *HostMap) emitPathStats() {
+	hosts := hm.uniqueHosts()
+	measured, lossy := countPathPeers(hosts)
+	metrics.GetOrRegisterGauge("path.peers_measured", nil).Update(int64(measured))
+	metrics.GetOrRegisterGauge("path.peers_lossy", nil).Update(int64(lossy))
+}
+
+// uniqueHosts returns each HostInfo once. Hosts is keyed by every vpn address
+// of a peer, so a multi-address peer would otherwise be counted twice.
+func (hm *HostMap) uniqueHosts() []*HostInfo {
 	hm.RLock()
+	defer hm.RUnlock()
 	seen := make(map[*HostInfo]struct{}, len(hm.Hosts))
 	hosts := make([]*HostInfo, 0, len(hm.Hosts))
 	for _, h := range hm.Hosts {
@@ -235,9 +269,5 @@ func (hm *HostMap) emitPathStats() {
 			hosts = append(hosts, h)
 		}
 	}
-	hm.RUnlock()
-
-	measured, lossy := countPathPeers(hosts)
-	metrics.GetOrRegisterGauge("path.peers_measured", nil).Update(int64(measured))
-	metrics.GetOrRegisterGauge("path.peers_lossy", nil).Update(int64(lossy))
+	return hosts
 }
