@@ -72,6 +72,11 @@ lighthouse:
   # tunnel to it shows this group in its certificate. Empty or unset: off,
   # rosters are ignored. Reloadable; emptying it forgets learned lighthouses.
   #roster_group: lh
+  # roster_cache is a file where this node keeps the lighthouses it knows,
+  # so after a restart it can reach the network even when the lighthouses in
+  # its config are down. Written atomically, only when something changed.
+  # Empty or unset: no cache. Needs roster_group.
+  #roster_cache: /etc/nebula/lighthouses.json
 
   # remote_allow_list allows you to control ip ranges that this node will
   # consider when handshaking to another node. By default, any remote IPs are

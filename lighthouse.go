@@ -397,6 +397,9 @@ func (lh *LightHouse) reload(c *config.C, initial bool) error {
 	if initial || c.HasChanged("lighthouse.roster_group") {
 		lh.reloadRosterGroup(c.GetString("lighthouse.roster_group", ""), initial)
 	}
+	if initial || c.HasChanged("lighthouse.roster_cache") {
+		lh.reloadRosterCache(c.GetString("lighthouse.roster_cache", ""), initial)
+	}
 
 	return nil
 }

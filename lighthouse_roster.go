@@ -175,7 +175,14 @@ type lhRoster struct {
 	group        string
 	entries      map[netip.Addr]*rosterEntry
 	lastRosterAt time.Time
-	dirty        bool // for the cache, phase 034
+	dirty        bool // the cache file is out of date
+
+	cachePath    string    // lighthouse.roster_cache, empty: no cache
+	cacheNextTry time.Time // after a failed write, not before this
+	cacheFailing bool      // the last write failed; the next success is logged
+	// cacheMu keeps two flushes from landing on disk in the opposite order of
+	// the snapshots they took. It is taken before mu and never while holding it.
+	cacheMu sync.Mutex
 }
 
 func newLhRoster() *lhRoster {
@@ -245,6 +252,11 @@ func (r *lhRoster) merge(l *slog.Logger, sender netip.Addr, recs []rosterRecord,
 		listed[rec.vpn] = struct{}{}
 		e := r.entryFor(l, rec.vpn, cfg)
 		if prev, ok := e.bySender[sender]; !ok || !slices.Equal(prev, rec.addrs) {
+			r.dirty = true
+		}
+		if _, ok := e.bySender[rosterCacheSender]; ok {
+			// A fresh answer from a lighthouse beats what the cache remembered.
+			delete(e.bySender, rosterCacheSender)
 			r.dirty = true
 		}
 		e.bySender[sender] = rec.addrs
@@ -527,7 +539,14 @@ func (lh *LightHouse) writeRosterUnions() {
 
 // startRosterWorker is started once from StartUpdateWorker.
 func (lh *LightHouse) startRosterWorker() {
+	// The cache is read before the first tick, which then runs at once: a node
+	// whose configured lighthouse is dead cannot afford to wait one more tick.
+	lh.roster.mu.Lock()
+	path := lh.roster.cachePath
+	lh.roster.mu.Unlock()
+	lh.loadRosterCache(path, time.Now())
 	go func() {
+		lh.rosterTick(time.Now())
 		t := time.NewTicker(rosterTick)
 		defer t.Stop()
 		for {
@@ -566,6 +585,9 @@ func (lh *LightHouse) rosterTick(now time.Time) {
 	if w == nil || r == nil || lh.amLighthouse {
 		return
 	}
+	if !lh.sweepRoster(now) {
+		return
+	}
 	group, snaps := r.snapshot()
 	if group == "" {
 		return
@@ -578,6 +600,80 @@ func (lh *LightHouse) rosterTick(now time.Time) {
 	}
 	if len(verdicts) > 0 {
 		lh.finishRosterTick(verdicts, group)
+	}
+	lh.flushRosterCache(now)
+}
+
+// rosterExpire is how long a learned lighthouse may be missing from fresh
+// rosters before we forget it.
+const rosterExpire = 24 * time.Hour
+
+// sweepRoster forgets learned lighthouses that fresh rosters no longer list
+// and drops addresses given by senders that are no longer lighthouses. It
+// reports whether the roster is switched on.
+//
+// An entry is forgotten only if some roster arrived after we last saw it
+// listed: a node cut off from every lighthouse has nothing to judge by and
+// forgets nothing. Lighthouses of the config never expire.
+func (lh *LightHouse) sweepRoster(now time.Time) bool {
+	r := lh.roster
+	r.applyMu.Lock()
+	defer r.applyMu.Unlock()
+
+	r.mu.Lock()
+	if r.group == "" {
+		r.mu.Unlock()
+		return false
+	}
+	forgotten := r.forgetExpired(now)
+	changed := false
+	if len(forgotten) > 0 {
+		changed = lh.applyEffectiveLocked()
+	}
+	r.dropGoneSenders(lh.GetLighthouses())
+	r.mu.Unlock()
+
+	for _, f := range forgotten {
+		lh.clearRosterAddrs(f.vpn)
+		lh.l.Info("forgot lighthouse", "vpnAddr", f.vpn, "lastSeenAgo", now.Sub(f.lastSeen).Round(time.Second))
+	}
+	lh.writeRosterUnions()
+	if changed {
+		lh.TriggerUpdate()
+	}
+	return true
+}
+
+type rosterForgotten struct {
+	vpn      netip.Addr
+	lastSeen time.Time
+}
+
+// forgetExpired removes the expired entries. Needs mu.
+func (r *lhRoster) forgetExpired(now time.Time) []rosterForgotten {
+	var out []rosterForgotten
+	for vpn, e := range r.entries {
+		if e.source == rosterFromConfig || now.Sub(e.lastSeen) <= rosterExpire || !r.lastRosterAt.After(e.lastSeen) {
+			continue
+		}
+		delete(r.entries, vpn)
+		r.dirty = true
+		out = append(out, rosterForgotten{vpn: vpn, lastSeen: e.lastSeen})
+	}
+	slices.SortFunc(out, func(a, b rosterForgotten) int { return a.vpn.Compare(b.vpn) })
+	return out
+}
+
+// dropGoneSenders forgets what a node told us once it stopped being a
+// lighthouse. The cache is not a sender. Needs mu.
+func (r *lhRoster) dropGoneSenders(lighthouses []netip.Addr) {
+	for _, e := range r.entries {
+		for s := range e.bySender {
+			if s != rosterCacheSender && !slices.Contains(lighthouses, s) {
+				delete(e.bySender, s)
+				r.dirty = true
+			}
+		}
 	}
 }
 
