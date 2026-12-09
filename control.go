@@ -59,6 +59,7 @@ type Control struct {
 	networkChangeStart     func(rebind func())
 	connectionManagerStart func(context.Context)
 	linkReportStart        func(context.Context)
+	mapPushStart           func(context.Context)
 }
 
 type ControlHostInfo struct {
@@ -145,6 +146,9 @@ func (c *Control) Start() error {
 	}
 	if c.linkReportStart != nil {
 		go c.linkReportStart(c.ctx)
+	}
+	if c.mapPushStart != nil {
+		go c.mapPushStart(c.ctx)
 	}
 	if c.lighthouseStart != nil {
 		c.lighthouseStart()

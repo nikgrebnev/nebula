@@ -100,6 +100,9 @@ type LightHouse struct {
 	// reports with (plan-mesh Р11). Empty on a node.
 	syncWith atomic.Pointer[[]netip.Addr]
 
+	// mapPushInterval is lighthouse.map_push_interval in nanoseconds; 0 = off.
+	mapPushInterval atomic.Int64
+
 	l *slog.Logger
 }
 
@@ -405,6 +408,10 @@ func (lh *LightHouse) reload(c *config.C, initial bool) error {
 		if err := lh.reloadSyncWith(c, initial); err != nil {
 			return err
 		}
+	}
+
+	if initial || c.HasChanged("lighthouse.map_push_interval") {
+		lh.reloadMapPushInterval(c.GetDuration("lighthouse.map_push_interval", 0))
 	}
 
 	// Last, so a bad roster cannot keep the keys above from being applied.

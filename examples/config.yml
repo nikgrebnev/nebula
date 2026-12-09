@@ -59,6 +59,12 @@ lighthouse:
   # (timers.path_probe_interval) to the lighthouses for the link map.
   # 0 or unset disables it. Reloadable.
   #link_report_interval: 30s
+  # map_push_interval is how often a lighthouse re-sends every row of its
+  # link map to the nodes that report to it (MapPush). Changed rows go
+  # out within a second regardless. Lighthouse only. 0 or unset
+  # disables. Nodes compute their own detours from the copy and use
+  # them only with relay.use_map.
+  #map_push_interval: 30s
   # sync_with lists the other lighthouses (vpn addresses). Every link
   # report this lighthouse receives directly is passed on to them, so
   # each lighthouse sees the whole map even when a node cannot reach it.
