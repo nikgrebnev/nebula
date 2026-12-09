@@ -56,3 +56,59 @@ func (lh *LightHouse) warnMapPushStranger(l *slog.Logger, from netip.Addr, now t
 	}
 	l.Debug("Ignoring MapPush from a host that is not a lighthouse", "from", from)
 }
+
+// detourRecompute bounds how often a process recomputes its detours.
+// The map changes at most once a second (048), and the probe and the
+// handshake ask per peer, so a short cache saves the work without
+// making the numbers noticeably older.
+const detourRecompute = 5 * time.Second
+
+type detourSnap struct {
+	at time.Time
+	by map[netip.Addr][]detour
+}
+
+// selfAddr is this host's first vpn address, the same one the lighthouse
+// code uses as "ourselves"; it is invalid when the host has no networks.
+func (lh *LightHouse) selfAddr() netip.Addr {
+	if lh == nil || len(lh.myVpnNetworks) == 0 {
+		return netip.Addr{}
+	}
+	return lh.myVpnNetworks[0].Addr()
+}
+
+// detourSnapshot returns the cached detours or recomputes them from a copy
+// of the map. There is no lock on purpose: two concurrent callers may both
+// compute, which is cheap and safe because computeDetours is pure, and the
+// last Store wins.
+func (lh *LightHouse) detourSnapshot(now time.Time) *detourSnap {
+	if lh == nil {
+		return nil
+	}
+	if s := lh.detours.Load(); s != nil && now.Sub(s.at) < detourRecompute {
+		return s
+	}
+	rows := lh.routeMap().snapshot(now)
+	s := &detourSnap{at: now, by: computeDetours(rows, lh.selfAddr(), now)}
+	lh.detours.Store(s)
+	return s
+}
+
+// detourRelays lists up to max single-relay transits to target, cheapest
+// first. Detours with a chain are skipped: nodes cannot use them before
+// block 4.
+func (lh *LightHouse) detourRelays(target netip.Addr, now time.Time, max int) []netip.Addr {
+	if lh == nil || max <= 0 {
+		return nil
+	}
+	var out []netip.Addr
+	for _, d := range lh.detourSnapshot(now).by[target] {
+		if d.Chain.IsValid() {
+			continue
+		}
+		if out = append(out, d.Relay); len(out) == max {
+			break
+		}
+	}
+	return out
+}

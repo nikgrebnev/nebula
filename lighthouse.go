@@ -104,6 +104,10 @@ type LightHouse struct {
 	// to an equal one and drops an older one.
 	nodeMap *linkMap
 
+	// detours is this process's cached detour computation (049b). It is
+	// replaced whole, never edited, so readers need no lock.
+	detours atomic.Pointer[detourSnap]
+
 	// lastMapPushWarn is the time (UnixNano) of the last "MapPush from a
 	// non-lighthouse" log line. It lives here, not in the handler, because
 	// there are several handlers and the limit is per process.

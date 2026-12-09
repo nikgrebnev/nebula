@@ -2,6 +2,7 @@ package nebula
 
 import (
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
@@ -137,4 +138,94 @@ func Test_LinkReporter_DeliverAppliesOwnRow(t *testing.T) {
 		var lh *LightHouse
 		assert.Nil(t, lh.routeMap())
 	})
+}
+
+// triangleMap fills a node's copy with self–X–B where X is a relay.
+func triangleMap(lh *LightHouse, self netip.Addr, now time.Time) {
+	lh.nodeMap.apply(self, 1, 0, []*LinkEntry{linkEntry(nmX, "", 1000, 0)}, now)
+	lh.nodeMap.apply(netip.MustParseAddr(nmX), 1, linkFlagAmRelay,
+		[]*LinkEntry{linkEntry(self.String(), "", 1000, 0), linkEntry(nmB, "", 1000, 0)}, now)
+	lh.nodeMap.apply(netip.MustParseAddr(nmB), 1, 0, []*LinkEntry{linkEntry(nmX, "", 1000, 0)}, now)
+}
+
+func Test_LightHouse_DetourRelays(t *testing.T) {
+	b, x := netip.MustParseAddr(nmB), netip.MustParseAddr(nmX)
+	c := netip.MustParseAddr(nmC)
+	tests := []struct {
+		name  string
+		max   int
+		setup func(lh *LightHouse)
+		want  []netip.Addr
+	}{
+		{"triangle", 3, nil, []netip.Addr{x}},
+		{"max zero", 0, nil, nil},
+		{"unknown target", 3, nil, nil},
+		{"chain skipped", 3, func(lh *LightHouse) {
+			lh.detours.Store(&detourSnap{at: lmT0, by: map[netip.Addr][]detour{
+				b: {{Target: b, Relay: x, Chain: c}, {Target: b, Relay: c}},
+			}})
+		}, []netip.Addr{c}},
+		{"max caps", 1, func(lh *LightHouse) {
+			lh.detours.Store(&detourSnap{at: lmT0, by: map[netip.Addr][]detour{
+				b: {{Target: b, Relay: x}, {Target: b, Relay: c}},
+			}})
+		}, []netip.Addr{x}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			lh, _, _ := syncLighthouse(t, false, nodeHosts)
+			triangleMap(lh, lh.selfAddr(), lmT0)
+			if tc.setup != nil {
+				tc.setup(lh)
+			}
+			target := b
+			if tc.name == "unknown target" {
+				target = c
+			}
+			assert.Equal(t, tc.want, lh.detourRelays(target, lmT0, tc.max))
+		})
+	}
+	t.Run("nil lighthouse", func(t *testing.T) {
+		var lh *LightHouse
+		assert.Nil(t, lh.detourRelays(b, lmT0, 3))
+	})
+	t.Run("empty copy", func(t *testing.T) {
+		lh, _, _ := syncLighthouse(t, false, nodeHosts)
+		assert.Empty(t, lh.detourRelays(b, lmT0, 3))
+	})
+}
+
+func Test_LightHouse_DetourCache(t *testing.T) {
+	lh, _, _ := syncLighthouse(t, false, nodeHosts)
+	b := netip.MustParseAddr(nmB)
+	first := lh.detourSnapshot(lmT0)
+	assert.Empty(t, first.by)
+
+	triangleMap(lh, lh.selfAddr(), lmT0)
+	assert.Same(t, first, lh.detourSnapshot(lmT0.Add(detourRecompute-time.Second)))
+	assert.Empty(t, lh.detourRelays(b, lmT0.Add(time.Second), 3))
+
+	next := lh.detourSnapshot(lmT0.Add(detourRecompute))
+	assert.NotSame(t, first, next)
+	assert.Len(t, next.by[b], 1)
+}
+
+func Test_NodeMap_Concurrent(t *testing.T) {
+	lh, _, _ := syncLighthouse(t, false, nodeHosts)
+	b := netip.MustParseAddr(nmB)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 1000; i++ {
+			triangleMap(lh, lh.selfAddr(), lmT0.Add(time.Duration(i)*time.Millisecond))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 1000; i++ {
+			lh.detourRelays(b, lmT0.Add(time.Duration(i)*detourRecompute), 3)
+		}
+	}()
+	wg.Wait()
 }
