@@ -1,10 +1,16 @@
 package nebula
 
 import (
+	"fmt"
 	"math"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/slackhq/nebula/config"
+	"github.com/slackhq/nebula/header"
+	"github.com/slackhq/nebula/test"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -132,4 +138,148 @@ func Test_LinkReportGate(t *testing.T) {
 	ok, wait = g.allow(t0.Add(7 * time.Second))
 	assert.False(t, ok)
 	assert.Equal(t, 4*time.Second, wait)
+}
+
+type linkTestSent struct {
+	to  netip.Addr
+	msg *NebulaMeta
+}
+
+// linkTestWriter records every message; testEncWriter keeps only the last.
+type linkTestWriter struct {
+	mu   sync.Mutex
+	sent []linkTestSent
+}
+
+func (w *linkTestWriter) SendVia(*HostInfo, *Relay, []byte, []byte, []byte, bool, int) {}
+func (w *linkTestWriter) Handshake(netip.Addr)                                         {}
+func (w *linkTestWriter) GetHostInfo(netip.Addr) *HostInfo                             { return nil }
+func (w *linkTestWriter) GetCertState() *CertState                                     { return nil }
+func (w *linkTestWriter) SendMessageToHostInfo(header.MessageType, header.MessageSubType, *HostInfo, []byte, []byte, []byte) {
+}
+
+func (w *linkTestWriter) SendMessageToVpnAddr(_ header.MessageType, _ header.MessageSubType, to netip.Addr, p, _, _ []byte) {
+	msg := &NebulaMeta{}
+	if err := msg.Unmarshal(p); err != nil {
+		panic(err)
+	}
+	w.mu.Lock()
+	w.sent = append(w.sent, linkTestSent{to, msg})
+	w.mu.Unlock()
+}
+
+func (w *linkTestWriter) to(addr netip.Addr) []*NebulaMeta {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var out []*NebulaMeta
+	for _, s := range w.sent {
+		if s.to == addr {
+			out = append(out, s.msg)
+		}
+	}
+	return out
+}
+
+var _ EncWriter = (*linkTestWriter)(nil)
+
+var (
+	linkTestLh1 = netip.MustParseAddr("10.0.0.101")
+	linkTestLh2 = netip.MustParseAddr("10.0.0.102")
+)
+
+// newTestReporter builds a reporter with n measured peers and the given
+// lighthouses, interval off.
+func newTestReporter(t *testing.T, n int, lighthouses ...netip.Addr) (*linkReporter, *linkTestWriter, time.Time) {
+	t0 := time.Unix(1000, 0)
+	l := test.NewLogger()
+	hm := newHostMap(l)
+	for i := 0; i < n; i++ {
+		addr := netip.MustParseAddr(fmt.Sprintf("10.0.1.%d", i+1))
+		h := hostWithStats(addr.String(), map[pathKey]pathStat{{}: statRTT(t0, 10*time.Millisecond, ".")})
+		hm.Hosts[addr] = h
+	}
+	lh := newTestLighthouse()
+	lh.lighthouses.Store(&lighthouses)
+	w := &linkTestWriter{}
+	c := config.NewC(l)
+	r := newLinkReporterFromConfig(l, c, hm, lh, w, func() bool { return true },
+		func() time.Duration { return time.Minute })
+	return r, w, t0
+}
+
+func Test_LinkReporter_Report(t *testing.T) {
+	r, w, t0 := newTestReporter(t, 2, linkTestLh1, linkTestLh2)
+	r.report(t0)
+	a, b := w.to(linkTestLh1), w.to(linkTestLh2)
+	require.NotEmpty(t, a)
+	require.Len(t, b, len(a))
+	seq := a[0].Details.Seq
+	for _, m := range append(a, b...) {
+		assert.Equal(t, NebulaMeta_LinkReport, m.Type)
+		assert.Equal(t, seq, m.Details.Seq)
+		assert.Equal(t, linkFlagAmRelay, m.Details.Flags)
+	}
+	r.report(t0)
+	assert.Greater(t, w.to(linkTestLh1)[len(a)].Details.Seq, seq)
+}
+
+func Test_LinkReporter_EmptyReportStillSent(t *testing.T) {
+	r, w, t0 := newTestReporter(t, 0, linkTestLh1, linkTestLh2)
+	r.report(t0)
+	for _, lh := range []netip.Addr{linkTestLh1, linkTestLh2} {
+		got := w.to(lh)
+		require.Len(t, got, 1)
+		assert.Empty(t, got[0].Details.Links)
+		assert.Equal(t, linkFlagAmRelay, got[0].Details.Flags)
+	}
+}
+
+func Test_LinkReporter_ManyEntriesSplit(t *testing.T) {
+	r, w, t0 := newTestReporter(t, 30, linkTestLh1, linkTestLh2)
+	r.report(t0)
+	for _, lh := range []netip.Addr{linkTestLh1, linkTestLh2} {
+		got := w.to(lh)
+		require.GreaterOrEqual(t, len(got), 2)
+		total := 0
+		for _, m := range got {
+			assert.Equal(t, got[0].Details.Seq, m.Details.Seq)
+			total += len(m.Details.Links)
+		}
+		assert.Equal(t, 30, total)
+	}
+}
+
+func Test_LinkReporter_LighthouseSendsNothing(t *testing.T) {
+	r, w, t0 := newTestReporter(t, 3)
+	r.report(t0)
+	assert.Empty(t, w.sent)
+}
+
+func Test_LinkReporter_NudgeNilSafe(t *testing.T) {
+	var nilReporter *linkReporter
+	nilReporter.Nudge()
+
+	r, _, _ := newTestReporter(t, 0)
+	done := make(chan struct{})
+	go func() { r.Nudge(); r.Nudge(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Nudge blocked")
+	}
+}
+
+func Test_LinkReporter_Reload(t *testing.T) {
+	l := test.NewLogger()
+	c := config.NewC(l)
+	require.NoError(t, c.LoadString("lighthouse:\n  interval: 60\n"))
+	r := newLinkReporterFromConfig(l, c, newHostMap(l), newTestLighthouse(), &linkTestWriter{},
+		func() bool { return false }, func() time.Duration { return time.Minute })
+	assert.Equal(t, int64(0), r.interval.Load())
+
+	require.NoError(t, c.ReloadConfigString("lighthouse:\n  link_report_interval: 30s\n"))
+	assert.Equal(t, int64(30*time.Second), r.interval.Load())
+
+	require.NoError(t, c.ReloadConfigString("lighthouse:\n  link_report_interval: -1s\n"))
+	assert.Equal(t, int64(0), r.interval.Load())
 }

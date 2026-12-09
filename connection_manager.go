@@ -39,6 +39,9 @@ type connectionManager struct {
 	intf         *Interface
 	punchy       *Punchy
 
+	// linkReporter may be nil (tests, configTest); Nudge tolerates that.
+	linkReporter *linkReporter
+
 	// Configuration settings
 	checkInterval           time.Duration
 	pendingDeletionInterval time.Duration
@@ -733,6 +736,11 @@ func (cm *connectionManager) pairSeed(hostinfo *HostInfo) uint64 {
 	return h.Sum64()
 }
 
+// probeInterval is the path probe interval, 0 when probing is off.
+func (cm *connectionManager) probeInterval() time.Duration {
+	return time.Duration(cm.pathProbeInterval.Load())
+}
+
 // judgePathProbe acts on a finished round and says in the log what it saw, so a
 // tunnel sitting on a slow path is visible there and not only in round trip
 // time.
@@ -744,7 +752,10 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 	// not on this one sample. A single sample decides badly on an unstable link:
 	// overnight, four peers reached over a degraded uplink moved back and forth
 	// all night while peers over a healthy link never moved at all.
-	hostinfo.notePathRound(p)
+	// Before the measureOnly return: a lone path is a link on the map too.
+	if hostinfo.notePathRound(p) {
+		cm.linkReporter.Nudge()
+	}
 
 	if p.measureOnly {
 		// One path offers no choice: the round exists to feed the link map.

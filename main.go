@@ -333,6 +333,11 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 
 	networkChanges := udp.NewNetworkChangeMonitor(ctx, l, c)
 
+	linkReporter := newLinkReporterFromConfig(l, c, hostMap, lightHouse, ifce,
+		ifce.relayManager.GetAmRelay, connManager.probeInterval)
+	// Set before ctrl.Start(), so judgePathProbe never races with this write.
+	connManager.linkReporter = linkReporter
+
 	ctrl := &Control{
 		state:                  StateReady,
 		f:                      ifce,
@@ -345,6 +350,7 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		lighthouseStart:        lightHouse.StartUpdateWorker,
 		networkChangeStart:     networkChanges.Start,
 		connectionManagerStart: connManager.Start,
+		linkReportStart:        linkReporter.Start,
 	}
 
 	// The status endpoint needs the Control it reports on, so it is built after

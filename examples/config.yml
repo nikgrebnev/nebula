@@ -55,6 +55,11 @@ lighthouse:
   # interval is the number of seconds between updates from this node to a lighthouse.
   # during updates, a node sends information about its current IP addresses to each node.
   interval: 60
+  # link_report_interval is how often this node sends its measured paths
+  # (timers.path_probe_interval) to the lighthouses for the link map.
+  # 0 or unset disables it. Reloadable.
+  #link_report_interval: 30s
+
   # hosts is a list of lighthouse hosts this node should report to and query from
   # IMPORTANT: THIS SHOULD BE EMPTY ON LIGHTHOUSE NODES
   # IMPORTANT2: THIS SHOULD BE LIGHTHOUSES' NEBULA IPs, NOT LIGHTHOUSES' REAL ROUTABLE IPs
