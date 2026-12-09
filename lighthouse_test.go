@@ -545,6 +545,12 @@ func (tw *testEncWriter) GetCertState() *CertState {
 	return &CertState{initiatingVersion: tw.protocolVersion}
 }
 
+// SendMessageToRemote records like SendMessageToHostInfo: the tests read the
+// message, not the address or uplink it went to.
+func (tw *testEncWriter) SendMessageToRemote(t header.MessageType, st header.MessageSubType, hostinfo *HostInfo, _ netip.AddrPort, _ uint8, p, nb, out []byte) {
+	tw.SendMessageToHostInfo(t, st, hostinfo, p, nb, out)
+}
+
 // assertIp4InArray asserts every address in want is at the same position in have and that the lengths match
 func assertIp4InArray(t *testing.T, have []*V4AddrPort, want ...netip.AddrPort) {
 	if !assert.Len(t, have, len(want)) {

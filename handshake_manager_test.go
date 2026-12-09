@@ -102,6 +102,9 @@ func (mw *mockEncWriter) GetCertState() *CertState {
 	return &CertState{initiatingVersion: cert.Version2}
 }
 
+func (mw *mockEncWriter) SendMessageToRemote(_ header.MessageType, _ header.MessageSubType, _ *HostInfo, _ netip.AddrPort, _ uint8, _, _, _ []byte) {
+}
+
 func TestValidatePeerCert(t *testing.T) {
 	l := test.NewLogger()
 

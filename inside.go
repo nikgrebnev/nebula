@@ -11,12 +11,11 @@ import (
 	"github.com/slackhq/nebula/header"
 	"github.com/slackhq/nebula/iputil"
 	"github.com/slackhq/nebula/noiseutil"
-	"github.com/slackhq/nebula/overlay/batch"
 	"github.com/slackhq/nebula/overlay/tio"
 	"github.com/slackhq/nebula/routing"
 )
 
-func (f *Interface) consumeInsidePacket(pkt tio.Packet, fwPacket *firewall.ParsedPacket, nb []byte, sendBatch *batch.SendBatch, rejectBuf []byte, q int, localCache firewall.ConntrackCache) {
+func (f *Interface) consumeInsidePacket(pkt tio.Packet, fwPacket *firewall.ParsedPacket, nb []byte, sendBatch *sendBatches, rejectBuf []byte, q int, localCache firewall.ConntrackCache) {
 	// borrowed: pkt.Bytes is owned by the originating tio.Queue and is
 	// only valid until the next Read on that queue. Every consumer below
 	// (parse, self-forward, handshake cache, sendInsideMessage) reads it
@@ -233,7 +232,7 @@ func (f *Interface) relayForSending(hostinfo *HostInfo) (*HostInfo, *Relay) {
 	return f.resolveRelay(hostinfo, netip.Addr{})
 }
 
-func (f *Interface) sendInsideMessage(hostinfo *HostInfo, pkt tio.Packet, nb []byte, sendBatch *batch.SendBatch) {
+func (f *Interface) sendInsideMessage(hostinfo *HostInfo, pkt tio.Packet, nb []byte, sendBatch *sendBatches) {
 	ci := hostinfo.ConnectionState
 	if ci.eKey == nil {
 		return
@@ -253,7 +252,9 @@ func (f *Interface) sendInsideMessage(hostinfo *HostInfo, pkt tio.Packet, nb []b
 		}
 	}
 
-	remote := hostinfo.GetRemote()
+	// The address and the uplink come from one snapshot, so every segment of
+	// this superpacket leaves through the socket the tunnel stands on.
+	remote, uplink := hostinfo.GetRemoteVia()
 	relayHostInfo, relay := f.relayForSending(hostinfo)
 	if relayHostInfo == nil && !remote.IsValid() {
 		// No direct remote and no usable relay: this peer has no path at all.
@@ -261,9 +262,11 @@ func (f *Interface) sendInsideMessage(hostinfo *HostInfo, pkt tio.Packet, nb []b
 	}
 
 	if relayHostInfo != nil { //the relay path
+		// Relayed traffic leaves through the uplink of our tunnel to the relay.
+		relayRemote, relayUplink := relayHostInfo.GetRemoteVia()
 		err := tio.SegmentSuperpacket(pkt, func(seg []byte) error {
 			//relay header + header + plaintext + AEAD tag (16 bytes for both AES-GCM and ChaCha20-Poly1305) + relay tag
-			scratch := sendBatch.Reserve(header.Len + header.Len + len(seg) + 16 + 16)
+			scratch := sendBatch.Reserve(header.Len+header.Len+len(seg)+16+16, relayUplink)
 
 			innerPacket := f.sendInsideEncrypt(hostinfo, ci, seg, scratch[header.Len:], nb)
 			if innerPacket == nil {
@@ -277,7 +280,7 @@ func (f *Interface) sendInsideMessage(hostinfo *HostInfo, pkt tio.Packet, nb []b
 				return nil
 			}
 
-			sendBatch.Commit(toSend, relayHostInfo.GetRemote())
+			sendBatch.Commit(toSend, relayRemote, relayUplink)
 			return nil
 		})
 		if err != nil {
@@ -288,14 +291,14 @@ func (f *Interface) sendInsideMessage(hostinfo *HostInfo, pkt tio.Packet, nb []b
 
 	err := tio.SegmentSuperpacket(pkt, func(seg []byte) error {
 		// header + plaintext + AEAD tag (16 bytes for both AES-GCM and ChaCha20-Poly1305)
-		scratch := sendBatch.Reserve(header.Len + len(seg) + 16)
+		scratch := sendBatch.Reserve(header.Len+len(seg)+16, uplink)
 
 		out := f.sendInsideEncrypt(hostinfo, ci, seg, scratch, nb)
 		if out == nil {
 			return nil
 		}
 
-		sendBatch.Commit(out, remote)
+		sendBatch.Commit(out, remote, uplink)
 		return nil
 	})
 	if err != nil {
@@ -490,9 +493,19 @@ func (f *Interface) send(t header.MessageType, st header.MessageSubType, ci *Con
 	f.sendNoMetrics(t, st, ci, hostinfo, netip.AddrPort{}, p, nb, out, 0)
 }
 
+// sendTo answers one exact address. It always leaves through uplink 0: its
+// callers answer a lighthouse or check a remote the hostmap learned, and
+// answering on the uplink the request came in on is 085's work.
 func (f *Interface) sendTo(t header.MessageType, st header.MessageSubType, ci *ConnectionState, hostinfo *HostInfo, remote netip.AddrPort, p, nb, out []byte) {
 	f.messageMetrics.Tx(t, st, 1)
 	f.sendNoMetrics(t, st, ci, hostinfo, remote, p, nb, out, 0)
+}
+
+// SendMessageToRemote sends to remote through uplink, whatever remote and
+// uplink the tunnel itself stands on.
+func (f *Interface) SendMessageToRemote(t header.MessageType, st header.MessageSubType, hostinfo *HostInfo, remote netip.AddrPort, uplink uint8, p, nb, out []byte) {
+	f.messageMetrics.Tx(t, st, 1)
+	f.sendNoMetricsVia(t, st, hostinfo.ConnectionState, hostinfo, remoteVia{addr: remote, uplink: uplink}, netip.Addr{}, p, nb, out, 0)
 }
 
 // dropExhausted records an exhaustion drop and logs once, on the crossing send, for a spent tunnel.
@@ -579,14 +592,15 @@ func (f *Interface) SendVia(via *HostInfo, relay *Relay, ad, nb, out []byte, noc
 		return
 	}
 
-	err = f.writers[q].WriteTo(toSend, via.GetRemote())
+	addr, uplink := via.GetRemoteVia()
+	err = f.writerFor(q, uplink).WriteTo(toSend, addr)
 	if err != nil {
 		via.logger(f.l).Info("Failed to WriteTo in sendVia", "error", err)
 	}
 }
 
 func (f *Interface) sendNoMetrics(t header.MessageType, st header.MessageSubType, ci *ConnectionState, hostinfo *HostInfo, remote netip.AddrPort, p, nb, out []byte, q int) {
-	f.sendNoMetricsVia(t, st, ci, hostinfo, remote, hostinfo.PinnedRelay(), p, nb, out, q)
+	f.sendNoMetricsVia(t, st, ci, hostinfo, remoteVia{addr: remote}, hostinfo.PinnedRelay(), p, nb, out, q)
 }
 
 // sendNoMetricsVia is sendNoMetrics with the relay decided by the caller.
@@ -594,7 +608,10 @@ func (f *Interface) sendNoMetrics(t header.MessageType, st header.MessageSubType
 // the zero value keeps the usual rule of relaying only when there is no direct
 // remote at all. Path probing uses it to measure one named path, and a pin left
 // by a finished probe uses it to keep traffic on the path that measured best.
-func (f *Interface) sendNoMetricsVia(t header.MessageType, st header.MessageSubType, ci *ConnectionState, hostinfo *HostInfo, remote netip.AddrPort, forceRelay netip.Addr, p, nb, out []byte, q int) {
+//
+// remote with a valid addr sends there through remote.uplink; the zero value
+// sends over the tunnel, through the uplink the tunnel stands on.
+func (f *Interface) sendNoMetricsVia(t header.MessageType, st header.MessageSubType, ci *ConnectionState, hostinfo *HostInfo, remote remoteVia, forceRelay netip.Addr, p, nb, out []byte, q int) {
 	if ci.eKey == nil {
 		return
 	}
@@ -603,7 +620,7 @@ func (f *Interface) sendNoMetricsVia(t header.MessageType, st header.MessageSubT
 		// the ordinary rules rather than dropping the packet.
 		forceRelay = netip.Addr{}
 	}
-	useRelay := !remote.IsValid() && (!hostinfo.GetRemote().IsValid() || forceRelay.IsValid())
+	useRelay := !remote.addr.IsValid() && (!hostinfo.GetRemote().IsValid() || forceRelay.IsValid())
 	fullOut := out
 
 	if useRelay {
@@ -651,32 +668,31 @@ func (f *Interface) sendNoMetricsVia(t header.MessageType, st header.MessageSubT
 	if err != nil {
 		hostinfo.logger(f.l).Error("Failed to encrypt outgoing packet",
 			"error", err,
-			"udpAddr", remote,
+			"udpAddr", remote.addr,
 			"counter", c,
 		)
 		return
 	}
 
-	if remote.IsValid() {
-		err = f.writers[q].WriteTo(out, remote)
-		if err != nil {
-			hostinfo.logger(f.l).Error("Failed to write outgoing packet",
-				"error", err,
-				"udpAddr", remote,
-			)
-		}
-	} else if hr := hostinfo.GetRemote(); hr.IsValid() && !forceRelay.IsValid() {
-		err = f.writers[q].WriteTo(out, hr)
-		if err != nil {
-			hostinfo.logger(f.l).Error("Failed to write outgoing packet",
-				"error", err,
-				"udpAddr", hr,
-			)
-		}
+	if remote.addr.IsValid() {
+		f.writeOutgoing(hostinfo, q, remote, out)
+	} else if hr, up := hostinfo.GetRemoteVia(); hr.IsValid() && !forceRelay.IsValid() {
+		f.writeOutgoing(hostinfo, q, remoteVia{addr: hr, uplink: up}, out)
 	} else {
 		// Try to send via a relay
 		if relayHostInfo, relay := f.resolveRelay(hostinfo, forceRelay); relayHostInfo != nil {
 			f.SendVia(relayHostInfo, relay, out, nb, fullOut[:header.Len+len(out)], true, q)
 		}
+	}
+}
+
+// writeOutgoing writes one encrypted packet to rv through the socket of its uplink.
+func (f *Interface) writeOutgoing(hostinfo *HostInfo, q int, rv remoteVia, out []byte) {
+	if err := f.writerFor(q, rv.uplink).WriteTo(out, rv.addr); err != nil {
+		hostinfo.logger(f.l).Error("Failed to write outgoing packet",
+			"error", err,
+			"udpAddr", rv.addr,
+			"uplink", rv.uplink,
+		)
 	}
 }

@@ -157,6 +157,12 @@ type EncWriter interface {
 	Handshake(vpnAddr netip.Addr)
 	GetHostInfo(vpnAddr netip.Addr) *HostInfo
 	GetCertState() *CertState
+	// SendMessageToRemote encrypts for hostinfo and sends to one exact
+	// underlay address through one exact uplink, bypassing the tunnel's
+	// chosen remote. Whoami and per-uplink path probes need it.
+	SendMessageToRemote(t header.MessageType, st header.MessageSubType,
+		hostinfo *HostInfo, remote netip.AddrPort, uplink uint8,
+		p, nb, out []byte)
 }
 
 type recvErrorConfig uint8
@@ -497,7 +503,7 @@ func (f *Interface) listenIn(queue tio.Queue, i int) {
 
 	rejectBuf := make([]byte, mtu)
 	arenaSize := batch.SendBatchCap * (udp.MTU + 32)
-	sb := batch.NewSendBatch(f.writers[i], batch.SendBatchCap, arenaSize)
+	sb := f.newSendBatches(i, arenaSize)
 	fwPacket := &firewall.ParsedPacket{}
 	nb := make([]byte, 12, 12)
 
@@ -519,11 +525,11 @@ func (f *Interface) listenIn(queue tio.Queue, i int) {
 			// Flush incrementally once a full sendmmsg batch has
 			// accumulated so the first packets of a deep read drain
 			// hit the wire while the rest are still being encrypted.
-			if sb.Len() >= batch.SendBatchCap {
-				f.flushSendBatch(sb, i)
+			if sb.Full() {
+				sb.Flush(f, i)
 			}
 		}
-		f.flushSendBatch(sb, i)
+		sb.Flush(f, i)
 	}
 
 	f.l.Debug("overlay reader is done", "reader", i)

@@ -159,6 +159,9 @@ func (w *linkTestWriter) GetCertState() *CertState                              
 func (w *linkTestWriter) SendMessageToHostInfo(header.MessageType, header.MessageSubType, *HostInfo, []byte, []byte, []byte) {
 }
 
+func (w *linkTestWriter) SendMessageToRemote(header.MessageType, header.MessageSubType, *HostInfo, netip.AddrPort, uint8, []byte, []byte, []byte) {
+}
+
 func (w *linkTestWriter) SendMessageToVpnAddr(_ header.MessageType, _ header.MessageSubType, to netip.Addr, p, _, _ []byte) {
 	msg := &NebulaMeta{}
 	if err := msg.Unmarshal(p); err != nil {

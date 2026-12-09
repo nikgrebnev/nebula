@@ -681,11 +681,13 @@ func (cm *connectionManager) maybePathProbe(hostinfo *HostInfo, nb, out []byte, 
 	)
 	for i, l := range legs {
 		payload := pathProbePayload(round, i)
-		remote, via := netip.AddrPort{}, l.relay
+		remote, via := remoteVia{}, l.relay
 		if !l.relay.IsValid() {
 			// Naming the remote explicitly keeps this leg direct even when a pin
-			// from an earlier round is in force.
-			remote, via = hostinfo.GetRemote(), netip.Addr{}
+			// from an earlier round is in force. It goes out on the tunnel's own
+			// uplink; legs per uplink come with 089.
+			addr, uplink := hostinfo.GetRemoteVia()
+			remote, via = remoteVia{addr: addr, uplink: uplink}, netip.Addr{}
 		}
 		cm.intf.sendNoMetricsVia(header.Test, header.TestRequest, hostinfo.ConnectionState,
 			hostinfo, remote, via, payload, nb, out, 0)

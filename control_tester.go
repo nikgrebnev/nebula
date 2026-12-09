@@ -192,6 +192,17 @@ func (c *Control) KillPendingTunnel(vpnIp netip.Addr) bool {
 	return true
 }
 
+// SetRemoteVia moves the tunnel to vpnIp onto remote through uplink, the way
+// path probing will choose an uplink (089). It reports false without a tunnel.
+func (c *Control) SetRemoteVia(vpnIp netip.Addr, remote netip.AddrPort, uplink uint8) bool {
+	hostinfo := c.f.hostMap.QueryVpnAddr(vpnIp)
+	if hostinfo == nil {
+		return false
+	}
+	hostinfo.SetRemoteVia(remote, uplink)
+	return true
+}
+
 func (c *Control) GetHostmap() *HostMap {
 	return c.f.hostMap
 }
