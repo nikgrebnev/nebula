@@ -52,10 +52,26 @@ type linkMap struct {
 }
 
 func newLinkMap() *linkMap {
+	return newLinkMapWith(
+		metrics.GetOrRegisterGauge("lighthouse.link_map.rows", nil),
+		metrics.GetOrRegisterCounter("lighthouse.link_report.stale", nil),
+	)
+}
+
+// newNodeLinkMap makes the copy a node keeps of the lighthouses' map (049).
+// It has its own metrics so a process never mixes the two kinds of map.
+func newNodeLinkMap() *linkMap {
+	return newLinkMapWith(
+		metrics.GetOrRegisterGauge("node.map.rows", nil),
+		metrics.GetOrRegisterCounter("node.map.stale", nil),
+	)
+}
+
+func newLinkMapWith(rows metrics.Gauge, stale metrics.Counter) *linkMap {
 	return &linkMap{
 		rows:      make(map[netip.Addr]*linkRow),
-		rowsGauge: metrics.GetOrRegisterGauge("lighthouse.link_map.rows", nil),
-		stale:     metrics.GetOrRegisterCounter("lighthouse.link_report.stale", nil),
+		rowsGauge: rows,
+		stale:     stale,
 	}
 }
 

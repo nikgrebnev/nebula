@@ -169,6 +169,12 @@ func (r *linkReporter) deliver(meta *NebulaMeta, now time.Time) {
 		r.deliverOwn(meta, now)
 		return
 	}
+	// A lighthouse does not push a node its own row (048); without this
+	// the links "I am X" would have to come from X's row only.
+	d := meta.Details
+	if r.lh.nodeMap != nil {
+		r.lh.nodeMap.apply(r.self, d.Seq, d.Flags, d.Links, now)
+	}
 	n, err := meta.MarshalTo(r.pb)
 	if err != nil {
 		r.l.Error("Failed to marshal link report", "error", err)

@@ -96,6 +96,19 @@ type LightHouse struct {
 	// is read without the LightHouse lock.
 	linkMap *linkMap
 
+	// nodeMap is a node's copy of the map its lighthouses push (049); on a
+	// lighthouse it is nil. Set once in NewLightHouseFromConfig and never
+	// changed, so it is read without the LightHouse lock. Rows from
+	// different lighthouses meet here by themselves: one origin has one seq
+	// (set by the origin node, 041b), so apply keeps the newer one, appends
+	// to an equal one and drops an older one.
+	nodeMap *linkMap
+
+	// lastMapPushWarn is the time (UnixNano) of the last "MapPush from a
+	// non-lighthouse" log line. It lives here, not in the handler, because
+	// there are several handlers and the limit is per process.
+	lastMapPushWarn atomic.Int64
+
 	// syncWith is lighthouse.sync_with: the lighthouses this one swaps link
 	// reports with (plan-mesh Р11). Empty on a node.
 	syncWith atomic.Pointer[[]netip.Addr]
@@ -143,6 +156,8 @@ func NewLightHouseFromConfig(ctx context.Context, l *slog.Logger, c *config.C, c
 
 	if amLighthouse {
 		h.linkMap = newLinkMap()
+	} else {
+		h.nodeMap = newNodeLinkMap()
 	}
 	h.syncWith.Store(&[]netip.Addr{})
 
@@ -1219,8 +1234,7 @@ func (lhh *LightHouseHandler) HandleRequest(rAddr netip.AddrPort, fromVpnAddrs [
 		lhh.handleLinkReportForward(n, fromVpnAddrs, time.Now())
 
 	case NebulaMeta_MapPush:
-		// Handled from phase 049; until then it is counted and dropped,
-		// as an unknown type is.
+		lhh.handleMapPush(n, fromVpnAddrs, time.Now())
 	}
 }
 
