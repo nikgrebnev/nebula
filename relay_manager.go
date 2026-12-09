@@ -591,6 +591,12 @@ func (rm *relayManager) handleCreateRelayRequest(v cert.Version, h *HostInfo, f 
 		return
 	}
 
+	// A request that crossed a relay already is the second hop of a chain.
+	if m.Transits > 0 {
+		rm.handleChainHop(v, h, f, m, from, target)
+		return
+	}
+
 	// Is the target of the relay me?
 	if f.myVpnAddrsTable.Contains(target) {
 		existingRelay, ok := h.relayState.QueryRelayForByIp(from)
