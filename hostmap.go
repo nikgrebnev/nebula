@@ -326,6 +326,10 @@ type HostInfo struct {
 	probeMu     sync.Mutex
 	probe       *pathProbeState
 	lastProbeAt time.Time
+	// The early-warning baseline (Р15), guarded by probeMu like the stamp above.
+	mapSeenRelay netip.Addr // pinned relay the baseline below belongs to
+	mapSeenCost  uint32     // its detour cost when last seen listed
+	mapWarnAt    time.Time  // last early probe, for the 30s limit
 	// pathStats remembers what each path recently did, so a decision can look
 	// at what a path usually does instead of what it did once.
 	pathStats map[pathKey]pathStat

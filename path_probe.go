@@ -353,3 +353,51 @@ func chooseLeg(legs []probeLeg, spreadPct int, seed uint64) (probeLeg, bool) {
 	})
 	return equals[seed%uint64(len(equals))], true
 }
+
+// mapWarnEvery limits early probes per peer. A flapping map must not
+// turn into a probe storm; the scheduled probe still runs regardless.
+const mapWarnEvery = 30 * time.Second
+
+// mapObs is what our detours say right now about the relay a peer is pinned to.
+type mapObs struct {
+	pinned      netip.Addr
+	cost        uint32
+	listed, any bool
+}
+
+// mapWarrants decides on a transition only: the pinned relay was among
+// our detours and now is not, or its cost doubled since we last saw it.
+//
+// No detours to the target at all (empty map, stale rows, target linked to
+// nobody) is not a signal about the relay and does not warrant anything; the
+// scheduled probe covers that case. This is a known limitation.
+func mapWarrants(seenRelay netip.Addr, seenCost uint32, o mapObs) bool {
+	if !o.pinned.IsValid() || !o.any || seenRelay != o.pinned {
+		return false
+	}
+	if !o.listed {
+		return true
+	}
+	return seenCost > 0 && uint64(o.cost) >= 2*uint64(seenCost)
+}
+
+// noteMap updates the baseline and, when mapWarrants says so and the
+// limit allows, makes the next probeDue true. It reports whether it did.
+func (i *HostInfo) noteMap(o mapObs, now time.Time) bool {
+	i.probeMu.Lock()
+	defer i.probeMu.Unlock()
+
+	warn := mapWarrants(i.mapSeenRelay, i.mapSeenCost, o)
+	if o.listed {
+		i.mapSeenRelay, i.mapSeenCost = o.pinned, o.cost
+	} else if warn {
+		// One change gives one warning, not one per 30s until the relay is back.
+		i.mapSeenRelay = netip.Addr{}
+	}
+	if !warn || now.Sub(i.mapWarnAt) < mapWarnEvery {
+		return false
+	}
+	i.mapWarnAt = now
+	i.lastProbeAt = time.Time{}
+	return true
+}

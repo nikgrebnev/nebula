@@ -763,3 +763,78 @@ func Test_ProbeCandidates_Map(t *testing.T) {
 		})
 	}
 }
+
+func Test_MapWarrants(t *testing.T) {
+	x, y := netip.MustParseAddr("10.128.1.1"), netip.MustParseAddr("10.128.1.2")
+	none := netip.Addr{}
+	tests := []struct {
+		name     string
+		seen     netip.Addr
+		seenCost uint32
+		o        mapObs
+		warrants bool
+	}{
+		{"not pinned", none, 0, mapObs{cost: 20000, listed: true, any: true}, false},
+		{"same", x, 20000, mapObs{pinned: x, cost: 20000, listed: true, any: true}, false},
+		{"just under double", x, 20000, mapObs{pinned: x, cost: 39000, listed: true, any: true}, false},
+		{"double", x, 20000, mapObs{pinned: x, cost: 40000, listed: true, any: true}, true},
+		{"vanished", x, 20000, mapObs{pinned: x, any: true}, true},
+		{"no detours at all", x, 20000, mapObs{pinned: x}, false},
+		{"baseline for another relay", y, 20000, mapObs{pinned: x, cost: 90000, listed: true, any: true}, false},
+		{"first observation", none, 0, mapObs{pinned: x, cost: 20000, listed: true, any: true}, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.warrants, mapWarrants(tc.seen, tc.seenCost, tc.o))
+		})
+	}
+}
+
+func Test_HostInfo_NoteMap(t *testing.T) {
+	x := netip.MustParseAddr("10.128.1.1")
+	hi := probePeer(t, "10.128.2.1")
+	at := func(s int) time.Time { return lmT0.Add(time.Duration(s) * time.Second) }
+	obs := func(cost uint32, listed bool) mapObs {
+		return mapObs{pinned: x, cost: cost, listed: listed, any: true}
+	}
+	hi.lastProbeAt = at(0)
+
+	assert.False(t, hi.noteMap(obs(20000, true), at(0)), "baseline only")
+	assert.True(t, hi.noteMap(obs(0, false), at(1)), "relay vanished")
+	assert.True(t, hi.lastProbeAt.IsZero(), "the probe is due")
+	assert.False(t, hi.noteMap(obs(0, false), at(11)), "same change is not warned twice")
+	assert.False(t, hi.noteMap(obs(20000, true), at(13)), "back, new baseline")
+	assert.False(t, hi.noteMap(obs(45000, true), at(18)), "doubled but within 30s")
+	assert.False(t, hi.noteMap(obs(46000, true), at(25)), "baseline moved to 45ms")
+	assert.True(t, hi.noteMap(obs(92000, true), at(49)), "doubled again after the limit")
+}
+
+func Test_MaybePathProbe_EarlyWarning(t *testing.T) {
+	fx := newMapProbeFixture(t)
+	fx.rm.useMap.Store(true)
+	fx.cm.pathProbeInterval.Store(int64(2 * time.Minute))
+	lh := fx.cm.intf.lightHouse
+	b, x, y := netip.MustParseAddr(nmB), netip.MustParseAddr(nmX), netip.MustParseAddr(nmC)
+	self := lh.selfAddr()
+
+	fx.peer.vpnAddrs = []netip.Addr{b}
+	fx.peer.ConnectionState = &ConnectionState{}
+	r := netip.MustParseAddrPort("10.1.1.5:4242")
+	fx.peer.remote.Store(&r)
+	fx.peer.pinRelay(x)
+
+	// Our copy of the map: B is reachable through Y only; the X-B link is gone.
+	lh.nodeMap.apply(self, 1, 0, []*LinkEntry{linkEntry(nmC, "", 1000, 0)}, lmT0)
+	lh.nodeMap.apply(y, 1, linkFlagAmRelay,
+		[]*LinkEntry{linkEntry(self.String(), "", 1000, 0), linkEntry(nmB, "", 1000, 0)}, lmT0)
+	lh.nodeMap.apply(b, 1, 0, []*LinkEntry{linkEntry(nmC, "", 1000, 0)}, lmT0)
+
+	// Baseline from an earlier look, when X was a detour for B.
+	fx.peer.noteMap(mapObs{pinned: x, cost: 20000, listed: true, any: true}, lmT0)
+	now := lmT0.Add(10 * time.Second) // the detour cache is older than 5s
+	fx.peer.lastProbeAt = now.Add(-10 * time.Second)
+
+	fx.cm.maybePathProbe(fx.peer, make([]byte, 2048), make([]byte, 2048), now)
+	require.NotNil(t, fx.peer.probe, "a round was opened in the same pass")
+	assert.Equal(t, now, fx.peer.mapWarnAt)
+}

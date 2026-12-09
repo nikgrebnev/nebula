@@ -611,6 +611,7 @@ func (cm *connectionManager) maybePathProbe(hostinfo *HostInfo, nb, out []byte, 
 		return
 	}
 
+	cm.mapEarlyWarning(hostinfo, now)
 	if !hostinfo.probeDue(now, interval) {
 		return
 	}
@@ -719,6 +720,26 @@ func (cm *connectionManager) mapCandidates(hostinfo *HostInfo, now time.Time) []
 		cm.reachMapRelay(r)
 	}
 	return out
+}
+
+// mapEarlyWarning compares our detours with the relay this peer is pinned to
+// and, when the map says that relay got worse, asks for the probe now instead
+// of at its scheduled time. The map only wakes the probe; the probe decides.
+func (cm *connectionManager) mapEarlyWarning(hostinfo *HostInfo, now time.Time) {
+	rm, lh := cm.intf.relayManager, cm.intf.lightHouse
+	if rm == nil || !rm.GetUseMap() || lh == nil {
+		return
+	}
+	pinned := hostinfo.PinnedRelay()
+	if !pinned.IsValid() {
+		return
+	}
+	cost, listed, any := lh.detourCost(hostinfo.vpnAddrs[0], pinned, now)
+	o := mapObs{pinned: pinned, cost: cost, listed: listed, any: any}
+	if hostinfo.noteMap(o, now) {
+		cm.l.Info("Map detours changed for the pinned relay, probing early",
+			"vpnAddrs", hostinfo.vpnAddrs, "relay", pinned, "listed", listed, "costUs", cost)
+	}
 }
 
 // reachMapRelay opens a tunnel to a map relay we have never talked to.

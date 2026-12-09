@@ -112,3 +112,27 @@ func (lh *LightHouse) detourRelays(target netip.Addr, now time.Time, max int) []
 	}
 	return out
 }
+
+// detourCost reports what our own detours say about reaching target
+// through relay: its cost, whether relay is among them, and whether
+// there are any detours to target at all. Detours with a chain are not
+// counted, as in detourRelays.
+func (lh *LightHouse) detourCost(target, relay netip.Addr, now time.Time) (cost uint32, listed, any bool) {
+	if lh == nil {
+		return 0, false, false
+	}
+	snap := lh.detourSnapshot(now)
+	if snap == nil {
+		return 0, false, false
+	}
+	for _, d := range snap.by[target] {
+		if d.Chain.IsValid() {
+			continue
+		}
+		any = true
+		if d.Relay == relay && !listed {
+			cost, listed = d.CostUs, true
+		}
+	}
+	return cost, listed, any
+}

@@ -269,3 +269,41 @@ func Test_Control_MapViewOnNode(t *testing.T) {
 		assert.Nil(t, (&Control{f: &Interface{}}).Detours())
 	})
 }
+
+func Test_LightHouse_DetourCost(t *testing.T) {
+	b, x := netip.MustParseAddr(nmB), netip.MustParseAddr(nmX)
+	y, z := netip.MustParseAddr(nmC), netip.MustParseAddr("10.128.9.9")
+	store := func(lh *LightHouse, ds ...detour) {
+		lh.detours.Store(&detourSnap{at: lmT0, by: map[netip.Addr][]detour{b: ds}})
+	}
+	tests := []struct {
+		name         string
+		target, via  netip.Addr
+		ds           []detour
+		cost         uint32
+		listed, any_ bool
+	}{
+		{"listed", b, x, []detour{{Target: b, Relay: x, CostUs: 20000}, {Target: b, Relay: y, CostUs: 30000}}, 20000, true, true},
+		{"second", b, y, []detour{{Target: b, Relay: x, CostUs: 20000}, {Target: b, Relay: y, CostUs: 30000}}, 30000, true, true},
+		{"not listed", b, z, []detour{{Target: b, Relay: x, CostUs: 20000}}, 0, false, true},
+		{"no detours to target", y, x, []detour{{Target: b, Relay: x, CostUs: 20000}}, 0, false, false},
+		{"chain only", b, x, []detour{{Target: b, Relay: x, Chain: y, CostUs: 20000}}, 0, false, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			lh, _, _ := syncLighthouse(t, false, nodeHosts)
+			store(lh, tc.ds...)
+			cost, listed, any := lh.detourCost(tc.target, tc.via, lmT0)
+			assert.Equal(t, tc.cost, cost)
+			assert.Equal(t, tc.listed, listed)
+			assert.Equal(t, tc.any_, any)
+		})
+	}
+	t.Run("nil lighthouse", func(t *testing.T) {
+		var lh *LightHouse
+		cost, listed, any := lh.detourCost(b, x, lmT0)
+		assert.Zero(t, cost)
+		assert.False(t, listed)
+		assert.False(t, any)
+	})
+}
