@@ -53,7 +53,25 @@ type Relay struct {
 	LocalIndex  uint32
 	RemoteIndex uint32
 	PeerAddr    netip.Addr
+
+	// PairIdx is the LocalIndex of the other half of a forwarding relay. Data
+	// is forwarded by pair, not by address, because a chain half has no
+	// address-keyed partner.
+	PairIdx uint32
+	HasPair bool
+	// Chain is set on both halves of a forwarding relay that is part of a
+	// two-hop chain.
+	Chain chainKey
+	// ChainLink marks the half that faces the other relay of the chain. It is
+	// filed in RelayState.chain, never in relayForByAddr.
+	ChainLink bool
+	// ChainNext is set on an endpoint's terminal relay when the relay was asked
+	// to hand the request on to a second relay.
+	ChainNext netip.Addr
 }
+
+// InChain reports whether this relay is part of a two-hop chain.
+func (r *Relay) InChain() bool { return r.Chain.valid() }
 
 type HostMap struct {
 	sync.RWMutex  //Because we concurrently read and write to our maps
@@ -86,6 +104,10 @@ type RelayState struct {
 	// the RelayState Lock held)
 	relayForByAddr map[netip.Addr]*Relay // Maps vpnAddr of peers for which this HostInfo is a relay to some Relay info
 	relayForByIdx  map[uint32]*Relay     // Maps a local index to some Relay info
+	// chain holds the chain links, the halves that face another relay. They are
+	// kept apart from relayForByAddr so that a link with PeerAddr = A cannot
+	// overwrite the real relay entry for A. Created on the first insert.
+	chain map[chainKey]*Relay
 }
 
 func (rs *RelayState) DeleteRelay(ip netip.Addr) {
@@ -105,8 +127,7 @@ func (rs *RelayState) UpdateRelayForByIpState(vpnIp netip.Addr, state int) {
 	if r, ok := rs.relayForByAddr[vpnIp]; ok {
 		newRelay := *r
 		newRelay.State = state
-		rs.relayForByAddr[newRelay.PeerAddr] = &newRelay
-		rs.relayForByIdx[newRelay.LocalIndex] = &newRelay
+		rs.store(&newRelay)
 	}
 }
 
@@ -116,11 +137,14 @@ func (rs *RelayState) UpdateRelayForByIdxState(idx uint32, state int) {
 	if r, ok := rs.relayForByIdx[idx]; ok {
 		newRelay := *r
 		newRelay.State = state
-		rs.relayForByAddr[newRelay.PeerAddr] = &newRelay
-		rs.relayForByIdx[newRelay.LocalIndex] = &newRelay
+		rs.store(&newRelay)
 	}
 }
 
+// CopyAllRelayFor and CopyRelayForIdxs read relayForByIdx, so chain links ARE
+// in their result (unlike CopyRelayForIps and CopyForwardingPeers, which read
+// the address map). Relay transfer, teardown and the disestablish path stand
+// on that.
 func (rs *RelayState) CopyAllRelayFor() []*Relay {
 	rs.RLock()
 	defer rs.RUnlock()
@@ -182,6 +206,7 @@ func (rs *RelayState) CopyRelayForIps() []netip.Addr {
 	return currentRelays
 }
 
+// CopyRelayForIdxs: see CopyAllRelayFor, chain links are included.
 func (rs *RelayState) CopyRelayForIdxs() []uint32 {
 	rs.RLock()
 	defer rs.RUnlock()
@@ -202,8 +227,7 @@ func (rs *RelayState) CompleteRelayByIP(vpnIp netip.Addr, remoteIdx uint32) bool
 	newRelay := *r
 	newRelay.State = Established
 	newRelay.RemoteIndex = remoteIdx
-	rs.relayForByIdx[r.LocalIndex] = &newRelay
-	rs.relayForByAddr[r.PeerAddr] = &newRelay
+	rs.store(&newRelay)
 	return true
 }
 
@@ -217,8 +241,7 @@ func (rs *RelayState) CompleteRelayByIdx(localIdx uint32, remoteIdx uint32) (*Re
 	newRelay := *r
 	newRelay.State = Established
 	newRelay.RemoteIndex = remoteIdx
-	rs.relayForByIdx[r.LocalIndex] = &newRelay
-	rs.relayForByAddr[r.PeerAddr] = &newRelay
+	rs.store(&newRelay)
 	return &newRelay, true
 }
 
@@ -245,16 +268,42 @@ func (rs *RelayState) RemoveRelayFor(vpnIp netip.Addr) (uint32, bool) {
 	if !ok {
 		return 0, false
 	}
-	delete(rs.relayForByAddr, vpnIp)
-	delete(rs.relayForByIdx, r.LocalIndex)
+	rs.unlockedRemove(r)
 	return r.LocalIndex, true
 }
 
+// RemoveRelayByIdx drops the relay with the given local index from every map
+// it is filed in. A map entry is deleted only if it carries the same
+// LocalIndex: another relay may have taken the same address or chain key
+// since, and removing one half must not take it down.
+func (rs *RelayState) RemoveRelayByIdx(idx uint32) (*Relay, bool) {
+	rs.Lock()
+	defer rs.Unlock()
+	r, ok := rs.relayForByIdx[idx]
+	if !ok {
+		return nil, false
+	}
+	rs.unlockedRemove(r)
+	return r, true
+}
+
+func (rs *RelayState) unlockedRemove(r *Relay) {
+	if cur, ok := rs.relayForByIdx[r.LocalIndex]; ok && cur.LocalIndex == r.LocalIndex {
+		delete(rs.relayForByIdx, r.LocalIndex)
+	}
+	if cur, ok := rs.relayForByAddr[r.PeerAddr]; ok && cur.LocalIndex == r.LocalIndex {
+		delete(rs.relayForByAddr, r.PeerAddr)
+	}
+	if cur, ok := rs.chain[r.Chain]; ok && cur.LocalIndex == r.LocalIndex {
+		delete(rs.chain, r.Chain)
+	}
+}
+
+// InsertRelay files r by its own PeerAddr (or chain key) and LocalIndex.
 func (rs *RelayState) InsertRelay(ip netip.Addr, idx uint32, r *Relay) {
 	rs.Lock()
 	defer rs.Unlock()
-	rs.relayForByAddr[ip] = r
-	rs.relayForByIdx[idx] = r
+	rs.store(r)
 }
 
 type NetworkType uint8
