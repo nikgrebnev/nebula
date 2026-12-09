@@ -290,6 +290,11 @@ relay:
   # Set use_relays to false to prevent this instance from attempting to establish connections through relays.
   # default true
   use_relays: true
+  # use_map lets this node try relays it finds in the link map its
+  # lighthouses hand out (lighthouse.map_push_interval) when probing
+  # paths and, from the third handshake attempt, when a peer does not
+  # answer directly. The probe still decides. Default false.
+  #use_map: false
 
 # Timers that govern how tunnels are maintained.
 #timers:

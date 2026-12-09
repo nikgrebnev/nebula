@@ -20,6 +20,8 @@ type relayManager struct {
 	hostmap   *HostMap
 	amRelay   atomic.Bool
 	useRelays atomic.Bool
+	// useMap lets the probe try relays found in the link map (relay.use_map).
+	useMap atomic.Bool
 }
 
 func NewRelayManager(ctx context.Context, l *slog.Logger, hostmap *HostMap, c *config.C) *relayManager {
@@ -38,7 +40,7 @@ func NewRelayManager(ctx context.Context, l *slog.Logger, hostmap *HostMap, c *c
 }
 
 func (rm *relayManager) reload(c *config.C, initial bool) error {
-	if initial || c.HasChanged("relay.am_relay") || c.HasChanged("relay.use_relays") {
+	if initial || c.HasChanged("relay.am_relay") || c.HasChanged("relay.use_relays") || c.HasChanged("relay.use_map") {
 		amRelay := c.GetBool("relay.am_relay", false)
 		rm.amRelay.Store(amRelay)
 		// Forwarding for others and being forwarded are independent: a relay may
@@ -50,6 +52,12 @@ func (rm *relayManager) reload(c *config.C, initial bool) error {
 		// Chains stay impossible without this coupling: handleCreateRelayRequest
 		// forwards only to peers this node holds a direct tunnel with.
 		rm.useRelays.Store(c.GetBool("relay.use_relays", true))
+
+		useMap := c.GetBool("relay.use_map", false)
+		if initial || rm.useMap.Load() != useMap {
+			rm.l.Info("relay.use_map", "enabled", useMap)
+		}
+		rm.useMap.Store(useMap)
 	}
 	return nil
 }
@@ -60,6 +68,10 @@ func (rm *relayManager) GetAmRelay() bool {
 
 func (rm *relayManager) GetUseRelays() bool {
 	return rm.useRelays.Load()
+}
+
+func (rm *relayManager) GetUseMap() bool {
+	return rm.useMap.Load()
 }
 
 // StartRelays drives the relay-establishment side of an outbound handshake attempt.

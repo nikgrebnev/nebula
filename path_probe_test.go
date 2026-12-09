@@ -2,11 +2,14 @@ package nebula
 
 import (
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/slackhq/nebula/cert"
+	"github.com/slackhq/nebula/config"
 	"github.com/slackhq/nebula/test"
+	"github.com/slackhq/nebula/udp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -625,6 +628,138 @@ func Test_ConnectionManager_MeasureOnlyNeverPins(t *testing.T) {
 			st, ok := stats[pathKey{relay: tc.leg.relay}]
 			require.True(t, ok, "the measurement must be filed")
 			assert.Equal(t, tc.lossy, st.lossRatio() > 0)
+		})
+	}
+}
+
+func Test_RelayManager_UseMapReload(t *testing.T) {
+	l := test.NewLogger()
+	c := config.NewC(l)
+	rm := &relayManager{l: l}
+
+	require.NoError(t, c.LoadString("relay:\n  am_relay: false\n"))
+	require.NoError(t, rm.reload(c, true))
+	assert.False(t, rm.GetUseMap(), "off without the key")
+
+	require.NoError(t, c.ReloadConfigString("relay:\n  use_map: true\n"))
+	require.NoError(t, rm.reload(c, false))
+	assert.True(t, rm.GetUseMap(), "a change of only use_map is picked up")
+
+	require.NoError(t, c.ReloadConfigString("relay:\n  use_map: false\n"))
+	require.NoError(t, rm.reload(c, false))
+	assert.False(t, rm.GetUseMap(), "a reload can turn it off again")
+}
+
+// mapProbeFixture builds a connection manager for peer P with relayState
+// entry R1 and detours H1..H4 (cheapest first) in the lighthouse's map.
+type mapProbeFixture struct {
+	cm     *connectionManager
+	peer   *HostInfo
+	rm     *relayManager
+	hm     *HostMap
+	hsm    *HandshakeManager
+	relays map[string]netip.Addr
+}
+
+func newMapProbeFixture(t *testing.T) *mapProbeFixture {
+	lh, _, _ := syncLighthouse(t, false, nodeHosts)
+	l := lh.l
+	// A handshake starts a lighthouse query in the background; it needs a writer.
+	lh.ifce = &mockEncWriter{}
+	hm := newHostMap(l)
+	rm := &relayManager{l: l, hostmap: hm}
+	rm.useRelays.Store(true)
+	f := &Interface{hostMap: hm, l: l, relayManager: rm, lightHouse: lh,
+		myVpnAddrs: []netip.Addr{netip.MustParseAddr("10.128.0.1")}}
+	hsm := NewHandshakeManager(l, hm, lh, &udp.NoopConn{}, defaultHandshakeConfig)
+	hsm.f = f
+	f.handshakeManager = hsm
+
+	fx := &mapProbeFixture{rm: rm, hm: hm, hsm: hsm, relays: map[string]netip.Addr{}}
+	for i, n := range []string{"R1", "H1", "H2", "H3", "H4"} {
+		fx.relays[n] = netip.MustParseAddr("10.128.1." + string(rune('1'+i)))
+	}
+	p := netip.MustParseAddr("10.128.2.1")
+	fx.peer = &HostInfo{vpnAddrs: []netip.Addr{p}}
+	fx.peer.relayState.InsertRelayTo(fx.relays["R1"])
+
+	var ds []detour
+	for _, n := range []string{"H1", "H2", "H3", "H4"} {
+		ds = append(ds, detour{Target: p, Relay: fx.relays[n]})
+	}
+	lh.detours.Store(&detourSnap{at: lmT0, by: map[netip.Addr][]detour{p: ds}})
+	fx.cm = &connectionManager{l: l, intf: f, hostMap: hm}
+	return fx
+}
+
+// tunnel gives us an established tunnel to relay name; established also makes
+// that relay carry the peer.
+func (fx *mapProbeFixture) tunnel(name string, established bool) {
+	h := &HostInfo{
+		vpnAddrs:     []netip.Addr{fx.relays[name]},
+		localIndexId: uint32(len(fx.hm.Hosts) + 1),
+		relayState: RelayState{
+			relayForByAddr: map[netip.Addr]*Relay{},
+			relayForByIdx:  map[uint32]*Relay{},
+		},
+	}
+	if established {
+		h.relayState.relayForByAddr[fx.peer.vpnAddrs[0]] = &Relay{State: Established, PeerAddr: fx.peer.vpnAddrs[0]}
+	}
+	fx.hm.Hosts[fx.relays[name]] = h
+}
+
+func Test_ProbeCandidates_Map(t *testing.T) {
+	tests := []struct {
+		name        string
+		useMap      bool
+		noLH        bool
+		h1IsR1      bool
+		established []string
+		noTunnel    []string // relays with no tunnel at all
+		want        []string
+		handshook   []string
+	}{
+		{name: "off", established: []string{"R1", "H1"}, want: []string{"R1"}},
+		{name: "on", useMap: true, established: []string{"R1", "H1", "H2", "H3"}, want: []string{"R1", "H1", "H2", "H3"}},
+		{name: "on, only R1 carries", useMap: true, established: []string{"R1"}, want: []string{"R1"}},
+		{name: "H1 is R1", useMap: true, h1IsR1: true, established: []string{"R1", "H2"}, want: []string{"R1", "H2"}},
+		{name: "no tunnel to H1", useMap: true, established: []string{"R1", "H2"}, noTunnel: []string{"H1"}, want: []string{"R1", "H2"}, handshook: []string{"H1"}},
+		{name: "no lighthouse", useMap: true, noLH: true, established: []string{"R1", "H1"}, want: []string{"R1"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newMapProbeFixture(t)
+			fx.rm.useMap.Store(tc.useMap)
+			if tc.h1IsR1 {
+				fx.relays["H1"] = fx.relays["R1"]
+				p := fx.peer.vpnAddrs[0]
+				fx.cm.intf.lightHouse.detours.Store(&detourSnap{at: lmT0, by: map[netip.Addr][]detour{p: {
+					{Target: p, Relay: fx.relays["R1"]}, {Target: p, Relay: fx.relays["H2"]}}}})
+			}
+			for _, n := range []string{"R1", "H1", "H2", "H3", "H4"} {
+				if slices.Contains(tc.noTunnel, n) || (tc.h1IsR1 && n == "H1") {
+					continue
+				}
+				fx.tunnel(n, slices.Contains(tc.established, n))
+			}
+			if tc.noLH {
+				fx.cm.intf.lightHouse = nil
+			}
+
+			got := fx.cm.probeCandidates(fx.peer, lmT0)
+			var want []netip.Addr
+			for _, n := range tc.want {
+				want = append(want, fx.relays[n])
+			}
+			assert.Equal(t, want, got)
+
+			for _, n := range tc.handshook {
+				assert.Contains(t, fx.hsm.vpnIps, fx.relays[n], "a handshake to %s must be started", n)
+			}
+			if len(tc.handshook) == 0 {
+				assert.Empty(t, fx.hsm.vpnIps)
+			}
 		})
 	}
 }

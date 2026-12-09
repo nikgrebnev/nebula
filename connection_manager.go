@@ -616,7 +616,7 @@ func (cm *connectionManager) maybePathProbe(hostinfo *HostInfo, nb, out []byte, 
 	}
 
 	round := cm.probeRound.Add(1)
-	relays := cm.probeCandidates(hostinfo)
+	relays := cm.probeCandidates(hostinfo, now)
 	legs := hostinfo.startPathProbe(round, now, relays)
 	if len(legs) == 0 {
 		// Say why nothing was measured. Silence here is indistinguishable from
@@ -659,10 +659,14 @@ func (cm *connectionManager) maybePathProbe(hostinfo *HostInfo, nb, out []byte, 
 // A relay that qualifies is recorded on the peer as well. That is true — the
 // peer is reachable through it — and it is what lets a pin take effect and a
 // failover find the relay later.
-func (cm *connectionManager) probeCandidates(hostinfo *HostInfo) []netip.Addr {
+func (cm *connectionManager) probeCandidates(hostinfo *HostInfo, now time.Time) []netip.Addr {
 	var out []netip.Addr
 	seen := make(map[netip.Addr]struct{})
 
+	// add records a qualifying relay on the peer's relayState, so a pin and a
+	// switch (block 2) find it later exactly as they find a relay of our own.
+	// Map relays go through here too, never around it: that is what checks
+	// that an established relay for this peer exists.
 	add := func(r netip.Addr) {
 		if !r.IsValid() || r == hostinfo.vpnAddrs[0] {
 			return
@@ -691,7 +695,41 @@ func (cm *connectionManager) probeCandidates(hostinfo *HostInfo) []netip.Addr {
 			add(r)
 		}
 	}
+	for _, r := range cm.mapCandidates(hostinfo, now) {
+		add(r)
+	}
 	return out
+}
+
+// maxMapRelays bounds the map relays added to one probe round. The
+// detour computation keeps at most three per target (047); a round with
+// more legs costs more and decides no better.
+const maxMapRelays = 3
+
+// mapCandidates lists the relays our link map offers for this peer, when
+// relay.use_map is on. The map only proposes; the probe measures and decides.
+// A relay we have no tunnel to yet gets one opened here.
+func (cm *connectionManager) mapCandidates(hostinfo *HostInfo, now time.Time) []netip.Addr {
+	rm := cm.intf.relayManager
+	if rm == nil || !rm.GetUseRelays() || !rm.GetUseMap() || cm.intf.lightHouse == nil {
+		return nil
+	}
+	out := cm.intf.lightHouse.detourRelays(hostinfo.vpnAddrs[0], now, maxMapRelays)
+	for _, r := range out {
+		cm.reachMapRelay(r)
+	}
+	return out
+}
+
+// reachMapRelay opens a tunnel to a map relay we have never talked to.
+// askForRelay needs that tunnel and gives up without it, so without this
+// a detour through a stranger would never be measured. The handshake is
+// asynchronous: the relay joins the probe on a later round.
+func (cm *connectionManager) reachMapRelay(relay netip.Addr) {
+	if cm.intf.hostMap.QueryVpnAddr(relay) != nil {
+		return
+	}
+	cm.intf.Handshake(relay)
 }
 
 // askForRelay rebuilds a relay this peer used to be reachable through, so it can
