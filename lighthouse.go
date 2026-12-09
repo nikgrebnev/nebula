@@ -1195,6 +1195,10 @@ func (lhh *LightHouseHandler) resetMeta() *NebulaMeta {
 	// address into the same *Addr, and a previous handler may still hold it.
 	details.Origin = nil
 	details.Flags = 0
+	// Observed* are set to nil like Origin: a reused pointer would let the
+	// next Unmarshal overwrite an address a previous handler still holds.
+	details.ObservedV4 = nil
+	details.ObservedV6 = nil
 	lhh.meta.Details = details
 
 	return lhh.meta

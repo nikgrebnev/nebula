@@ -42,7 +42,10 @@ message NebulaMetaDetails {
   // set in LinkReportForward and MapPush, where the row belongs to someone else.
   Addr Origin = 10;
   // 11 free: nodes compute their own detours from the map (README Р13).
-  // 12, 13: ObservedV4, ObservedV6 (block 5, README Р8).
+  // Observed is the underlay address a lighthouse saw a HostWhoami come
+  // from. Only HostWhoamiReply carries it.
+  V4AddrPort ObservedV4 = 12;
+  V6AddrPort ObservedV6 = 13;
   // Flags: bit 0 — origin is am_relay, bit 1 — origin can be a chain hop.
   uint32 Flags = 14;
 

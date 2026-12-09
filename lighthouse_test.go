@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/gaissmai/bart"
+	"github.com/rcrowley/go-metrics"
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/config"
 	"github.com/slackhq/nebula/header"
@@ -743,4 +744,48 @@ func TestLighthouse_DeletesWork(t *testing.T) {
 	//verify
 	out = lh.Query(testHost)
 	assert.Nil(t, out)
+}
+
+// Unmarshal leaves absent fields alone, so a HostQuery handled after a
+// HostWhoamiReply would still carry the old observed address without the reset.
+func Test_LightHouse_ResetMetaClearsObserved(t *testing.T) {
+	lh := &LightHouse{l: test.NewLogger()}
+	lhh := lh.NewRequestHandler()
+	v4 := netip.MustParseAddrPort("203.0.113.7:4242")
+	v6 := netip.MustParseAddrPort("[2001:db8::7]:4242")
+	reply := &NebulaMeta{Type: NebulaMeta_HostWhoamiReply, Details: &NebulaMetaDetails{
+		ObservedV4: netAddrToProtoV4AddrPort(v4.Addr(), v4.Port()),
+		ObservedV6: netAddrToProtoV6AddrPort(v6.Addr(), v6.Port()),
+	}}
+	b, err := reply.Marshal()
+	require.NoError(t, err)
+	require.NoError(t, lhh.resetMeta().Unmarshal(b))
+	require.NotNil(t, lhh.meta.Details.ObservedV4)
+	assert.Equal(t, v4, protoV4AddrPortToNetAddrPort(lhh.meta.Details.ObservedV4))
+	assert.Equal(t, v6, protoV6AddrPortToNetAddrPort(lhh.meta.Details.ObservedV6))
+
+	query := &NebulaMeta{Type: NebulaMeta_HostQuery, Details: &NebulaMetaDetails{
+		VpnAddr: netAddrToProtoAddr(netip.MustParseAddr("10.1.0.9")),
+	}}
+	b, err = query.Marshal()
+	require.NoError(t, err)
+	require.NoError(t, lhh.resetMeta().Unmarshal(b))
+	assert.Nil(t, lhh.meta.Details.ObservedV4)
+	assert.Nil(t, lhh.meta.Details.ObservedV6)
+}
+
+func Test_LightHouse_WhoamiMetricsCounted(t *testing.T) {
+	metrics.DefaultRegistry.UnregisterAll()
+	defer metrics.DefaultRegistry.UnregisterAll()
+	lh := &LightHouse{l: test.NewLogger(), metrics: newLighthouseMetrics()}
+	lh.metricRx(NebulaMeta_HostWhoami, 1)
+	lh.metricTx(NebulaMeta_HostWhoamiReply, 1)
+
+	count := func(name string) int64 {
+		return metrics.DefaultRegistry.Get(name).(metrics.Counter).Count()
+	}
+	assert.Equal(t, int64(1), count("lighthouse.rx.HostWhoami"))
+	assert.Equal(t, int64(1), count("lighthouse.tx.HostWhoamiReply"))
+	assert.Zero(t, count("lighthouse.rx.other"))
+	assert.Zero(t, count("lighthouse.tx.other"))
 }
