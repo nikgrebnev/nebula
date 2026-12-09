@@ -65,7 +65,7 @@ func newChainEnv(t *testing.T) *chainEnv {
 	e.r1 = newChainTestHost(caR1.String())
 	e.r1.localIndexId = 10
 	ap := netip.MustParseAddrPort("192.0.2.1:4242")
-	e.r1.remote.Store(&ap)
+	e.r1.remote.Store(&remoteVia{addr: ap})
 	e.hm.Hosts[caR1] = e.r1
 	e.hm.Indexes[10] = e.r1
 

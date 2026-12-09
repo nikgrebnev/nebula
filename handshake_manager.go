@@ -530,7 +530,7 @@ func describeCarriedPath(hostinfo *HostInfo, via ViaSender) string {
 	if pin := hostinfo.PinnedRelay(); pin.IsValid() && hostinfo.relayState.hasRelay(pin) {
 		return "relay via " + pin.String()
 	}
-	if r := hostinfo.remote.Load(); r != nil && r.IsValid() {
+	if r := hostinfo.GetRemote(); r.IsValid() {
 		return "direct " + r.String()
 	}
 	if via.IsRelayed && via.relayHI != nil && len(via.relayHI.vpnAddrs) > 0 {

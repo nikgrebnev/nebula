@@ -59,7 +59,7 @@ func TestControl_GetHostInfoByVpnIp(t *testing.T) {
 			relayForByIdx:  map[uint32]*Relay{},
 		},
 	}
-	hi.remote.Store(&remote1)
+	hi.remote.Store(&remoteVia{addr: remote1, uplink: 1})
 	hm.unlockedAddHostInfo(hi, &Interface{})
 
 	vpnIp2, ok := netip.AddrFromSlice(ipNet2.IP)
@@ -79,7 +79,7 @@ func TestControl_GetHostInfoByVpnIp(t *testing.T) {
 			relayForByIdx:  map[uint32]*Relay{},
 		},
 	}
-	hi2.remote.Store(&remote1)
+	hi2.remote.Store(&remoteVia{addr: remote1})
 	hm.unlockedAddHostInfo(hi2, &Interface{})
 
 	c := Control{
@@ -100,13 +100,14 @@ func TestControl_GetHostInfoByVpnIp(t *testing.T) {
 		Cert:                   crt.Copy(),
 		MessageCounter:         0,
 		CurrentRemote:          remote1,
+		CurrentUplink:          1,
 		CurrentRelaysToMe:      []netip.Addr{},
 		CurrentRelaysThroughMe: []netip.Addr{},
 		ForwardingFor:          []netip.Addr{},
 	}
 
 	// Make sure we don't have any unexpected fields
-	assertFields(t, []string{"VpnAddrs", "LocalIndex", "RemoteIndex", "RemoteAddrs", "Cert", "MessageCounter", "CurrentRemote", "CurrentRelaysToMe", "CurrentRelaysThroughMe", "ForwardingFor", "PinnedRelay", "PinnedChainNext", "ChainsThroughMe", "Paths"}, thi)
+	assertFields(t, []string{"VpnAddrs", "LocalIndex", "RemoteIndex", "RemoteAddrs", "Cert", "MessageCounter", "CurrentRemote", "CurrentUplink", "CurrentRelaysToMe", "CurrentRelaysThroughMe", "ForwardingFor", "PinnedRelay", "PinnedChainNext", "ChainsThroughMe", "Paths"}, thi)
 	assert.Equal(t, &expectedInfo, thi)
 	test.AssertDeepCopyEqual(t, &expectedInfo, thi)
 

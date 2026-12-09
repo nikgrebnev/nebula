@@ -1130,7 +1130,7 @@ func (cm *connectionManager) tryRehandshake(hostinfo *HostInfo) {
 				// Path probing put traffic on this relay, so that is the path in
 				// use whatever hostinfo.remote says.
 				from = "relay via " + pin.String()
-			} else if r := hostinfo.remote.Load(); r != nil && r.IsValid() {
+			} else if r := hostinfo.GetRemote(); r.IsValid() {
 				from = "direct " + r.String()
 			} else if relays := hostinfo.relayState.CopyRelayIps(); len(relays) > 0 {
 				// A relayed tunnel carries no remote of its own; name the relay

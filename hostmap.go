@@ -319,7 +319,7 @@ const (
 )
 
 type HostInfo struct {
-	remote          atomic.Pointer[netip.AddrPort]
+	remote          atomic.Pointer[remoteVia]
 	ConnectionState *ConnectionState
 
 	// Traffic bits, pendingDeletion, and the rebind epoch we last sent under
@@ -397,8 +397,21 @@ type HostInfo struct {
 	lastUsed time.Time
 }
 
+// remoteVia is where a peer is reached: its underlay address and the
+// uplink socket we send to it from. Both change together, so they sit
+// behind one atomic pointer and a reader never sees the address of one
+// uplink paired with another.
+type remoteVia struct {
+	addr   netip.AddrPort
+	uplink uint8
+}
+
 type ViaSender struct {
-	UdpAddr   netip.AddrPort
+	UdpAddr netip.AddrPort
+	// Uplink is the index of the listen.uplinks socket the packet arrived
+	// on, 0 without uplinks. A relayed packet came in over the tunnel to
+	// the relay, so for it the value says nothing about the peer.
+	Uplink    uint8
 	relayHI   *HostInfo // relayHI is the host info object of the relay
 	relay     *Relay    // relay contains the rest of the relay information, including the PeerIP of the host trying to communicate with us.
 	IsRelayed bool      // IsRelayed is true if the packet was sent through a relay
@@ -960,16 +973,36 @@ func (i *HostInfo) GetCert() *cert.CachedCertificate {
 
 func (i *HostInfo) GetRemote() netip.AddrPort {
 	if p := i.remote.Load(); p != nil {
-		return *p
+		return p.addr
 	}
 	return netip.AddrPort{}
 }
 
-// TODO: Maybe use ViaSender here?
+// GetRemoteVia returns the peer's underlay address together with the uplink
+// we reach it through, read from one snapshot.
+func (i *HostInfo) GetRemoteVia() (netip.AddrPort, uint8) {
+	if p := i.remote.Load(); p != nil {
+		return p.addr, p.uplink
+	}
+	return netip.AddrPort{}, 0
+}
+
+// SetRemote sets the peer's address on uplink 0, the only uplink of a node
+// without listen.uplinks.
 func (i *HostInfo) SetRemote(remote netip.AddrPort) {
-	// We copy here because we likely got this remote from a source that reuses the object
-	if i.GetRemote() != remote {
-		i.remote.Store(&remote)
+	i.SetRemoteVia(remote, 0)
+}
+
+// SetRemoteVia stores the address and the uplink as one pair. The remote list
+// learns only a new address: the uplink is our side of the path, not
+// something the peer's lighthouse entry knows about.
+func (i *HostInfo) SetRemoteVia(remote netip.AddrPort, uplink uint8) {
+	cur, curUplink := i.GetRemoteVia()
+	if cur == remote && curUplink == uplink {
+		return
+	}
+	i.remote.Store(&remoteVia{addr: remote, uplink: uplink})
+	if cur != remote {
 		i.remotes.LearnRemote(i.vpnAddrs[0], remote)
 	}
 }
@@ -983,7 +1016,7 @@ func (i *HostInfo) SetRemoteIfPreferred(hm *HostMap, via ViaSender) bool {
 
 	currentRemote := i.GetRemote()
 	if !currentRemote.IsValid() {
-		i.SetRemote(via.UdpAddr)
+		i.SetRemoteVia(via.UdpAddr, via.Uplink)
 		return true
 	}
 
@@ -1006,7 +1039,7 @@ func (i *HostInfo) SetRemoteIfPreferred(hm *HostMap, via ViaSender) bool {
 		i.lastRoam = time.Now()
 		i.lastRoamRemote = currentRemote
 
-		i.SetRemote(via.UdpAddr)
+		i.SetRemoteVia(via.UdpAddr, via.Uplink)
 
 		return true
 	}

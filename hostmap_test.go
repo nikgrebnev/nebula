@@ -447,3 +447,90 @@ func TestHostInfo_markOutOnly(t *testing.T) {
 	assert.True(t, h.markOut(6), "a relayed send must not consume the epoch edge")
 	assert.False(t, h.markOut(6))
 }
+
+func TestHostInfo_RemoteVia(t *testing.T) {
+	vpn := netip.MustParseAddr("10.128.0.2")
+	public := netip.MustParseAddrPort("203.0.113.7:4242")
+	lan := netip.MustParseAddrPort("192.168.1.7:4242")
+
+	tests := []struct {
+		name        string
+		start       *remoteVia
+		act         func(hi *HostInfo, hm *HostMap) bool
+		wantAddr    netip.AddrPort
+		wantUplink  uint8
+		wantChanged bool
+	}{
+		{
+			name:  "SetRemote resets the uplink to 0",
+			start: &remoteVia{addr: public, uplink: 2},
+			act: func(hi *HostInfo, _ *HostMap) bool {
+				hi.SetRemote(public)
+				return true
+			},
+			wantAddr: public, wantUplink: 0, wantChanged: true,
+		},
+		{
+			name: "SetRemoteVia stores the pair",
+			act: func(hi *HostInfo, _ *HostMap) bool {
+				hi.SetRemoteVia(public, 1)
+				return true
+			},
+			wantAddr: public, wantUplink: 1, wantChanged: true,
+		},
+		{
+			name:  "SetRemoteVia changes only the uplink",
+			start: &remoteVia{addr: public, uplink: 1},
+			act: func(hi *HostInfo, _ *HostMap) bool {
+				hi.SetRemoteVia(public, 3)
+				return true
+			},
+			wantAddr: public, wantUplink: 3, wantChanged: true,
+		},
+		{
+			name: "SetRemoteIfPreferred keeps the uplink of the first remote",
+			act: func(hi *HostInfo, hm *HostMap) bool {
+				return hi.SetRemoteIfPreferred(hm, ViaSender{UdpAddr: public, Uplink: 1})
+			},
+			wantAddr: public, wantUplink: 1, wantChanged: true,
+		},
+		{
+			name:  "SetRemoteIfPreferred keeps the uplink when roaming to a preferred range",
+			start: &remoteVia{addr: public, uplink: 0},
+			act: func(hi *HostInfo, hm *HostMap) bool {
+				return hi.SetRemoteIfPreferred(hm, ViaSender{UdpAddr: lan, Uplink: 2})
+			},
+			wantAddr: lan, wantUplink: 2, wantChanged: true,
+		},
+		{
+			name:  "SetRemoteIfPreferred ignores a relayed packet",
+			start: &remoteVia{addr: public, uplink: 1},
+			act: func(hi *HostInfo, hm *HostMap) bool {
+				return hi.SetRemoteIfPreferred(hm, ViaSender{UdpAddr: lan, Uplink: 2, IsRelayed: true})
+			},
+			wantAddr: public, wantUplink: 1, wantChanged: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			hm := newHostMap(test.NewLogger())
+			ranges := []netip.Prefix{netip.MustParsePrefix("192.168.1.0/24")}
+			hm.preferredRanges.Store(&ranges)
+			hi := &HostInfo{
+				vpnAddrs: []netip.Addr{vpn},
+				remotes:  NewRemoteList([]netip.Addr{vpn}, nil),
+			}
+			if tt.start != nil {
+				start := *tt.start
+				hi.remote.Store(&start)
+			}
+
+			assert.Equal(t, tt.wantChanged, tt.act(hi, hm))
+			addr, uplink := hi.GetRemoteVia()
+			assert.Equal(t, tt.wantAddr, addr)
+			assert.Equal(t, tt.wantUplink, uplink)
+			assert.Equal(t, tt.wantAddr, hi.GetRemote())
+		})
+	}
+}

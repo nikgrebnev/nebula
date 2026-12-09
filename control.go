@@ -71,6 +71,7 @@ type ControlHostInfo struct {
 	Cert                   cert.Certificate `json:"cert"`
 	MessageCounter         uint64           `json:"messageCounter"`
 	CurrentRemote          netip.AddrPort   `json:"currentRemote"`
+	CurrentUplink          uint8            `json:"currentUplink"` // the listen.uplinks socket CurrentRemote is reached through, 0 without uplinks
 	CurrentRelaysToMe      []netip.Addr     `json:"currentRelaysToMe"`
 	CurrentRelaysThroughMe []netip.Addr     `json:"currentRelaysThroughMe"`
 	// ForwardingFor lists the peers whose traffic this host actually forwards
@@ -486,6 +487,7 @@ func (c *Control) Device() overlay.Device {
 }
 
 func copyHostInfo(h *HostInfo, preferredRanges []netip.Prefix) ControlHostInfo {
+	remote, uplink := h.GetRemoteVia()
 	chi := ControlHostInfo{
 		VpnAddrs:               make([]netip.Addr, len(h.vpnAddrs)),
 		LocalIndex:             h.localIndexId,
@@ -494,7 +496,8 @@ func copyHostInfo(h *HostInfo, preferredRanges []netip.Prefix) ControlHostInfo {
 		CurrentRelaysToMe:      h.relayState.CopyRelayIps(),
 		CurrentRelaysThroughMe: h.relayState.CopyRelayForIps(),
 		ForwardingFor:          h.relayState.CopyForwardingPeers(),
-		CurrentRemote:          h.GetRemote(),
+		CurrentRemote:          remote,
+		CurrentUplink:          uplink,
 		PinnedRelay:            h.PinnedRelay(),
 		PinnedChainNext:        h.PinnedChainNext(),
 		ChainsThroughMe:        len(h.relayState.CopyChainRelays()),

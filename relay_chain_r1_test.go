@@ -45,7 +45,7 @@ func newR1Env(t *testing.T, a, r2, b, self string) *r1Env {
 		e.hm.Hosts[hi.vpnAddrs[0]] = hi
 		e.hm.Indexes[hi.localIndexId] = hi
 		ap := netip.MustParseAddrPort("192.0.2." + string(rune('1'+i)) + ":4242")
-		hi.remote.Store(&ap)
+		hi.remote.Store(&remoteVia{addr: ap})
 	}
 	table := new(bart.Lite)
 	table.Insert(netip.PrefixFrom(e.self, e.self.BitLen()))
@@ -197,7 +197,7 @@ func TestHandleChainRequestNoTunnelToNext(t *testing.T) {
 			delete(e.hm.Hosts, e.r2.vpnAddrs[0])
 			delete(e.hm.Indexes, e.r2.localIndexId)
 		}},
-		{"no direct remote", func(e *r1Env) { e.r2.remote.Store(&netip.AddrPort{}) }},
+		{"no direct remote", func(e *r1Env) { e.r2.remote.Store(&remoteVia{}) }},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -307,7 +307,7 @@ func TestHandleChainRequestTerminalSlot(t *testing.T) {
 			idx, err := AddRelay(e.rm.l, e.a, e.hm, e.b.vpnAddrs[0], new(uint32), TerminalType, Established)
 			require.NoError(t, err)
 			if !tc.remote {
-				e.a.remote.Store(&netip.AddrPort{})
+				e.a.remote.Store(&remoteVia{})
 			}
 			e.request(cert.Version2, 4001, e.r2.vpnAddrs[0], 0)
 

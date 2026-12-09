@@ -24,7 +24,7 @@ func probePeer(t *testing.T, addr string, relays ...string) *HostInfo {
 	t.Helper()
 	hi := &HostInfo{vpnAddrs: []netip.Addr{netip.MustParseAddr(addr)}}
 	r := netip.MustParseAddrPort("10.1.1.5:4242")
-	hi.remote.Store(&r)
+	hi.remote.Store(&remoteVia{addr: r})
 	for _, relay := range relays {
 		hi.relayState.InsertRelayTo(netip.MustParseAddr(relay))
 	}
@@ -205,7 +205,7 @@ func Test_PathProbe_DataPathHonoursThePin(t *testing.T) {
 
 	peer := &HostInfo{vpnAddrs: []netip.Addr{peerAddr}}
 	direct := netip.MustParseAddrPort("10.8.0.30:51107")
-	peer.remote.Store(&direct)
+	peer.remote.Store(&remoteVia{addr: direct})
 	peer.relayState.InsertRelayTo(relayAddr)
 
 	// Unpinned, with a direct remote: the original rule stands, no relay.
@@ -328,7 +328,7 @@ func Test_PathProbe_AsksForARelayItLost(t *testing.T) {
 		},
 	}
 	remote := netip.MustParseAddrPort("198.51.100.138:4242")
-	relayHI.remote.Store(&remote)
+	relayHI.remote.Store(&remoteVia{addr: remote})
 	hm.unlockedAddHostInfo(relayHI, f)
 
 	// Now the relay can be rebuilt, and must be: this is the whole point.
@@ -820,7 +820,7 @@ func Test_MaybePathProbe_EarlyWarning(t *testing.T) {
 	fx.peer.vpnAddrs = []netip.Addr{b}
 	fx.peer.ConnectionState = &ConnectionState{}
 	r := netip.MustParseAddrPort("10.1.1.5:4242")
-	fx.peer.remote.Store(&r)
+	fx.peer.remote.Store(&remoteVia{addr: r})
 	fx.peer.pinRelay(x)
 
 	// Our copy of the map: B is reachable through Y only; the X-B link is gone.
