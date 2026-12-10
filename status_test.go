@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -255,4 +256,56 @@ func Test_StatusReport_Uplinks(t *testing.T) {
 		{Index: 1, Name: "wan2", Local: "0.0.0.0:4243", Mark: "0x5b", Observed: []string{"203.0.113.7:4243"}},
 	}, back.Uplinks)
 	assert.Equal(t, 1, strings.Count(string(with), `"observed"`), "an uplink nobody observed shows no key")
+}
+
+// Test_StatusReport_PathUplink: the uplink of a direct path is shown on the
+// path and on the peer, and uplink 0 is left out so a node without uplinks
+// reports exactly what it did before. A relayed peer has no uplink of its own.
+func Test_StatusReport_PathUplink(t *testing.T) {
+	remote := netip.MustParseAddrPort("192.0.2.5:4242")
+	relay := netip.MustParseAddr("10.0.0.9")
+	hosts := []ControlHostInfo{{
+		VpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.11")}, CurrentRemote: remote, CurrentUplink: 1,
+		Paths: []ControlPathStat{{HaveRtt: true, RttMs: 9}, {Uplink: 1, Current: true, HaveRtt: true, RttMs: 3}},
+	}, {
+		VpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.12")}, CurrentRemote: remote,
+		Paths: []ControlPathStat{{Current: true, HaveRtt: true, RttMs: 3}},
+	}, {
+		VpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.13")}, CurrentRemote: remote, CurrentUplink: 1, PinnedRelay: relay,
+	}}
+	rep := buildStatusReport(hosts, "v", "1s", false, false, nil, nil, nil)
+
+	assert.Equal(t, uint32(1), rep.Peers[0].Uplink)
+	assert.Equal(t, []uint32{0, 1}, []uint32{rep.Peers[0].Paths[0].Uplink, rep.Peers[0].Paths[1].Uplink})
+	require.NotNil(t, rep.Peers[0].RttMs)
+	assert.Equal(t, 3.0, *rep.Peers[0].RttMs, "the current path is the one on uplink 1")
+	assert.Zero(t, rep.Peers[2].Uplink, "a relayed peer is not on an uplink of ours")
+
+	js, err := json.Marshal(rep.Peers[1])
+	require.NoError(t, err)
+	assert.NotContains(t, string(js), "uplink", "uplink 0 is left out")
+	js, err = json.Marshal(rep.Peers[0])
+	require.NoError(t, err)
+	assert.Equal(t, 2, strings.Count(string(js), `"uplink":1`), "on the peer and on its path")
+	assert.Contains(t, string(js), `"path":"direct"`, "path keeps its values")
+
+	w := httptest.NewRecorder()
+	require.NoError(t, writeStatusHTML(w, rep))
+	assert.Equal(t, 1, strings.Count(w.Body.String(), "direct / uplink 1"))
+}
+
+// Test_ControlPathStatsUplink: each direct path carries its uplink from the
+// key, and Current marks the one the tunnel sends through.
+func Test_ControlPathStatsUplink(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	hi := hostWithStats("10.0.0.11", map[pathKey]pathStat{
+		{}:          statRTT(t0, 9*time.Millisecond, "."),
+		{uplink: 1}: statRTT(t0, 3*time.Millisecond, "."),
+	})
+	hi.remote.Store(&remoteVia{addr: netip.MustParseAddrPort("192.0.2.5:4242"), uplink: 1})
+
+	got := controlPathStats(hi, t0)
+	require.Len(t, got, 2)
+	assert.Equal(t, []uint8{0, 1}, []uint8{got[0].Uplink, got[1].Uplink})
+	assert.Equal(t, []bool{false, true}, []bool{got[0].Current, got[1].Current})
 }

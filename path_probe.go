@@ -96,6 +96,18 @@ func (i *HostInfo) pinRelay(addr netip.Addr) {
 	i.pinPath(addr, netip.Addr{})
 }
 
+// moveToUplink points the direct remote at another uplink and keeps the
+// address: the probe chose the socket, not the peer's address. It swaps only
+// if the remote is still the one it read, so a roam that landed in between is
+// not undone with a stale address. It reports the uplink it moved from.
+func (i *HostInfo) moveToUplink(up uint8) (uint8, bool) {
+	cur := i.remote.Load()
+	if cur == nil || !cur.addr.IsValid() || cur.uplink == up {
+		return 0, false
+	}
+	return cur.uplink, i.remote.CompareAndSwap(cur, &remoteVia{addr: cur.addr, uplink: up})
+}
+
 // PinnedChainNext returns the second relay of the chain traffic for this peer
 // is pinned to, or the zero value when the pin is not a chain.
 func (i *HostInfo) PinnedChainNext() netip.Addr {
@@ -280,6 +292,11 @@ func (p *pathProbeState) best() (probeLeg, bool) {
 // (one sample, its own median) decides where to pin traffic. The round in
 // flight (probe) and lastProbeAt stay behind: the answers to that round come
 // back on the old tunnel's indexes, and the new tunnel should run a fresh round.
+//
+// The uplink does not move. The new handshake settled on the uplink whose
+// reply came back first, which is a fresh measurement. Carrying the old one
+// over could put the tunnel back on a channel that just went down: a send does
+// not notice a dead uplink the way it notices a relay that went away.
 //
 // Only one probeMu is held at a time, so two opposite carries cannot deadlock.
 func carryPathPreference(prev, next *HostInfo) {

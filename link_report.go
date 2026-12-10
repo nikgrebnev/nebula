@@ -43,6 +43,7 @@ func linkEntryFor(h *HostInfo, s pathSnapshot) *LinkEntry {
 		Peer:         protoAddrOrNil(h.vpnAddrs[0]),
 		Via:          protoAddrOrNil(s.key.relay),
 		ChainNext:    protoAddrOrNil(s.key.chainNext),
+		Uplink:       uint32(s.key.uplink),
 		RttUs:        uint32(min(s.typical.Microseconds(), math.MaxUint32)),
 		LossPermille: uint32(math.Round(s.loss * 1000)),
 		AgeS:         uint32(min(int64(s.age/time.Second), math.MaxUint32)),

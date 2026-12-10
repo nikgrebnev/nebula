@@ -172,7 +172,7 @@ func (f *Interface) readOutsidePackets(via ViaSender, packet []byte, rxc *rxCont
 				}
 				return
 			}
-			f.send(header.Test, header.TestReply, hostinfo.ConnectionState, hostinfo, out, rxc.nb, rxc.scratch[:0])
+			f.answerTestRequest(hostinfo, via, h, out, rxc.nb, rxc.scratch[:0])
 		default:
 			hostinfo.logger(f.l).Error("IsValidSubType was true, but unexpected test subtype seen", "from", via, "header", h)
 			return
@@ -288,8 +288,37 @@ func (f *Interface) sendCloseTunnel(h *HostInfo) {
 // lighthouse interval and RoamingSuppressSeconds would then keep it from
 // coming back. The check reads two bytes, never the whole protobuf, because
 // it runs on every lighthouse packet.
+//
+// A path probe is sent from every uplink on purpose too (plan-mesh 089), and
+// roaming on it would move the tunnel to the channel of whichever leg arrived
+// last. A probe is told from punchy and the connection manager's test by its
+// length alone: they send an empty payload. A peer still on lm8 roams on our
+// probes for RoamingSuppressSeconds; both channels are alive, so that is
+// accepted (Р23).
 func skipRoam(h *header.H, out []byte) bool {
-	return h.Type == header.LightHouse && isWhoamiMeta(out)
+	if h.Type == header.LightHouse {
+		return isWhoamiMeta(out)
+	}
+	return isPathProbeRequest(h, out)
+}
+
+// isPathProbeRequest reports whether a test request is a path probe.
+func isPathProbeRequest(h *header.H, out []byte) bool {
+	return h.Type == header.Test && h.Subtype == header.TestRequest && len(out) == pathProbePayloadLen
+}
+
+// answerTestRequest echoes a test request. A direct path probe is answered to
+// the address and through the socket it came from: the leg measures one
+// uplink, and a reply over the tunnel's own uplink would time the return trip
+// of another channel, or, with that channel down, never arrive. Everything
+// else (punchy, the connection manager's test, anything through a relay)
+// follows the tunnel, as before.
+func (f *Interface) answerTestRequest(hostinfo *HostInfo, via ViaSender, h *header.H, out, nb, scratch []byte) {
+	if !via.IsRelayed && isPathProbeRequest(h, out) {
+		f.SendMessageToRemote(header.Test, header.TestReply, hostinfo, via.UdpAddr, via.Uplink, out, nb, scratch)
+		return
+	}
+	f.send(header.Test, header.TestReply, hostinfo.ConnectionState, hostinfo, out, nb, scratch)
 }
 
 // roamUnlessSkipped roams on a decrypted packet unless skipRoam says the

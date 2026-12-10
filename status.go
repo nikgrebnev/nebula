@@ -158,11 +158,14 @@ type statusPeer struct {
 	RttMs   *float64     `json:"rttMs,omitempty"`
 	LossPct *float64     `json:"lossPct,omitempty"`
 	Paths   []statusPath `json:"paths,omitempty"`
+	// Uplink is the socket a direct path leaves from; absent means the
+	// primary one, and it is never set for a relayed peer.
+	Uplink uint32 `json:"uplink,omitempty"`
 }
 
 // statusPath is one way to reach a peer. Chain is the second relay of a path
-// through two relays (block 4); Uplink stays empty until block 5 adds it to
-// pathKey. Both were declared early so readers of status.json did not have to
+// through two relays (block 4); Uplink is the socket of a direct path, absent
+// for the primary one (block 5). Both were declared early so readers of status.json did not have to
 // change their parsing three times.
 type statusPath struct {
 	Via     string  `json:"via"` // "direct" or the relay address
@@ -252,7 +255,7 @@ func describePeerPath(h ControlHostInfo) string {
 // but no RTT.
 func statusPathsOf(h ControlHostInfo) (rtt, loss *float64, paths []statusPath) {
 	for _, ps := range h.Paths {
-		sp := statusPath{Via: "direct", LossPct: ps.LossPct, AgeS: ps.AgeS}
+		sp := statusPath{Via: "direct", Uplink: uint32(ps.Uplink), LossPct: ps.LossPct, AgeS: ps.AgeS}
 		if ps.Via.IsValid() {
 			sp.Via = ps.Via.String()
 		}
@@ -318,6 +321,9 @@ func buildStatusReport(hosts []ControlHostInfo, version, uptime string, amRelay,
 		if h.PinnedChainNext.IsValid() {
 			p.PinnedChainNext = h.PinnedChainNext.String()
 		}
+		if p.Path == "direct" {
+			p.Uplink = uint32(h.CurrentUplink)
+		}
 		p.ChainsThroughMe = h.ChainsThroughMe
 		p.RttMs, p.LossPct, p.Paths = statusPathsOf(h)
 		rep.Peers = append(rep.Peers, p)
@@ -367,7 +373,7 @@ pinned {{.Counts.Pinned}} · relaying for {{.Counts.RelaysThroughMe}}</p>
 <table><tr><th>peer<th>path<th>rtt ms<th>loss %<th>remote<th>relays to me<th>relaying through me<th>messages</tr>
 {{range .Peers}}<tr>
 <td>{{range .VpnAddrs}}{{.}} {{end}}
-<td class="{{if eq .Path "direct"}}d{{else}}r{{end}}">{{.Path}}
+<td class="{{if eq .Path "direct"}}d{{else}}r{{end}}">{{.Path}}{{if and (eq .Path "direct") .Uplink}} / uplink {{.Uplink}}{{end}}
 <td class="n">{{if .RttMs}}{{printf "%.1f" (deref .RttMs)}}{{end}}
 <td class="n">{{if .LossPct}}{{printf "%.1f" (deref .LossPct)}}{{end}}
 <td>{{.Remote}}

@@ -950,3 +950,56 @@ func TestSendRecvErrorUplink(t *testing.T) {
 		})
 	}
 }
+
+// TestAnswerTestRequestUplink: a path probe that came in on uplink 1 from a
+// new peer address is answered to that address through uplink 1's socket, so
+// the leg times one channel both ways, and the tunnel's remote stays put.
+// Other test requests and relayed ones still follow the tunnel.
+func TestAnswerTestRequestUplink(t *testing.T) {
+	tunnel := netip.MustParseAddrPort("203.0.113.1:4242")
+	other := netip.MustParseAddrPort("198.51.100.7:4243")
+	probe := header.H{Type: header.Test, Subtype: header.TestRequest}
+	tests := []struct {
+		name     string
+		via      ViaSender
+		p        []byte
+		wantConn int
+		wantTo   netip.AddrPort
+	}{
+		{"path probe on uplink 1", ViaSender{UdpAddr: other, Uplink: 1}, pathProbePayload(1, 1), 1, other},
+		{"path probe on uplink 0", ViaSender{UdpAddr: tunnel}, pathProbePayload(1, 0), 0, tunnel},
+		{"punchy on uplink 1", ViaSender{UdpAddr: tunnel, Uplink: 1}, []byte{}, 0, tunnel},
+		{"path probe through a relay", ViaSender{UdpAddr: other, Uplink: 1, IsRelayed: true}, pathProbePayload(1, 2), 0, tunnel},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			initR, _ := runTestHandshake(t)
+			ci, err := newConnectionStateFromResult(initR)
+			require.NoError(t, err)
+			conns := []*writeRecConn{{}, {}}
+			lh := newTestLighthouse()
+			lh.remoteAllowList.Store(&RemoteAllowList{})
+			f := &Interface{l: test.NewLogger(), lightHouse: lh, writers: []udp.Conn{conns[0]},
+				uplinks: []UplinkConn{{Conn: conns[0]}, {Conn: conns[1]}}}
+			f.connectionManager = &connectionManager{intf: f}
+			vpnAddrs := []netip.Addr{netip.MustParseAddr("10.128.0.2")}
+			hi := &HostInfo{vpnAddrs: vpnAddrs, remotes: NewRemoteList(vpnAddrs, nil), ConnectionState: ci}
+			hi.SetRemoteVia(tunnel, 0)
+			hi.markOut(0)
+
+			f.roamUnlessSkipped(hi, tt.via, &probe, tt.p)
+			f.answerTestRequest(hi, tt.via, &probe, tt.p, make([]byte, 12), make([]byte, 0, mtu))
+
+			for k, c := range conns {
+				if k == tt.wantConn {
+					assert.Equal(t, []netip.AddrPort{tt.wantTo}, c.to, "socket %d", k)
+					continue
+				}
+				assert.Empty(t, c.to, "socket %d", k)
+			}
+			addr, up := hi.GetRemoteVia()
+			assert.Equal(t, tunnel, addr, "a probe never moves the tunnel")
+			assert.Equal(t, uint8(0), up)
+		})
+	}
+}

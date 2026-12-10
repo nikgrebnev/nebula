@@ -264,24 +264,30 @@ func Test_isWhoamiMeta(t *testing.T) {
 	}
 }
 
-func Test_skipRoam(t *testing.T) {
+func Test_SkipRoam(t *testing.T) {
 	who, err := (&NebulaMeta{Type: NebulaMeta_HostWhoami, Details: &NebulaMetaDetails{}}).Marshal()
 	require.NoError(t, err)
 	query, err := (&NebulaMeta{Type: NebulaMeta_HostQuery, Details: &NebulaMetaDetails{}}).Marshal()
 	require.NoError(t, err)
+	lh := header.H{Type: header.LightHouse}
+	probe := header.H{Type: header.Test, Subtype: header.TestRequest}
 	tests := []struct {
 		name string
-		typ  header.MessageType
+		h    header.H
 		p    []byte
 		want bool
 	}{
-		{"lighthouse whoami", header.LightHouse, who, true},
-		{"lighthouse HostQuery", header.LightHouse, query, false},
-		{"message with whoami bytes", header.Message, who, false},
+		{"lighthouse whoami", lh, who, true},
+		{"lighthouse HostQuery", lh, query, false},
+		{"message with whoami bytes", header.H{Type: header.Message}, who, false},
+		{"uplink path probe", probe, pathProbePayload(1, 0), true},
+		{"empty test request", probe, []byte{}, false},
+		{"test request of 17 bytes", probe, make([]byte, 17), false},
+		{"test reply of 16 bytes", header.H{Type: header.Test, Subtype: header.TestReply}, pathProbePayload(1, 0), false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, skipRoam(&header.H{Type: tc.typ}, tc.p))
+			assert.Equal(t, tc.want, skipRoam(&tc.h, tc.p))
 		})
 	}
 }

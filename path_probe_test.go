@@ -1,6 +1,8 @@
 package nebula
 
 import (
+	"bytes"
+	"log/slog"
 	"net/netip"
 	"slices"
 	"testing"
@@ -875,4 +877,69 @@ func TestPathProbeLegMatchesUplink(t *testing.T) {
 	assert.Equal(t, 2*time.Millisecond, l.rtt)
 	assert.True(t, p.carries(pathKey{relay: relay}), "a relay key finds a chain through that relay, as before")
 	assert.False(t, p.carries(pathKey{uplink: 2}))
+}
+
+// Test_ConnectionManager_JudgePathProbeUplink: an uplink is chosen like a
+// relay, against the path in use and by the same margin (Р23). The relay leg
+// in these rounds is always slow, so it only keeps them honest.
+func Test_ConnectionManager_JudgePathProbeUplink(t *testing.T) {
+	relay := netip.MustParseAddr("172.1.1.2")
+	ms := time.Millisecond
+	tests := []struct {
+		name       string
+		pinned     netip.Addr
+		up0, up1   time.Duration // 0 means no reply
+		wantUplink uint8
+		wantPin    netip.Addr
+		wantReason string
+	}{
+		{"uplink 1 faster by more than the margin", netip.Addr{}, 40 * ms, 5 * ms, 1, netip.Addr{}, "faster by more than the margin"},
+		{"uplink 1 faster by less than the margin", netip.Addr{}, 12 * ms, 5 * ms, 0, netip.Addr{}, ""},
+		{"uplink in use stopped answering", netip.Addr{}, 0, 30 * ms, 1, netip.Addr{}, "path in use stopped answering"},
+		{"pinned relay gives way to uplink 1", relay, 90 * ms, 5 * ms, 1, netip.Addr{}, "faster by more than the margin"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			cm := &connectionManager{l: slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))}
+			cm.pathProbeMargin.Store(int64(10 * ms))
+			hi := probePeer(t, "172.1.1.9", "172.1.1.2")
+			hi.pinRelay(tt.pinned)
+			p := &pathProbeState{round: 1, started: time.Now(), legs: []probeLeg{
+				{uplink: 0, rtt: tt.up0, got: tt.up0 > 0},
+				{uplink: 1, rtt: tt.up1, got: tt.up1 > 0},
+				{relay: relay, rtt: 60 * ms, got: true},
+			}}
+
+			cm.judgePathProbe(hi, p)
+
+			addr, up := hi.GetRemoteVia()
+			assert.Equal(t, netip.MustParseAddrPort("10.1.1.5:4242"), addr, "the address does not move")
+			assert.Equal(t, tt.wantUplink, up)
+			assert.Equal(t, tt.wantPin, hi.PinnedRelay())
+			if tt.wantReason == "" {
+				assert.NotContains(t, logs.String(), "Path probe moved the peer")
+				return
+			}
+			assert.Contains(t, logs.String(), "Path probe moved the peer to another uplink")
+			assert.Contains(t, logs.String(), `reason="`+tt.wantReason+`"`)
+		})
+	}
+}
+
+// Test_PathProbe_CarryPathPreferenceUplink: a rehandshake keeps the uplink the
+// new handshake settled on; the old tunnel's uplink may be the one that died.
+func Test_PathProbe_CarryPathPreferenceUplink(t *testing.T) {
+	addr := netip.MustParseAddrPort("10.1.1.5:4242")
+	for _, tt := range []struct{ prev, next uint8 }{{1, 0}, {0, 1}} {
+		prev := probePeer(t, "172.1.1.9", "172.1.1.2")
+		next := probePeer(t, "172.1.1.9", "172.1.1.2")
+		prev.remote.Store(&remoteVia{addr: addr, uplink: tt.prev})
+		next.remote.Store(&remoteVia{addr: addr, uplink: tt.next})
+
+		carryPathPreference(prev, next)
+
+		_, up := next.GetRemoteVia()
+		assert.Equal(t, tt.next, up, "prev on uplink %d", tt.prev)
+	}
 }

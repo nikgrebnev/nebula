@@ -928,23 +928,7 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 		return
 	}
 
-	var live []probeLeg
-	for _, l := range p.legs {
-		// A path has to be alive NOW to be chosen. Looking back over rounds is
-		// what stops a single swing from moving traffic, but the remembered
-		// numbers must never resurrect a path that just went silent: seen in the
-		// field, a peer was moved onto a direct path that had not answered at
-		// all, because its median from earlier rounds still looked good.
-		if !l.got {
-			continue
-		}
-		typ, ok := hostinfo.pathTypical(l.key())
-		if !ok {
-			continue
-		}
-		live = append(live, probeLeg{relay: l.relay, chainNext: l.chainNext, rtt: typ, got: true})
-	}
-	live = dropChainsWhenSingleHop(live)
+	live := liveLegs(hostinfo, p)
 
 	// Among paths that measure the same, spread the load instead of piling every
 	// pair onto the single fastest relay. See chooseLeg for why.
@@ -967,18 +951,20 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 	// margin that only guards direct-against-relay leaves relay-against-relay
 	// unguarded, and two relays within noise of each other then swap every
 	// round. Measured: one peer went .1 -> .2 -> .1 in forty minutes because the
-	// two relays sat 10ms apart, exactly the margin.
+	// two relays sat 10ms apart, exactly the margin. Two uplinks are guarded the
+	// same way (plan-mesh Р23).
 	// The path in use is judged on this round for silence — a path that just
 	// went quiet must hand over now, not in three rounds — but on its typical
 	// cost when it is answering.
-	current, haveCurrent := p.leg(pathKey{relay: pinned})
+	cur := judgedPathKey(hostinfo)
+	current, haveCurrent := p.leg(cur)
 	if haveCurrent {
 		if typ, ok := hostinfo.pathTypical(current.key()); ok {
 			current.rtt = typ
 		}
 	}
 	chainToSingle := haveCurrent && current.isChain() && !best.isChain()
-	if haveCurrent && !chainToSingle && best.rtt+margin >= current.rtt {
+	if (haveCurrent && !chainToSingle && best.rtt+margin >= current.rtt) || best.matches(cur) {
 		cm.l.Debug("Path probe kept the same path",
 			"vpnAddrs", hostinfo.vpnAddrs,
 			"paths", p.describe(),
@@ -988,54 +974,103 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 		return
 	}
 
-	want := best.relay
-	if want == pinned {
-		cm.l.Debug("Path probe kept the same path",
-			"vpnAddrs", hostinfo.vpnAddrs,
-			"paths", p.describe(),
-			"pinnedRelay", pinned,
-		)
-		return
-	}
+	reason := pathChoiceReason(p, cur, haveCurrent, chainToSingle)
+	cm.applyPathChoice(hostinfo, best, reason, p.describe(), margin)
+}
 
-	// Three different things can move a tunnel, and flattening them into one
-	// line makes the log useless for telling a healthy network from a sick one.
-	reason := "faster by more than the margin"
-	if chainToSingle {
-		reason = "a chain gives way to a direct or one-hop path"
-	}
-	if !haveCurrent {
-		switch {
-		case !pinned.IsValid():
-			// First decision for this peer. Not a failover.
-			reason = "no path was in use"
-		case p.carries(pathKey{relay: pinned}):
-			// The path was measured this round and did not answer.
-			reason = "path in use stopped answering"
-		default:
-			// The path was not even a candidate any more: the relay tunnel it
-			// rode on is gone. Seen in the field the moment a relay was cut, and
-			// calling it "no path was in use" was plainly wrong - there was one.
-			reason = "path in use is gone"
+// liveLegs is what the judge may choose from: the legs that answered this
+// round, each at its typical cost over recent rounds.
+func liveLegs(hostinfo *HostInfo, p *pathProbeState) []probeLeg {
+	var live []probeLeg
+	for _, l := range p.legs {
+		// A path has to be alive NOW to be chosen. Looking back over rounds is
+		// what stops a single swing from moving traffic, but the remembered
+		// numbers must never resurrect a path that just went silent: seen in the
+		// field, a peer was moved onto a direct path that had not answered at
+		// all, because its median from earlier rounds still looked good.
+		if !l.got {
+			continue
 		}
+		typ, ok := hostinfo.pathTypical(l.key())
+		if !ok {
+			continue
+		}
+		live = append(live, probeLeg{relay: l.relay, chainNext: l.chainNext, uplink: l.uplink, rtt: typ, got: true})
 	}
+	return dropChainsWhenSingleHop(live)
+}
 
-	hostinfo.pinPath(want, best.chainNext)
-	if want.IsValid() {
+// judgedPathKey names the path in use as the judge compares it: the pinned
+// relay, otherwise the direct path on the tunnel's uplink. It is
+// currentPathKey without the fallback to the first relay of a relay-only
+// peer: for the judge such a peer has no path in use yet, so the chosen relay
+// gets pinned, as it was before uplinks.
+func judgedPathKey(hostinfo *HostInfo) pathKey {
+	if pin := hostinfo.PinnedRelay(); pin.IsValid() {
+		return pathKey{relay: pin}
+	}
+	_, up := hostinfo.GetRemoteVia()
+	return pathKey{uplink: up}
+}
+
+// pathChoiceReason says why the tunnel moves. Three different things can move
+// a tunnel, and flattening them into one line makes the log useless for
+// telling a healthy network from a sick one.
+func pathChoiceReason(p *pathProbeState, cur pathKey, haveCurrent, chainToSingle bool) string {
+	switch {
+	case chainToSingle:
+		return "a chain gives way to a direct or one-hop path"
+	case haveCurrent:
+		return "faster by more than the margin"
+	case !cur.relay.IsValid() && p.directLegs() <= 1:
+		// First decision for this peer. Not a failover. With one direct leg
+		// this is what it always said, even when that leg was silent; with
+		// several uplinks the direct path in use is a real path that can stop.
+		return "no path was in use"
+	case p.carries(cur):
+		// The path was measured this round and did not answer.
+		return "path in use stopped answering"
+	default:
+		// The path was not even a candidate any more: the relay tunnel it
+		// rode on is gone. Seen in the field the moment a relay was cut, and
+		// calling it "no path was in use" was plainly wrong - there was one.
+		return "path in use is gone"
+	}
+}
+
+// applyPathChoice moves the peer onto the chosen path and says so in the log.
+// A relay or chain is a pin; a direct path drops the pin and, when the probe
+// chose another uplink, moves the tunnel's send socket to it.
+func (cm *connectionManager) applyPathChoice(hostinfo *HostInfo, best probeLeg, reason, paths string, margin time.Duration) {
+	pinned := hostinfo.PinnedRelay()
+	hostinfo.pinPath(best.relay, best.chainNext)
+	if best.relay.IsValid() {
 		cm.l.Info("Path probe pinned a faster relay",
 			"vpnAddrs", hostinfo.vpnAddrs,
-			"relay", want,
+			"relay", best.relay,
 			"wasPinned", pinned,
 			"reason", reason,
-			"paths", p.describe(),
+			"paths", paths,
 			"margin", margin,
 		)
-	} else {
+		return
+	}
+	if pinned.IsValid() {
 		cm.l.Info("Path probe released the pinned relay",
 			"vpnAddrs", hostinfo.vpnAddrs,
 			"wasPinned", pinned,
 			"reason", reason,
-			"paths", p.describe(),
+			"paths", paths,
+			"margin", margin,
+		)
+	}
+	if from, moved := hostinfo.moveToUplink(best.uplink); moved {
+		cm.l.Info("Path probe moved the peer to another uplink",
+			"vpnAddrs", hostinfo.vpnAddrs,
+			"fromUplink", from,
+			"toUplink", best.uplink,
+			"reason", reason,
+			"paths", paths,
 			"margin", margin,
 		)
 	}

@@ -101,6 +101,7 @@ type ControlHostInfo struct {
 type ControlPathStat struct {
 	Via     netip.Addr `json:"via"`            // invalid means the direct path
 	Chain   netip.Addr `json:"chain,omitzero"` // second relay of a chain through Via
+	Uplink  uint8      `json:"uplink"`         // uplink of the direct path; 0 for a relay
 	Current bool       `json:"current"`
 	RttMs   float64    `json:"rttMs"`
 	HaveRtt bool       `json:"haveRtt"`
@@ -546,6 +547,7 @@ func controlPathStats(h *HostInfo, now time.Time) []ControlPathStat {
 		out = append(out, ControlPathStat{
 			Via:     sn.key.relay,
 			Chain:   sn.key.chainNext,
+			Uplink:  sn.key.uplink,
 			Current: haveCur && sn.key == cur,
 			RttMs:   roundTenth(float64(sn.typical) / float64(time.Millisecond)),
 			HaveRtt: sn.haveTypical,

@@ -52,6 +52,14 @@ func Test_BuildLinkEntries(t *testing.T) {
 			assert.Equal(t, protoAddrOrNil(relay), got[1].Via)
 			assert.Equal(t, uint32(10000), got[0].RttUs)
 		}},
+		{"direct per uplink", []*HostInfo{hostWithStats("10.0.0.9", map[pathKey]pathStat{
+			{uplink: 1}: statRTT(t0, ms, "."),
+			{}:          statRTT(t0, ms, "."),
+		})}, maxAge, func(t *testing.T, got []*LinkEntry) {
+			require.Len(t, got, 2)
+			assert.Equal(t, uint32(0), got[0].Uplink)
+			assert.Equal(t, uint32(1), got[1].Uplink)
+		}},
 		{"never answered", []*HostInfo{hostWithStats("10.0.0.9", map[pathKey]pathStat{
 			{}: statRTT(t0, ms, "xxx"),
 		})}, maxAge, func(t *testing.T, got []*LinkEntry) { assert.Empty(t, got) }},
