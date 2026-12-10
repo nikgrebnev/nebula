@@ -268,7 +268,7 @@ func (cm *connectionManager) doTrafficCheck(localIndex uint32, p, nb, out []byte
 	switch decision {
 	case doNothing, sendTestPacket, tryRehandshake:
 		if hostinfo != nil {
-			cm.maybePathProbe(hostinfo, nb, out, now)
+			cm.maybePathProbe(hostinfo, nb, out, now, decision == sendTestPacket)
 		}
 	}
 
@@ -639,8 +639,9 @@ func (cm *connectionManager) isInvalidCertificate(now time.Time, hostinfo *HostI
 }
 
 // maybePathProbe judges a finished probe round, or opens a new one when the
-// interval has come round again.
-func (cm *connectionManager) maybePathProbe(hostinfo *HostInfo, nb, out []byte, now time.Time) {
+// interval has come round again. silent says the tunnel heard nothing since
+// the last check, see takeSilentPathProbe.
+func (cm *connectionManager) maybePathProbe(hostinfo *HostInfo, nb, out []byte, now time.Time, silent bool) {
 	interval := time.Duration(cm.pathProbeInterval.Load())
 	if interval <= 0 || hostinfo.ConnectionState == nil {
 		return
@@ -648,7 +649,11 @@ func (cm *connectionManager) maybePathProbe(hostinfo *HostInfo, nb, out []byte, 
 
 	// A round in flight is judged before another is opened, so the two never
 	// overlap and a reply can always be attributed.
-	if p := hostinfo.takePathProbe(now); p != nil {
+	p := hostinfo.takePathProbe(now)
+	if p == nil && silent {
+		p = hostinfo.takeSilentPathProbe()
+	}
+	if p != nil {
 		cm.judgePathProbe(hostinfo, p)
 		return
 	}

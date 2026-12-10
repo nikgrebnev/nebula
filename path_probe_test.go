@@ -126,6 +126,34 @@ func Test_PathProbe_RoundStaysOpenUntilAnsweredOrTimedOut(t *testing.T) {
 	}
 }
 
+func Test_PathProbe_SilentTunnelJudgesAnsweredRoundEarly(t *testing.T) {
+	tests := []struct {
+		name    string
+		answer  []int
+		wantNil bool
+	}{
+		{"another leg answered", []int{1}, false},
+		{"nothing answered", nil, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			hi := probePeer(t, "172.1.1.9", "172.1.1.2")
+			now := time.Now()
+			hi.startPathProbe(7, now, oneRelay, 1)
+			for _, l := range tt.answer {
+				hi.notePathProbeReply(pathProbePayload(7, l), now.Add(time.Millisecond))
+			}
+			require.Nil(t, hi.takePathProbe(now.Add(time.Second)), "the ordinary take still waits")
+			p := hi.takeSilentPathProbe()
+			assert.Equal(t, tt.wantNil, p == nil)
+			if p != nil {
+				assert.False(t, p.legs[0].got, "the silent path is judged as silent")
+				assert.Nil(t, hi.takeSilentPathProbe(), "a round is only taken once")
+			}
+		})
+	}
+}
+
 func Test_PathProbe_DueGating(t *testing.T) {
 	hi := probePeer(t, "172.1.1.9", "172.1.1.2")
 	now := time.Now()
@@ -836,7 +864,7 @@ func Test_MaybePathProbe_EarlyWarning(t *testing.T) {
 	now := lmT0.Add(10 * time.Second) // the detour cache is older than 5s
 	fx.peer.lastProbeAt = now.Add(-10 * time.Second)
 
-	fx.cm.maybePathProbe(fx.peer, make([]byte, 2048), make([]byte, 2048), now)
+	fx.cm.maybePathProbe(fx.peer, make([]byte, 2048), make([]byte, 2048), now, false)
 	require.NotNil(t, fx.peer.probe, "a round was opened in the same pass")
 	assert.Equal(t, now, fx.peer.mapWarnAt)
 }

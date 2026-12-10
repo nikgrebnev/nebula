@@ -259,6 +259,25 @@ func (i *HostInfo) takePathProbe(now time.Time) *pathProbeState {
 	return p
 }
 
+// takeSilentPathProbe is takePathProbe for a tunnel that heard nothing since
+// its last check. That check sent a test packet and the next one comes
+// pending_deletion_interval later and deletes the tunnel unless something
+// arrives, so a round where some leg already answered is judged now instead
+// of after pathProbeWait: waiting hands the move to a new handshake. Seen in
+// e2e (plan-mesh 090) with connection_alive_interval 1s: the round was 2.994s
+// old at the silent check, uplink 1 had answered, and 12s later the tunnel
+// was deleted. A round where nothing answered stays open as before.
+func (i *HostInfo) takeSilentPathProbe() *pathProbeState {
+	i.probeMu.Lock()
+	defer i.probeMu.Unlock()
+	if i.probe == nil || !slices.ContainsFunc(i.probe.legs, func(l probeLeg) bool { return l.got }) {
+		return nil
+	}
+	p := i.probe
+	i.probe = nil
+	return p
+}
+
 // best returns the fastest leg that answered.
 func (p *pathProbeState) best() (probeLeg, bool) {
 	var best probeLeg
