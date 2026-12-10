@@ -141,24 +141,9 @@ type LightHouse struct {
 // addrMap should be nil unless this is during a config reload
 func NewLightHouseFromConfig(ctx context.Context, l *slog.Logger, c *config.C, cs *CertState, pc udp.Conn, p *Punchy) (*LightHouse, error) {
 	amLighthouse := c.GetBool("lighthouse.am_lighthouse", false)
-	nebulaPort := uint32(c.GetInt("listen.port", 0))
-	if ups, _ := c.Get("listen.uplinks").([]any); len(ups) > 0 {
-		// listen.port is not used with uplinks. The node advertises its local
-		// addresses with the port of the primary uplink, and lighthouses learn
-		// the addresses of the other uplinks from whoami (Р22).
-		nebulaPort = 0
-	}
-	if amLighthouse && nebulaPort == 0 {
-		return nil, util.NewContextualError("lighthouse.am_lighthouse enabled on node but no port number is set in config", nil, nil)
-	}
-
-	// If port is dynamic, discover it
-	if nebulaPort == 0 && pc != nil {
-		uPort, err := pc.LocalAddr()
-		if err != nil {
-			return nil, util.NewContextualError("Failed to get listening port", nil, err)
-		}
-		nebulaPort = uint32(uPort.Port())
+	nebulaPort, err := lighthouseNebulaPort(c, pc, amLighthouse)
+	if err != nil {
+		return nil, err
 	}
 
 	h := LightHouse{
@@ -193,8 +178,7 @@ func NewLightHouseFromConfig(ctx context.Context, l *slog.Logger, c *config.C, c
 		h.metrics = newLighthouseMetrics()
 	}
 
-	err := h.reload(c, true)
-	if err != nil {
+	if err := h.reload(c, true); err != nil {
 		return nil, err
 	}
 
@@ -211,6 +195,30 @@ func NewLightHouseFromConfig(ctx context.Context, l *slog.Logger, c *config.C, c
 	h.startQueryWorker()
 
 	return &h, nil
+}
+
+// lighthouseNebulaPort is the port the node advertises with its local
+// addresses. A dynamic port is discovered from the socket.
+func lighthouseNebulaPort(c *config.C, pc udp.Conn, amLighthouse bool) (uint32, error) {
+	nebulaPort := uint32(c.GetInt("listen.port", 0))
+	if ups, _ := c.Get("listen.uplinks").([]any); len(ups) > 0 {
+		// listen.port is not used with uplinks. The node advertises its local
+		// addresses with the port of the primary uplink, and lighthouses learn
+		// the addresses of the other uplinks from whoami (Р22).
+		nebulaPort = 0
+	}
+	if amLighthouse && nebulaPort == 0 {
+		return 0, util.NewContextualError("lighthouse.am_lighthouse enabled on node but no port number is set in config", nil, nil)
+	}
+
+	if nebulaPort == 0 && pc != nil {
+		uPort, err := pc.LocalAddr()
+		if err != nil {
+			return 0, util.NewContextualError("Failed to get listening port", nil, err)
+		}
+		nebulaPort = uint32(uPort.Port())
+	}
+	return nebulaPort, nil
 }
 
 func (lh *LightHouse) GetStaticHostList() map[netip.Addr]struct{} {
@@ -1027,7 +1035,10 @@ func (lh *LightHouse) TriggerUpdate() {
 	}
 }
 
-func (lh *LightHouse) SendUpdate() {
+// updateAddrs collects the addresses a HostUpdateNotification advertises:
+// the configured ones, the local ones outside our VPN networks, and the ones
+// lighthouses observed on our uplinks.
+func (lh *LightHouse) updateAddrs() ([]*V4AddrPort, []*V6AddrPort) {
 	var v4 []*V4AddrPort
 	var v6 []*V6AddrPort
 
@@ -1052,7 +1063,11 @@ func (lh *LightHouse) SendUpdate() {
 			v6 = append(v6, netAddrToProtoV6AddrPort(e, uint16(lh.nebulaPort)))
 		}
 	}
-	v4, v6 = appendObserved(v4, v6, lh.observed.list(time.Now(), lh.observedTTL()), lal)
+	return appendObserved(v4, v6, lh.observed.list(time.Now(), lh.observedTTL()), lal)
+}
+
+func (lh *LightHouse) SendUpdate() {
+	v4, v6 := lh.updateAddrs()
 
 	nb := make([]byte, 12, 12)
 	out := make([]byte, mtu)
@@ -1219,16 +1234,17 @@ func (lhh *LightHouseHandler) resetMeta() *NebulaMeta {
 	return lhh.meta
 }
 
-func (lhh *LightHouseHandler) HandleRequest(rAddr netip.AddrPort, uplink uint8, fromVpnAddrs []netip.Addr, p []byte, w EncWriter) {
+// parseMeta unmarshals a lighthouse packet into the handler's reused message.
+// It logs and returns nil for a packet that is broken or carries no details.
+func (lhh *LightHouseHandler) parseMeta(rAddr netip.AddrPort, fromVpnAddrs []netip.Addr, p []byte) *NebulaMeta {
 	n := lhh.resetMeta()
-	err := n.Unmarshal(p)
-	if err != nil {
+	if err := n.Unmarshal(p); err != nil {
 		lhh.l.Error("Failed to unmarshal lighthouse packet",
 			"error", err,
 			"vpnAddrs", fromVpnAddrs,
 			"udpAddr", rAddr,
 		)
-		return
+		return nil
 	}
 
 	if n.Details == nil {
@@ -1236,6 +1252,14 @@ func (lhh *LightHouseHandler) HandleRequest(rAddr netip.AddrPort, uplink uint8, 
 			"vpnAddrs", fromVpnAddrs,
 			"udpAddr", rAddr,
 		)
+		return nil
+	}
+	return n
+}
+
+func (lhh *LightHouseHandler) HandleRequest(rAddr netip.AddrPort, uplink uint8, fromVpnAddrs []netip.Addr, p []byte, w EncWriter) {
+	n := lhh.parseMeta(rAddr, fromVpnAddrs, p)
+	if n == nil {
 		return
 	}
 

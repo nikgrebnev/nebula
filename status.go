@@ -305,27 +305,7 @@ func buildStatusReport(hosts []ControlHostInfo, version, uptime string, amRelay,
 		Uplinks:      statusUplinksOf(uplinks),
 	}
 	for _, h := range hosts {
-		p := statusPeer{
-			VpnAddrs:      h.VpnAddrs,
-			Path:          describePeerPath(h),
-			RelaysToMe:    h.CurrentRelaysToMe,
-			ForwardingFor: h.ForwardingFor,
-			Messages:      h.MessageCounter,
-		}
-		if h.CurrentRemote.IsValid() {
-			p.Remote = h.CurrentRemote.String()
-		}
-		if h.PinnedRelay.IsValid() {
-			p.PinnedRelay = h.PinnedRelay.String()
-		}
-		if h.PinnedChainNext.IsValid() {
-			p.PinnedChainNext = h.PinnedChainNext.String()
-		}
-		if p.Path == "direct" {
-			p.Uplink = uint32(h.CurrentUplink)
-		}
-		p.ChainsThroughMe = h.ChainsThroughMe
-		p.RttMs, p.LossPct, p.Paths = statusPathsOf(h)
+		p := statusPeerOf(h)
 		rep.Peers = append(rep.Peers, p)
 		rep.Counts.Peers++
 		if p.PinnedRelay != "" {
@@ -340,6 +320,32 @@ func buildStatusReport(hosts []ControlHostInfo, version, uptime string, amRelay,
 		rep.Counts.ChainsThroughMe += h.ChainsThroughMe
 	}
 	return rep
+}
+
+// statusPeerOf is one peer's line of the status report.
+func statusPeerOf(h ControlHostInfo) statusPeer {
+	p := statusPeer{
+		VpnAddrs:      h.VpnAddrs,
+		Path:          describePeerPath(h),
+		RelaysToMe:    h.CurrentRelaysToMe,
+		ForwardingFor: h.ForwardingFor,
+		Messages:      h.MessageCounter,
+	}
+	if h.CurrentRemote.IsValid() {
+		p.Remote = h.CurrentRemote.String()
+	}
+	if h.PinnedRelay.IsValid() {
+		p.PinnedRelay = h.PinnedRelay.String()
+	}
+	if h.PinnedChainNext.IsValid() {
+		p.PinnedChainNext = h.PinnedChainNext.String()
+	}
+	if p.Path == "direct" {
+		p.Uplink = uint32(h.CurrentUplink)
+	}
+	p.ChainsThroughMe = h.ChainsThroughMe
+	p.RttMs, p.LossPct, p.Paths = statusPathsOf(h)
+	return p
 }
 
 func (s *statusServer) serveJSON(w http.ResponseWriter, r *http.Request) {

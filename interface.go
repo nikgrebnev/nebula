@@ -199,21 +199,29 @@ func (s recvErrorConfig) String() string {
 	}
 }
 
-func NewInterface(ctx context.Context, c *InterfaceConfig) (*Interface, error) {
+// validate reports the first part an Interface cannot run without.
+func (c *InterfaceConfig) validate() error {
 	if c.Outside == nil {
-		return nil, errors.New("no outside connection")
+		return errors.New("no outside connection")
 	}
 	if c.Inside == nil {
-		return nil, errors.New("no inside interface (tun)")
+		return errors.New("no inside interface (tun)")
 	}
 	if c.pki == nil {
-		return nil, errors.New("no certificate state")
+		return errors.New("no certificate state")
 	}
 	if c.Firewall == nil {
-		return nil, errors.New("no firewall rules")
+		return errors.New("no firewall rules")
 	}
 	if c.connectionManager == nil {
-		return nil, errors.New("no connection manager")
+		return errors.New("no connection manager")
+	}
+	return nil
+}
+
+func NewInterface(ctx context.Context, c *InterfaceConfig) (*Interface, error) {
+	if err := c.validate(); err != nil {
+		return nil, err
 	}
 
 	if c.routines <= 1 {

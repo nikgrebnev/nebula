@@ -1212,25 +1212,7 @@ func (hm *HandshakeManager) sendHandshakeResponse(via ViaSender, msg []byte, hos
 	f := hm.f
 	f.messageMetrics.Tx(header.Handshake, header.MessageSubType(msg[1]), 1)
 
-	// Common log fields. peerCert may be nil during intermediate
-	// multi-message flows (handshake hasn't completed yet); skip the cert
-	// block if so.
-	logFields := []any{
-		"vpnAddrs", hostinfo.vpnAddrs,
-		"handshake", m{"stage": uint64(2), "style": header.SubTypeName(header.Handshake, header.HandshakeIXPSK0)},
-		"cached", cached,
-		"initiatorIndex", hostinfo.remoteIndexId,
-		"responderIndex", hostinfo.localIndexId,
-	}
-	if peerCert := hostinfo.ConnectionState.peerCert; peerCert != nil {
-		logFields = append(logFields,
-			"certName", peerCert.Certificate.Name(),
-			"certVersion", peerCert.Certificate.Version(),
-			"fingerprint", peerCert.Fingerprint,
-			"issuer", peerCert.Certificate.Issuer(),
-		)
-	}
-
+	logFields := handshakeResponseFields(hostinfo, cached)
 	if !via.IsRelayed {
 		fields := append(logFields, "from", via)
 		if via.Uplink != 0 {
@@ -1257,6 +1239,28 @@ func (hm *HandshakeManager) sendHandshakeResponse(via ViaSender, msg []byte, hos
 		f.SendVia(via.relayHI, via.relay, msg, make([]byte, 12), make([]byte, mtu), false, 0)
 		f.l.Info("Handshake message sent", append(logFields, "relay", via.relayHI.vpnAddrs[0])...)
 	}
+}
+
+// handshakeResponseFields are the common log fields of a handshake response.
+// peerCert may be nil during intermediate multi-message flows (handshake
+// hasn't completed yet); the cert block is skipped then.
+func handshakeResponseFields(hostinfo *HostInfo, cached bool) []any {
+	logFields := []any{
+		"vpnAddrs", hostinfo.vpnAddrs,
+		"handshake", m{"stage": uint64(2), "style": header.SubTypeName(header.Handshake, header.HandshakeIXPSK0)},
+		"cached", cached,
+		"initiatorIndex", hostinfo.remoteIndexId,
+		"responderIndex", hostinfo.localIndexId,
+	}
+	if peerCert := hostinfo.ConnectionState.peerCert; peerCert != nil {
+		logFields = append(logFields,
+			"certName", peerCert.Certificate.Name(),
+			"certVersion", peerCert.Certificate.Version(),
+			"fingerprint", peerCert.Fingerprint,
+			"issuer", peerCert.Certificate.Issuer(),
+		)
+	}
+	return logFields
 }
 
 // handleCheckAndCompleteError handles errors from CheckAndComplete.

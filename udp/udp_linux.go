@@ -51,21 +51,9 @@ func NewListener(l *slog.Logger, s Settings) (Conn, error) {
 		return nil, fmt.Errorf("unable to open socket: %w", err)
 	}
 
-	if s.Multi {
-		if err = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEPORT, 1); err != nil {
-			_ = unix.Close(fd)
-			return nil, fmt.Errorf("unable to set SO_REUSEPORT: %w", err)
-		}
-	}
-
-	if s.Mark != 0 {
-		// Before bind, so not even the first packet leaves through the main
-		// routing table. Without CAP_NET_ADMIN the kernel answers EPERM and
-		// the node must not quietly come up unpinned.
-		if err = setSocketMark(fd, s.Mark); err != nil {
-			_ = unix.Close(fd)
-			return nil, fmt.Errorf("unable to set SO_MARK %#x: %w", s.Mark, err)
-		}
+	if err = setPreBindOpts(fd, s); err != nil {
+		_ = unix.Close(fd)
+		return nil, err
 	}
 
 	var sa unix.Sockaddr
@@ -95,6 +83,25 @@ func NewListener(l *slog.Logger, s Settings) (Conn, error) {
 	}
 
 	return out, nil
+}
+
+// setPreBindOpts sets the socket options that must be in place before bind.
+func setPreBindOpts(fd int, s Settings) error {
+	if s.Multi {
+		if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEPORT, 1); err != nil {
+			return fmt.Errorf("unable to set SO_REUSEPORT: %w", err)
+		}
+	}
+
+	if s.Mark != 0 {
+		// Before bind, so not even the first packet leaves through the main
+		// routing table. Without CAP_NET_ADMIN the kernel answers EPERM and
+		// the node must not quietly come up unpinned.
+		if err := setSocketMark(fd, s.Mark); err != nil {
+			return fmt.Errorf("unable to set SO_MARK %#x: %w", s.Mark, err)
+		}
+	}
+	return nil
 }
 
 // udpGROBufferSize sizes the per-entry recvmmsg buffer when UDP_GRO is on.

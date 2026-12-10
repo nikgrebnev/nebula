@@ -261,31 +261,8 @@ func (f *Interface) sendInsideMessage(hostinfo *HostInfo, pkt tio.Packet, nb []b
 		return
 	}
 
-	if relayHostInfo != nil { //the relay path
-		// Relayed traffic leaves through the uplink of our tunnel to the relay.
-		relayRemote, relayUplink := relayHostInfo.GetRemoteVia()
-		err := tio.SegmentSuperpacket(pkt, func(seg []byte) error {
-			//relay header + header + plaintext + AEAD tag (16 bytes for both AES-GCM and ChaCha20-Poly1305) + relay tag
-			scratch := sendBatch.Reserve(header.Len+header.Len+len(seg)+16+16, relayUplink)
-
-			innerPacket := f.sendInsideEncrypt(hostinfo, ci, seg, scratch[header.Len:], nb)
-			if innerPacket == nil {
-				return nil
-			}
-
-			//now we need to do a relay-encrypt:
-			toSend, err := f.prepareSendVia(relayHostInfo, relay, innerPacket, nb, scratch, true)
-			if err != nil {
-				//already logged
-				return nil
-			}
-
-			sendBatch.Commit(toSend, relayRemote, relayUplink)
-			return nil
-		})
-		if err != nil {
-			hostinfo.logger(f.l).Error("Failed to segment superpacket for relay send", "error", err)
-		}
+	if relayHostInfo != nil {
+		f.sendInsideRelayed(hostinfo, ci, pkt, nb, sendBatch, relayHostInfo, relay)
 		return
 	}
 
@@ -303,6 +280,34 @@ func (f *Interface) sendInsideMessage(hostinfo *HostInfo, pkt tio.Packet, nb []b
 	})
 	if err != nil {
 		hostinfo.logger(f.l).Error("Failed to segment superpacket for send", "error", err)
+	}
+}
+
+// sendInsideRelayed is the relay path of sendInsideMessage. Relayed traffic
+// leaves through the uplink of our tunnel to the relay.
+func (f *Interface) sendInsideRelayed(hostinfo *HostInfo, ci *ConnectionState, pkt tio.Packet, nb []byte, sendBatch *sendBatches, relayHostInfo *HostInfo, relay *Relay) {
+	relayRemote, relayUplink := relayHostInfo.GetRemoteVia()
+	err := tio.SegmentSuperpacket(pkt, func(seg []byte) error {
+		//relay header + header + plaintext + AEAD tag (16 bytes for both AES-GCM and ChaCha20-Poly1305) + relay tag
+		scratch := sendBatch.Reserve(header.Len+header.Len+len(seg)+16+16, relayUplink)
+
+		innerPacket := f.sendInsideEncrypt(hostinfo, ci, seg, scratch[header.Len:], nb)
+		if innerPacket == nil {
+			return nil
+		}
+
+		//now we need to do a relay-encrypt:
+		toSend, err := f.prepareSendVia(relayHostInfo, relay, innerPacket, nb, scratch, true)
+		if err != nil {
+			//already logged
+			return nil
+		}
+
+		sendBatch.Commit(toSend, relayRemote, relayUplink)
+		return nil
+	})
+	if err != nil {
+		hostinfo.logger(f.l).Error("Failed to segment superpacket for relay send", "error", err)
 	}
 }
 

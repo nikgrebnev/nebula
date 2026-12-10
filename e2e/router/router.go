@@ -193,18 +193,7 @@ func NewR(t testing.TB, controls ...*nebula.Control) *R {
 	os.Remove(r.fn)
 
 	for _, c := range controls {
-		for _, addr := range c.GetUDPAddrs() {
-			if _, ok := r.controls[addr]; ok {
-				panic("Duplicate listen address: " + addr.String())
-			}
-			r.controls[addr] = c
-		}
-
-		for _, vpnAddr := range c.GetVpnAddrs() {
-			r.vpnControls[vpnAddr] = c
-		}
-
-		r.nodes = append(r.nodes, c)
+		r.addControl(c)
 	}
 
 	// Spin the renderer in case we go nuts and the test never completes
@@ -226,6 +215,23 @@ func NewR(t testing.TB, controls ...*nebula.Control) *R {
 	}()
 
 	return r
+}
+
+// addControl routes every listen address of a node, one per uplink, and its
+// vpn addresses to its control.
+func (r *R) addControl(c *nebula.Control) {
+	for _, addr := range c.GetUDPAddrs() {
+		if _, ok := r.controls[addr]; ok {
+			panic("Duplicate listen address: " + addr.String())
+		}
+		r.controls[addr] = c
+	}
+
+	for _, vpnAddr := range c.GetVpnAddrs() {
+		r.vpnControls[vpnAddr] = c
+	}
+
+	r.nodes = append(r.nodes, c)
 }
 
 // AddRoute will place the nebula controller at the ip and port specified.

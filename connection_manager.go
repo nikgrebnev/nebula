@@ -647,14 +647,7 @@ func (cm *connectionManager) maybePathProbe(hostinfo *HostInfo, nb, out []byte, 
 		return
 	}
 
-	// A round in flight is judged before another is opened, so the two never
-	// overlap and a reply can always be attributed.
-	p := hostinfo.takePathProbe(now)
-	if p == nil && silent {
-		p = hostinfo.takeSilentPathProbe()
-	}
-	if p != nil {
-		cm.judgePathProbe(hostinfo, p)
+	if cm.judgeInFlightProbe(hostinfo, now, silent) {
 		return
 	}
 
@@ -684,6 +677,26 @@ func (cm *connectionManager) maybePathProbe(hostinfo *HostInfo, nb, out []byte, 
 		"round", round,
 		"legs", len(legs),
 	)
+	cm.sendPathProbeLegs(hostinfo, round, legs, nb, out)
+}
+
+// judgeInFlightProbe judges a round still in flight and reports whether it
+// did. A round is judged before another is opened, so the two never overlap
+// and a reply can always be attributed.
+func (cm *connectionManager) judgeInFlightProbe(hostinfo *HostInfo, now time.Time, silent bool) bool {
+	p := hostinfo.takePathProbe(now)
+	if p == nil && silent {
+		p = hostinfo.takeSilentPathProbe()
+	}
+	if p == nil {
+		return false
+	}
+	cm.judgePathProbe(hostinfo, p)
+	return true
+}
+
+// sendPathProbeLegs sends one TestRequest per leg of a round.
+func (cm *connectionManager) sendPathProbeLegs(hostinfo *HostInfo, round uint64, legs []probeLeg, nb, out []byte) {
 	for i, l := range legs {
 		payload := pathProbePayload(round, i)
 		remote, via := remoteVia{}, l.relay
