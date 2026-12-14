@@ -56,6 +56,7 @@ type Control struct {
 	cancel                 context.CancelFunc
 	sshStart               func()
 	statsStart             func()
+	statusStart            func()
 	dnsStart               func()
 	hostDNSStart           func()
 	hostDNSRestore         func()
@@ -76,6 +77,9 @@ type ControlHostInfo struct {
 	CurrentRemote          netip.AddrPort   `json:"currentRemote"`
 	CurrentRelaysToMe      []netip.Addr     `json:"currentRelaysToMe"`
 	CurrentRelaysThroughMe []netip.Addr     `json:"currentRelaysThroughMe"`
+	// ForwardingFor lists peers whose relayed traffic this host actually forwards
+	// (ForwardingType only), excluding relays where this host is the endpoint.
+	ForwardingFor []netip.Addr `json:"forwardingFor"`
 	// PinnedRelay is the relay selected by timers.path_probe_interval, or invalid
 	// when traffic follows the normal direct-first routing rules.
 	PinnedRelay netip.Addr `json:"pinnedRelay"`
@@ -125,6 +129,9 @@ func (c *Control) Start() error {
 	}
 	if c.statsStart != nil {
 		go c.statsStart()
+	}
+	if c.statusStart != nil {
+		go c.statusStart()
 	}
 	if c.dnsStart != nil {
 		go c.dnsStart()
@@ -480,6 +487,7 @@ func copyHostInfo(h *HostInfo, preferredRanges []netip.Prefix) ControlHostInfo {
 		RemoteAddrs:            h.remotes.CopyAddrs(preferredRanges),
 		CurrentRelaysToMe:      h.relayState.CopyRelayIps(),
 		CurrentRelaysThroughMe: h.relayState.CopyRelayForIps(),
+		ForwardingFor:          h.relayState.CopyForwardingPeers(),
 		CurrentRemote:          h.GetRemote(),
 		PinnedRelay:            h.PinnedRelay(),
 		Paths:                  controlPathStats(h, time.Now()),

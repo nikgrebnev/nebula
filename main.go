@@ -390,6 +390,10 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		return nil, util.ContextualizeIfNeeded("Failed to start stats emitter", err)
 	}
 
+	if err := validateStatusListen(c); err != nil {
+		return nil, util.ContextualizeIfNeeded("Failed to configure status listener", err)
+	}
+
 	if configTest {
 		return nil, nil
 	}
@@ -413,7 +417,7 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 	// Set before ctrl.Start(), so judgePathProbe never races with this write.
 	connManager.linkReporter = linkReporter
 
-	return &Control{
+	ctrl := &Control{
 		state:                  StateReady,
 		f:                      ifce,
 		commands:               cmdRegistry,
@@ -430,7 +434,15 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		mapPushStart:           lightHouse.StartMapPushWorker,
 		hostDNSStart:           hd.Start,
 		hostDNSRestore:         hd.Restore,
-	}, nil
+	}
+
+	status, err := newStatusServerFromConfig(ctx, l, c, ctrl, buildVersion)
+	if err != nil {
+		return nil, util.ContextualizeIfNeeded("Failed to start status listener", err)
+	}
+	ctrl.statusStart = status.Start
+
+	return ctrl, nil
 }
 
 // parseCpuAffinity reads `tun.cpu_affinity` from the config — a list of
