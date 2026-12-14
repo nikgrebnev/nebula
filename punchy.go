@@ -39,8 +39,11 @@ type Punchy struct {
 	respondDelay    atomic.Int64
 	punchEverything atomic.Bool
 
-	sched             *Scheduler[holepunchJob]
-	punchConn         udp.Conn
+	sched     *Scheduler[holepunchJob]
+	punchConn udp.Conn
+	// punchConns are the listen.uplinks sockets in config order, nil when
+	// listen.uplinks is unset. Set once before Start and read-only afterward.
+	punchConns        []udp.Conn
 	metricHolepunchTx metrics.Counter
 	metricPunchyTx    metrics.Counter
 
@@ -162,6 +165,34 @@ func (p *Punchy) scheduleJob(job holepunchJob, delay time.Duration) {
 	p.sched.Schedule(p.ctx, job, delay)
 }
 
+// SetUplinkConns makes every punch leave from all uplink sockets (conns[0]
+// being punchConn) so each provider NAT holds an open pinhole for per-uplink
+// probes and failover. Call before Start.
+func (p *Punchy) SetUplinkConns(conns []udp.Conn) {
+	p.punchConns = conns
+}
+
+// conns returns every configured uplink socket, or punchConn alone.
+func (p *Punchy) conns() []udp.Conn {
+	if len(p.punchConns) == 0 {
+		return []udp.Conn{p.punchConn}
+	}
+	return p.punchConns
+}
+
+// punchFromAll writes b to addr from every uplink socket and increments metric
+// for each successful write.
+func (p *Punchy) punchFromAll(b []byte, addr netip.AddrPort, metric metrics.Counter) {
+	for _, c := range p.conns() {
+		if c == nil {
+			continue
+		}
+		if c.WriteTo(b, addr) == nil {
+			metric.Inc(1)
+		}
+	}
+}
+
 // SendPunch sends an immediate keepalive punch for an idle hostinfo.
 // The configured punchy.target_all_remotes mode picks the targets. Gated on punchy.punch and the lighthouse-skip rule
 // (lighthouses don't get keepalive punches because the regular update interval keeps their NAT state warm).
@@ -176,8 +207,7 @@ func (p *Punchy) SendPunch(hostinfo *HostInfo) {
 	if p.punchEverything.Load() {
 		p.sendPunchToAllRemotes(hostinfo)
 	} else if hr := hostinfo.GetRemote(); hr.IsValid() {
-		p.metricPunchyTx.Inc(1)
-		p.punchConn.WriteTo([]byte{1}, hr)
+		p.punchFromAll([]byte{1}, hr, p.metricPunchyTx)
 	}
 }
 
@@ -200,8 +230,7 @@ func (p *Punchy) SendPunchToAll(hostinfo *HostInfo) {
 
 func (p *Punchy) sendPunchToAllRemotes(hostinfo *HostInfo) {
 	hostinfo.remotes.ForEach(p.hm.GetPreferredRanges(), func(addr netip.AddrPort, preferred bool) {
-		p.metricPunchyTx.Inc(1)
-		p.punchConn.WriteTo([]byte{1}, addr)
+		p.punchFromAll([]byte{1}, addr, p.metricPunchyTx)
 	})
 }
 
@@ -214,23 +243,27 @@ func (p *Punchy) Start(ctx context.Context, ifce EncWriter, hm *HostMap, lh ligh
 
 	nb := make([]byte, 12, 12)
 	out := make([]byte, mtu)
-	empty := []byte{0}
 
 	go p.sched.Run(ctx, func(job holepunchJob) {
-		switch {
-		case job.target.IsValid():
-			if p.l.Enabled(context.Background(), slog.LevelDebug) {
-				p.l.Debug("Punching", "target", job.target, "vpnAddr", job.vpnAddr)
-			}
-			p.metricHolepunchTx.Inc(1)
-			p.punchConn.WriteTo(empty, job.target)
-		case job.vpnAddr.IsValid():
-			// A nebula test packet to the host trying to contact us.
-			// In the case of a double nat or other difficult scenario, this may help establish a tunnel.
-			if p.l.Enabled(context.Background(), slog.LevelDebug) {
-				p.l.Debug("Sending a nebula test packet", "vpnAddr", job.vpnAddr)
-			}
-			p.ifce.SendMessageToVpnAddr(header.Test, header.TestRequest, job.vpnAddr, []byte(""), nb, out)
-		}
+		p.runJob(job, nb, out)
 	})
+}
+
+// runJob executes one scheduled punch: a 1-byte zero packet to a target
+// address across all uplinks, or an empty Nebula test packet to a VPN address.
+func (p *Punchy) runJob(job holepunchJob, nb, out []byte) {
+	switch {
+	case job.target.IsValid():
+		if p.l.Enabled(context.Background(), slog.LevelDebug) {
+			p.l.Debug("Punching", "target", job.target, "vpnAddr", job.vpnAddr)
+		}
+		p.punchFromAll([]byte{0}, job.target, p.metricHolepunchTx)
+	case job.vpnAddr.IsValid():
+		// A nebula test packet to the host trying to contact us.
+		// In the case of a double nat or other difficult scenario, this may help establish a tunnel.
+		if p.l.Enabled(context.Background(), slog.LevelDebug) {
+			p.l.Debug("Sending a nebula test packet", "vpnAddr", job.vpnAddr)
+		}
+		p.ifce.SendMessageToVpnAddr(header.Test, header.TestRequest, job.vpnAddr, []byte(""), nb, out)
+	}
 }

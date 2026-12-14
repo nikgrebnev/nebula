@@ -68,9 +68,12 @@ type HandshakeManager struct {
 	// attempts numbers the outbound handshake attempts, see outboundRetry.
 	attempts uint64
 
-	mainHostMap               *HostMap
-	lightHouse                *LightHouse
-	outside                   udp.Conn
+	mainHostMap *HostMap
+	lightHouse  *LightHouse
+	outside     udp.Conn
+	// uplinkConns are the listen.uplinks sockets in config order, nil when
+	// listen.uplinks is unset. Set once before Run and read-only afterward.
+	uplinkConns               []udp.Conn
 	config                    HandshakeConfig
 	OutboundHandshakeTimer    *LockingTimerWheel[outboundRetry]
 	messageMetrics            *MessageMetrics
@@ -269,6 +272,21 @@ func NewHandshakeManager(l *slog.Logger, mainHostMap *HostMap, lightHouse *Light
 	hm.initFragmentTransport(config.fragment)
 	hm.curveLimiter, _ = ratelimit.New(1, time.Second)
 	return hm
+}
+
+// SetUplinkConns gives the handshake manager all configured uplink sockets
+// (conns[0] being outside) so outbound msg1 broadcasts fan out across every
+// uplink and tunnels come up even when the primary provider is down.
+func (hm *HandshakeManager) SetUplinkConns(conns []udp.Conn) {
+	hm.uplinkConns = conns
+}
+
+// conns returns every configured uplink socket, or outside alone.
+func (hm *HandshakeManager) conns() []udp.Conn {
+	if len(hm.uplinkConns) == 0 {
+		return []udp.Conn{hm.outside}
+	}
+	return hm.uplinkConns
 }
 
 func (hm *HandshakeManager) Run(ctx context.Context) {
@@ -788,7 +806,7 @@ func describeCarriedPath(hostinfo *HostInfo, via ViaSender) string {
 	if pin := hostinfo.PinnedRelay(); pin.IsValid() && hostinfo.relayState.hasRelay(pin) {
 		return "relay via " + pin.String()
 	}
-	if r := hostinfo.remote.Load(); r != nil && r.IsValid() {
+	if r := hostinfo.GetRemote(); r.IsValid() {
 		return "direct " + r.String()
 	}
 	if via.IsRelayed && via.relayHI != nil && len(via.relayHI.vpnAddrs) > 0 {
@@ -1139,7 +1157,7 @@ func (hm *HandshakeManager) beginHandshake(via ViaSender, packet []byte, h *head
 		},
 	}
 	if !via.IsRelayed {
-		hostinfo.SetRemote(via.UdpAddr)
+		hostinfo.SetRemoteVia(via.UdpAddr, via.Uplink)
 	}
 
 	msg := "Handshake message received"
@@ -1302,7 +1320,7 @@ func (hm *HandshakeManager) continueAsResponder(via ViaSender, hh *HandshakeHost
 	// The initiator sent this message on the path msg2 got through, so use that path.
 	// If relayed, clear any direct remote learned from msg1 so traffic goes via the relay.
 	if !via.IsRelayed {
-		hostinfo.SetRemote(via.UdpAddr)
+		hostinfo.SetRemoteVia(via.UdpAddr, via.Uplink)
 	} else {
 		hostinfo.remote.Store(nil)
 		hostinfo.relayState.InsertRelayTo(via.relayHI.vpnAddrs[0])
@@ -1423,7 +1441,7 @@ func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHost
 	hostinfo.lastHandshakeTime = result.HandshakeTime
 
 	if !via.IsRelayed {
-		hostinfo.SetRemote(via.UdpAddr)
+		hostinfo.SetRemoteVia(via.UdpAddr, via.Uplink)
 	} else {
 		hostinfo.relayState.InsertRelayTo(via.relayHI.vpnAddrs[0])
 	}
@@ -1661,6 +1679,9 @@ func (hm *HandshakeManager) sendHandshakeResponse(via ViaSender, msg []byte, hos
 		logFields = append(logFields, "relay", via.relayHI.vpnAddrs[0])
 	} else {
 		logFields = append(logFields, "from", via)
+		if via.Uplink != 0 {
+			logFields = append(logFields, "uplink", via.Uplink)
+		}
 	}
 
 	if via.IsRelayed {

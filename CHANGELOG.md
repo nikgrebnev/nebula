@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `timers.path_probe_interval` and `timers.path_probe_margin` actively measure RTT and loss across direct and relayed paths for each active peer, pinning traffic onto the fastest responding path using rolling medians and exposing per-path stats in `ControlHostInfo` and metrics (`path.peers_measured`, `path.peers_lossy`). Disabled by default; reloadable.
 - `timers.path_probe_spread` distributes relayed peer pairs across equivalent relays within a percentage of the fastest RTT using a stable per-pair hash while preferring direct paths and enabling hysteresis-safe direct-path recovery. Default 0; reloadable.
 - Added `udp.Settings.Mark` to apply a per-socket Linux `SO_MARK` before `bind(2)` and preserve it across config reloads when global `listen.so_mark` changes.
+- Added `listen.uplinks` for multi-homed nodes: opens one UDP socket per ISP/uplink (each with its own port and Linux `SO_MARK`), discovers and advertises secondary public addresses via lighthouse `HostWhoami`/`HostWhoamiReply` (`ObservedV4`/`ObservedV6`), probes every direct uplink per peer, switches uplinks seamlessly with peer notification on failover, and protects tunnels from off-path whoami/probe roaming and false liveness.
 
 ### Removed
 

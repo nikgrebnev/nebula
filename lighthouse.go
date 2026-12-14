@@ -91,6 +91,14 @@ type LightHouse struct {
 
 	calculatedRemotes atomic.Pointer[bart.Table[[]*calculatedRemote]] // Maps VpnAddr to []*calculatedRemote
 
+	// uplinkCount is the number of listen.uplinks sockets, 0 when unset.
+	// Set once before workers start; atomic for concurrent reply handlers.
+	uplinkCount atomic.Int32
+
+	// observed stores the underlay addresses lighthouses observed our
+	// HostWhoami packets coming from, per uplink.
+	observed observedAddrs
+
 	metrics *MessageMetrics
 	l       *slog.Logger
 }
@@ -103,18 +111,9 @@ func NewLightHouseFromConfig(ctx context.Context, l *slog.Logger, c *config.C, c
 
 func newLightHouseFromConfig(ctx context.Context, l *slog.Logger, c *config.C, cs *CertState, pc udp.Conn, p *Punchy, configTest bool) (*LightHouse, error) {
 	amLighthouse := c.GetBool("lighthouse.am_lighthouse", false)
-	nebulaPort := uint32(c.GetInt("listen.port", 0))
-	if amLighthouse && nebulaPort == 0 {
-		return nil, util.NewContextualError("lighthouse.am_lighthouse enabled on node but no port number is set in config", nil, nil)
-	}
-
-	// If port is dynamic, discover it
-	if nebulaPort == 0 && pc != nil {
-		uPort, err := pc.LocalAddr()
-		if err != nil {
-			return nil, util.NewContextualError("Failed to get listening port", nil, err)
-		}
-		nebulaPort = uint32(uPort.Port())
+	nebulaPort, err := lighthouseNebulaPort(c, pc, amLighthouse)
+	if err != nil {
+		return nil, err
 	}
 
 	h := LightHouse{
@@ -148,8 +147,7 @@ func newLightHouseFromConfig(ctx context.Context, l *slog.Logger, c *config.C, c
 		h.metrics = newLighthouseMetrics()
 	}
 
-	err := h.reload(c, true, nil)
-	if err != nil {
+	if err = h.reload(c, true, nil); err != nil {
 		return nil, err
 	}
 
@@ -169,6 +167,28 @@ func newLightHouseFromConfig(ctx context.Context, l *slog.Logger, c *config.C, c
 	h.startQueryWorker()
 
 	return &h, nil
+}
+
+// lighthouseNebulaPort returns the port the node advertises with its local
+// addresses. When listen.uplinks is active, listen.port is ignored and the
+// primary uplink socket's local port is discovered instead.
+func lighthouseNebulaPort(c *config.C, pc udp.Conn, amLighthouse bool) (uint32, error) {
+	nebulaPort := uint32(c.GetInt("listen.port", 0))
+	if ups, _ := c.Get("listen.uplinks").([]any); len(ups) > 0 {
+		nebulaPort = 0
+	}
+	if amLighthouse && nebulaPort == 0 {
+		return 0, util.NewContextualError("lighthouse.am_lighthouse enabled on node but no port number is set in config", nil, nil)
+	}
+
+	if nebulaPort == 0 && pc != nil {
+		uPort, err := pc.LocalAddr()
+		if err != nil {
+			return 0, util.NewContextualError("Failed to get listening port", nil, err)
+		}
+		nebulaPort = uint32(uPort.Port())
+	}
+	return nebulaPort, nil
 }
 
 func (lh *LightHouse) GetStaticHostList() map[netip.Addr]struct{} {
@@ -939,8 +959,13 @@ func (lh *LightHouse) StartUpdateWorker() {
 
 	go func() {
 		defer clockSource.Stop()
+		nb := make([]byte, 12, 12)
+		out := make([]byte, mtu)
 
 		for {
+			// Replies arrive asynchronously; any newly observed address triggers
+			// an early round whose SendUpdate advertises it.
+			lh.sendWhoami(nb, out)
 			lh.SendUpdate()
 
 			select {
@@ -986,7 +1011,10 @@ func (lh *LightHouse) logLocalAddrsErr(err error) {
 	lh.l.Warn("Failed to collect local addresses to advertise", "error", err)
 }
 
-func (lh *LightHouse) SendUpdate() {
+// updateAddrs collects all addresses advertised in HostUpdateNotification:
+// configured advertise_addrs, discovered local interface addresses, and
+// globally routable addresses observed on secondary uplinks via HostWhoami.
+func (lh *LightHouse) updateAddrs() ([]*V4AddrPort, []*V6AddrPort) {
 	var v4 []*V4AddrPort
 	var v6 []*V6AddrPort
 
@@ -1012,6 +1040,11 @@ func (lh *LightHouse) SendUpdate() {
 			v6 = append(v6, netAddrToProtoV6AddrPort(e, uint16(lh.nebulaPort)))
 		}
 	}
+	return appendObserved(v4, v6, lh.observed.list(time.Now(), lh.observedTTL()), lal, lh.myVpnNetworksTable)
+}
+
+func (lh *LightHouse) SendUpdate() {
+	v4, v6 := lh.updateAddrs()
 
 	nb := make([]byte, 12, 12)
 	out := make([]byte, mtu)
@@ -1156,21 +1189,24 @@ func (lhh *LightHouseHandler) resetMeta() *NebulaMeta {
 	details.OldRelayVpnAddrs = details.OldRelayVpnAddrs[:0]
 	details.OldVpnAddr = 0
 	details.VpnAddr = nil
+	details.ObservedV4 = nil
+	details.ObservedV6 = nil
 	lhh.meta.Details = details
 
 	return lhh.meta
 }
 
-func (lhh *LightHouseHandler) HandleRequest(rAddr netip.AddrPort, fromVpnAddrs []netip.Addr, p []byte, w EncWriter) {
+// parseMeta unmarshals a lighthouse packet into the handler's reused message,
+// logging and returning nil on malformed input or missing details.
+func (lhh *LightHouseHandler) parseMeta(rAddr netip.AddrPort, fromVpnAddrs []netip.Addr, p []byte) *NebulaMeta {
 	n := lhh.resetMeta()
-	err := n.Unmarshal(p)
-	if err != nil {
+	if err := n.Unmarshal(p); err != nil {
 		lhh.l.Error("Failed to unmarshal lighthouse packet",
 			"error", err,
 			"vpnAddrs", fromVpnAddrs,
 			"udpAddr", rAddr,
 		)
-		return
+		return nil
 	}
 
 	if n.Details == nil {
@@ -1178,6 +1214,25 @@ func (lhh *LightHouseHandler) HandleRequest(rAddr netip.AddrPort, fromVpnAddrs [
 			"vpnAddrs", fromVpnAddrs,
 			"udpAddr", rAddr,
 		)
+		return nil
+	}
+	return n
+}
+
+func (lhh *LightHouseHandler) HandleRequest(rAddr netip.AddrPort, fromVpnAddrs []netip.Addr, p []byte, w EncWriter) {
+	lhh.handleRequest(rAddr, 0, false, fromVpnAddrs, p, w)
+}
+
+// HandleRequestVia processes an incoming lighthouse message with full sender
+// metadata so relayed HostWhoami / HostWhoamiReply packets are dropped before
+// observing a relay's underlay address as the peer's own.
+func (lhh *LightHouseHandler) HandleRequestVia(via ViaSender, fromVpnAddrs []netip.Addr, p []byte, w EncWriter) {
+	lhh.handleRequest(via.UdpAddr, via.Uplink, via.IsRelayed, fromVpnAddrs, p, w)
+}
+
+func (lhh *LightHouseHandler) handleRequest(rAddr netip.AddrPort, uplink uint8, relayed bool, fromVpnAddrs []netip.Addr, p []byte, w EncWriter) {
+	n := lhh.parseMeta(rAddr, fromVpnAddrs, p)
+	if n == nil {
 		return
 	}
 
@@ -1199,6 +1254,24 @@ func (lhh *LightHouseHandler) HandleRequest(rAddr netip.AddrPort, fromVpnAddrs [
 
 	case NebulaMeta_HostUpdateNotificationAck:
 		// noop
+
+	case NebulaMeta_HostWhoami:
+		if relayed {
+			if lhh.l.Enabled(context.Background(), slog.LevelDebug) {
+				lhh.l.Debug("Ignoring relayed HostWhoami", "vpnAddrs", fromVpnAddrs)
+			}
+			return
+		}
+		lhh.handleHostWhoami(rAddr, uplink, fromVpnAddrs, w)
+
+	case NebulaMeta_HostWhoamiReply:
+		if relayed {
+			if lhh.l.Enabled(context.Background(), slog.LevelDebug) {
+				lhh.l.Debug("Ignoring relayed HostWhoamiReply", "vpnAddrs", fromVpnAddrs)
+			}
+			return
+		}
+		lhh.handleHostWhoamiReply(n, fromVpnAddrs, uplink, time.Now())
 	}
 }
 

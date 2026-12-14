@@ -2,6 +2,7 @@ package nebula
 
 import (
 	"encoding/binary"
+	"fmt"
 	"net/netip"
 	"slices"
 	"time"
@@ -41,8 +42,10 @@ const (
 type probeLeg struct {
 	// relay is the relay this leg traverses. An invalid address means the direct remote.
 	relay netip.Addr
-	rtt   time.Duration
-	got   bool
+	// uplink is the listen.uplinks socket a direct leg leaves from; relay legs ignore it.
+	uplink uint8
+	rtt    time.Duration
+	got    bool
 }
 
 // pathProbeState tracks an in-flight probe round for one peer.
@@ -82,6 +85,17 @@ func (i *HostInfo) pinRelay(addr netip.Addr) {
 	i.pinnedRelay.Store(&addr)
 }
 
+// moveToUplink points the direct remote at another uplink while preserving its
+// address. CompareAndSwap ensures a concurrent roam is never overwritten with
+// a stale address. Returns the previous uplink and true if moved.
+func (i *HostInfo) moveToUplink(up uint8) (uint8, bool) {
+	cur := i.remote.Load()
+	if cur == nil || !cur.addr.IsValid() || cur.uplink == up {
+		return 0, false
+	}
+	return cur.uplink, i.remote.CompareAndSwap(cur, &remoteVia{addr: cur.addr, uplink: up})
+}
+
 // emergencyProbeCanStart reports whether a silent tunnel may trigger an immediate
 // failover probe without stamping lastEmergencyProbeAt yet.
 func (i *HostInfo) emergencyProbeCanStart(now time.Time, cooldown time.Duration) bool {
@@ -109,11 +123,12 @@ func (i *HostInfo) emergencyProbeDue(now time.Time, cooldown time.Duration) bool
 }
 
 // hasAlternatePath reports whether a peer has at least two candidate paths
-// (direct plus relay, or multiple relays) worth running an emergency probe over.
-func hasAlternatePath(hostinfo *HostInfo, relays []netip.Addr) bool {
+// (multiple direct uplinks, direct plus relay, or multiple relays) worth
+// running an emergency failover probe over.
+func hasAlternatePath(hostinfo *HostInfo, uplinks int, relays []netip.Addr) bool {
 	paths := len(relays)
 	if hostinfo.GetRemote().IsValid() {
-		paths++
+		paths += max(uplinks, 1)
 	}
 	return paths >= 2
 }
@@ -133,16 +148,20 @@ func (i *HostInfo) probeDue(now time.Time, interval time.Duration) bool {
 	return true
 }
 
-// startPathProbe opens a round over the direct remote and the supplied relays,
-// returning a copy of the legs to transmit. Returns nil only when no path exists.
+// startPathProbe opens a round over every direct uplink (at least 1) and the
+// supplied relays, returning a copy of the legs to transmit. Returns nil only
+// when no path exists.
 //
 // Single-path peers are still probed in measureOnly mode so RTT and loss metrics
 // are collected consistently for every active tunnel without altering routing.
-func (i *HostInfo) startPathProbe(round uint64, now time.Time, relays []netip.Addr) []probeLeg {
-	legs := make([]probeLeg, 0, len(relays)+1)
+func (i *HostInfo) startPathProbe(round uint64, now time.Time, relays []netip.Addr, uplinks int) []probeLeg {
+	uplinks = max(uplinks, 1)
+	legs := make([]probeLeg, 0, len(relays)+uplinks)
 	if i.GetRemote().IsValid() {
-		// Direct remote is always leg 0 when present.
-		legs = append(legs, probeLeg{})
+		// Direct legs come first in uplink order.
+		for k := range uplinks {
+			legs = append(legs, probeLeg{uplink: uint8(k)})
+		}
 	}
 	for _, r := range relays {
 		legs = append(legs, probeLeg{relay: r})
@@ -258,21 +277,28 @@ func carryPathPreference(prev, next *HostInfo) {
 	next.adoptPathStats(prev.copyPathStats())
 }
 
-// carries reports whether the named relay (or direct path when invalid) was
-// included in this round.
-func (p *pathProbeState) carries(relay netip.Addr) bool {
+// carries reports whether path k was included in this round.
+func (p *pathProbeState) carries(k pathKey) bool {
 	for _, l := range p.legs {
-		if l.relay == relay {
+		if l.matches(k) {
 			return true
 		}
 	}
 	return false
 }
 
-// leg returns the answered measurement for relay (or direct when invalid).
-func (p *pathProbeState) leg(relay netip.Addr) (probeLeg, bool) {
+// matches reports whether this leg represents path k.
+func (l probeLeg) matches(k pathKey) bool {
+	if l.relay != k.relay {
+		return false
+	}
+	return k.relay.IsValid() || l.uplink == k.uplink
+}
+
+// leg returns the answered measurement for path k.
+func (p *pathProbeState) leg(k pathKey) (probeLeg, bool) {
 	for _, l := range p.legs {
-		if l.relay == relay {
+		if l.matches(k) {
 			if !l.got {
 				return probeLeg{}, false
 			}
@@ -283,13 +309,18 @@ func (p *pathProbeState) leg(relay netip.Addr) (probeLeg, bool) {
 }
 
 // describe formats all legs in the round for diagnostic logging.
+// When multiple direct uplinks are measured, each is labeled direct@<uplink>.
 func (p *pathProbeState) describe() string {
+	perUplink := p.directLegs() > 1
 	s := ""
 	for _, l := range p.legs {
 		if s != "" {
 			s += " "
 		}
 		name := "direct"
+		if perUplink {
+			name = fmt.Sprintf("direct@%d", l.uplink)
+		}
 		if l.relay.IsValid() {
 			name = "relay " + l.relay.String()
 		}
@@ -300,6 +331,17 @@ func (p *pathProbeState) describe() string {
 		s += name + "=" + l.rtt.Round(time.Millisecond/10).String()
 	}
 	return s
+}
+
+// directLegs counts the direct legs in the round (one per uplink).
+func (p *pathProbeState) directLegs() int {
+	n := 0
+	for _, l := range p.legs {
+		if !l.relay.IsValid() {
+			n++
+		}
+	}
+	return n
 }
 
 // chooseLeg selects the winning path from answered legs in a probe round.

@@ -583,6 +583,9 @@ func (tw *testEncWriter) GetHostInfo(vpnIp netip.Addr) *HostInfo {
 	return nil
 }
 
+func (tw *testEncWriter) SendMessageToRemote(_ header.MessageType, _ header.MessageSubType, _ *HostInfo, _ netip.AddrPort, _ uint8, _, _, _ []byte) {
+}
+
 func (tw *testEncWriter) GetCertState() *CertState {
 	return &CertState{initiatingVersion: tw.protocolVersion}
 }

@@ -1,12 +1,14 @@
 package nebula
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha512"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"slices"
 	"sync"
@@ -158,18 +160,36 @@ func (hm *HandshakeManager) sendOutboundTo(hh *HandshakeHostInfo, send func([]by
 	return hm.sendFragmented(now, later, send, hh.repairOwner())
 }
 
-// sendOutboundBroadcast sends hh's outbound message to all known remotes (reporting each result
-// to onRemote) and starts relays for vpnIp.
+// sendOutboundBroadcast sends hh's outbound message to all known remotes across
+// every configured uplink socket (reporting each remote result to onRemote) and
+// starts relays for vpnIp.
 func (hm *HandshakeManager) sendOutboundBroadcast(hh *HandshakeHostInfo, vpnIp netip.Addr, onRemote func(addr netip.AddrPort, err error)) error {
 	now, later, err := hh.outbound.packets()
 	if err != nil {
 		return err
 	}
+	conns := hm.conns()
 	hh.hostinfo.remotes.ForEach(hm.mainHostMap.GetPreferredRanges(), func(addr netip.AddrPort, _ bool) {
-		err := hm.sendFragmented(now, later, func(p []byte) error {
-			return hm.outside.WriteTo(p, addr)
-		}, hh.repairOwner())
-		onRemote(addr, err)
+		var ok bool
+		var lastErr error
+		for i, c := range conns {
+			err := hm.sendFragmented(now, later, func(p []byte) error {
+				return c.WriteTo(p, addr)
+			}, hh.repairOwner())
+			if err == nil {
+				ok = true
+				continue
+			}
+			lastErr = err
+			if len(conns) > 1 && hm.l.Enabled(context.Background(), slog.LevelDebug) {
+				hm.l.Debug("Failed to send handshake message from uplink", "udpAddr", addr, "uplink", i, "error", err)
+			}
+		}
+		if ok {
+			onRemote(addr, nil)
+		} else {
+			onRemote(addr, lastErr)
+		}
 	})
 	hm.f.relayManager.StartRelays(hm.f, vpnIp, hh, now, later)
 	return nil
@@ -866,8 +886,11 @@ func (hm *HandshakeManager) handleCookie(via ViaSender, packet []byte, h *header
 func (hm *HandshakeManager) sendTo(via ViaSender) (func([]byte) error, error) {
 	f := hm.f
 	if !via.IsRelayed {
+		// Reply from the uplink socket the request arrived on so the peer's
+		// NAT (which only tracks that source address/port) admits the reply.
+		conn := f.replyConn(via.Uplink)
 		return func(p []byte) error {
-			return f.outside.WriteTo(p, via.UdpAddr)
+			return conn.WriteTo(p, via.UdpAddr)
 		}, nil
 	}
 	if via.relay == nil {

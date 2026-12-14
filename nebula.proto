@@ -32,6 +32,11 @@ message NebulaMetaDetails {
   repeated V4AddrPort V4AddrPorts = 2;
   repeated V6AddrPort V6AddrPorts = 4;
   uint32 counter = 3;
+
+  // Observed is the underlay address a lighthouse saw a HostWhoami come
+  // from. Only HostWhoamiReply carries it.
+  V4AddrPort ObservedV4 = 8;
+  V6AddrPort ObservedV6 = 9;
 }
 
 message Addr {

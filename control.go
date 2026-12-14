@@ -71,6 +71,7 @@ type ControlHostInfo struct {
 	Cert                   cert.Certificate `json:"cert"`
 	MessageCounter         uint64           `json:"messageCounter"`
 	CurrentRemote          netip.AddrPort   `json:"currentRemote"`
+	CurrentUplink          uint8            `json:"currentUplink"` // listen.uplinks socket CurrentRemote is reached through, 0 when unset
 	CurrentRelaysToMe      []netip.Addr     `json:"currentRelaysToMe"`
 	CurrentRelaysThroughMe []netip.Addr     `json:"currentRelaysThroughMe"`
 	// PinnedRelay is the relay selected by timers.path_probe_interval, or invalid
@@ -82,7 +83,8 @@ type ControlHostInfo struct {
 
 // ControlPathStat summarizes rolling path-probe measurements for one candidate path.
 type ControlPathStat struct {
-	Via     netip.Addr `json:"via"` // invalid means the direct path
+	Via     netip.Addr `json:"via"`    // invalid means the direct path
+	Uplink  uint8      `json:"uplink"` // uplink of a direct path; 0 for a relay
 	Current bool       `json:"current"`
 	RttMs   float64    `json:"rttMs"`
 	HaveRtt bool       `json:"haveRtt"`
@@ -322,6 +324,34 @@ func (c *Control) GetHostInfoByVpnAddr(vpnAddr netip.Addr, pending bool) *Contro
 	return &ch
 }
 
+// ControlUplink describes one open socket from listen.uplinks.
+type ControlUplink struct {
+	Index    int
+	Name     string
+	Local    netip.AddrPort
+	Mark     int
+	Observed []netip.AddrPort
+}
+
+// ListUplinks returns the configured uplink sockets in config order, or nil
+// when listen.uplinks is unset.
+func (c *Control) ListUplinks() []ControlUplink {
+	if len(c.f.uplinks) == 0 {
+		return nil
+	}
+	out := make([]ControlUplink, 0, len(c.f.uplinks))
+	now := time.Now()
+	for i, u := range c.f.uplinks {
+		local, _ := u.Conn.LocalAddr()
+		var obs []netip.AddrPort
+		if c.f.lightHouse != nil {
+			obs = c.f.lightHouse.ObservedAddrs(uint8(i), now)
+		}
+		out = append(out, ControlUplink{Index: i, Name: u.Name, Local: local, Mark: u.Mark, Observed: obs})
+	}
+	return out
+}
+
 // SetRemoteForTunnel forces a tunnel to use a specific remote
 // Caller should take care to Unmap() any 4in6 addresses prior to calling.
 func (c *Control) SetRemoteForTunnel(vpnIp netip.Addr, addr netip.AddrPort) *ControlHostInfo {
@@ -330,7 +360,8 @@ func (c *Control) SetRemoteForTunnel(vpnIp netip.Addr, addr netip.AddrPort) *Con
 		return nil
 	}
 
-	hostInfo.SetRemote(addr)
+	_, up := hostInfo.GetRemoteVia()
+	hostInfo.SetRemoteVia(addr, up)
 	ch := copyHostInfo(hostInfo, c.f.hostMap.GetPreferredRanges())
 	return &ch
 }
@@ -416,6 +447,7 @@ func (c *Control) Device() overlay.Device {
 }
 
 func copyHostInfo(h *HostInfo, preferredRanges []netip.Prefix) ControlHostInfo {
+	remote, uplink := h.GetRemoteVia()
 	chi := ControlHostInfo{
 		VpnAddrs:               make([]netip.Addr, len(h.vpnAddrs)),
 		LocalIndex:             h.localIndexId,
@@ -423,7 +455,8 @@ func copyHostInfo(h *HostInfo, preferredRanges []netip.Prefix) ControlHostInfo {
 		RemoteAddrs:            h.remotes.CopyAddrs(preferredRanges),
 		CurrentRelaysToMe:      h.relayState.CopyRelayIps(),
 		CurrentRelaysThroughMe: h.relayState.CopyRelayForIps(),
-		CurrentRemote:          h.GetRemote(),
+		CurrentRemote:          remote,
+		CurrentUplink:          uplink,
 		PinnedRelay:            h.PinnedRelay(),
 		Paths:                  controlPathStats(h, time.Now()),
 	}
@@ -457,6 +490,7 @@ func controlPathStats(h *HostInfo, now time.Time) []ControlPathStat {
 	for _, sn := range snaps {
 		out = append(out, ControlPathStat{
 			Via:     sn.key.relay,
+			Uplink:  sn.key.uplink,
 			Current: haveCur && sn.key == cur,
 			RttMs:   roundTenth(float64(sn.typical) / float64(time.Millisecond)),
 			HaveRtt: sn.haveTypical,
