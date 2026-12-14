@@ -25,10 +25,13 @@ const (
 	DefaultHandshakeTryInterval   = time.Millisecond * 100
 	DefaultHandshakeRetries       = 10
 	DefaultHandshakeTriggerBuffer = 64
+	// DefaultHandshakeCachedPackets is the default ceiling for unsent packets
+	// buffered per pending handshake.
+	DefaultHandshakeCachedPackets = 100
 
 	// maxCachedPackets is how many unsent packets we'll buffer per pending
-	// handshake before dropping further ones.
-	maxCachedPackets = 100
+	// handshake before dropping further ones when no override is configured.
+	maxCachedPackets = DefaultHandshakeCachedPackets
 
 	// HandshakePacket map keys, for the two messages stored on a responder's hostinfo. They are used to detect a
 	// repeated first message and to resend the same reply to it:
@@ -44,6 +47,7 @@ var (
 		tryInterval:   DefaultHandshakeTryInterval,
 		retries:       DefaultHandshakeRetries,
 		triggerBuffer: DefaultHandshakeTriggerBuffer,
+		cachedPackets: DefaultHandshakeCachedPackets,
 		fragment:      fragmentConfig{repairDelay: DefaultHandshakeTryInterval / repairDelayDivisor},
 	}
 )
@@ -52,6 +56,7 @@ type HandshakeConfig struct {
 	tryInterval   time.Duration
 	retries       int64
 	triggerBuffer int
+	cachedPackets int
 	fragment      fragmentConfig
 
 	messageMetrics *MessageMetrics
@@ -115,6 +120,7 @@ type HandshakeHostInfo struct {
 	counter                   int64            // Number of times the current outbound message has been tried
 	lastRemotes               []netip.AddrPort // Remotes sent to during the previous broadcast attempt
 	lastRelays                []netip.Addr     // Relays attempted during the previous broadcast attempt
+	maxPacketStore            int              // Ceiling for packetStore, from handshakes.cached_packets
 	packetStore               []*cachedPacket  // Packets buffered until the handshake completes
 
 	hostinfo *HostInfo
@@ -145,7 +151,11 @@ func (hh *HandshakeHostInfo) phase() handshakePhase {
 }
 
 func (hh *HandshakeHostInfo) cachePacket(l *slog.Logger, t header.MessageType, st header.MessageSubType, packet []byte, f packetCallback, m *cachedPacketMetrics) {
-	if len(hh.packetStore) < maxCachedPackets {
+	limit := hh.maxPacketStore
+	if limit <= 0 {
+		limit = maxCachedPackets
+	}
+	if len(hh.packetStore) < limit {
 		tempPacket := make([]byte, len(packet))
 		copy(tempPacket, packet)
 
@@ -661,9 +671,10 @@ func (hm *HandshakeManager) StartHandshake(vpnAddr netip.Addr, cacheCb func(*Han
 
 	hm.attempts++
 	hh := &HandshakeHostInfo{
-		hostinfo:  hostinfo,
-		startTime: time.Now(),
-		attempt:   hm.attempts,
+		hostinfo:       hostinfo,
+		startTime:      time.Now(),
+		attempt:        hm.attempts,
+		maxPacketStore: hm.config.cachedPackets,
 	}
 	hm.vpnIps[vpnAddr] = hh
 	hm.metricInitiated.Inc(1)

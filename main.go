@@ -277,6 +277,7 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		tryInterval:    tryInterval,
 		retries:        int64(c.GetInt("handshakes.retries", DefaultHandshakeRetries)),
 		triggerBuffer:  c.GetInt("handshakes.trigger_buffer", DefaultHandshakeTriggerBuffer),
+		cachedPackets:  c.GetInt("handshakes.cached_packets", DefaultHandshakeCachedPackets),
 		fragment:       fragmentCfg,
 		messageMetrics: messageMetrics,
 	}
