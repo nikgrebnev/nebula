@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Separate terminal and forwarding relay address maps in `RelayState` so mutual relay hosts do not collide or drop forwarded traffic when a peer appears in both roles on the same `HostInfo`.
+- Pending handshakes now refresh their cached `RemoteList` from the lighthouse on each broadcast retry so a concurrent tunnel close (`DeleteVpnAddrs`) no longer leaves an in-flight handshake retrying against an orphaned empty remote list.
 
 ### Removed
 

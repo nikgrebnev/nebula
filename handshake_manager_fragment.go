@@ -165,7 +165,7 @@ func (hm *HandshakeManager) sendOutboundBroadcast(hh *HandshakeHostInfo, vpnIp n
 	if err != nil {
 		return err
 	}
-	hh.hostinfo.remotes.ForEach(hm.mainHostMap.GetPreferredRanges(), func(addr netip.AddrPort, _ bool) {
+	hh.hostinfo.GetRemotes().ForEach(hm.mainHostMap.GetPreferredRanges(), func(addr netip.AddrPort, _ bool) {
 		err := hm.sendFragmented(now, later, func(p []byte) error {
 			return hm.outside.WriteTo(p, addr)
 		}, hh.repairOwner())

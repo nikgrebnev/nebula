@@ -926,9 +926,9 @@ func TestLighthouse_PunchNotificationDoesNotCloseLockCycle(t *testing.T) {
 			vpnAddrs:        []netip.Addr{inbound},
 			localIndexId:    idx,
 			remoteIndexId:   idx,
-			remotes:         lh.QueryCache([]netip.Addr{inbound}),
 			HandshakePacket: map[uint8][]byte{handshakePacketStage0: {byte(idx)}},
 		}
+		hi.SetRemotes(lh.QueryCache([]netip.Addr{inbound}))
 		if _, err := hm.CheckAndComplete(hi, f); err == nil {
 			mainHM.DeleteHostInfo(hi)
 		}

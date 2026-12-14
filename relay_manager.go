@@ -274,7 +274,7 @@ func (rm *relayManager) StartRelays(f *Interface, vpnIp netip.Addr, hh *Handshak
 	hostinfo := hh.hostinfo
 	var relays []netip.Addr
 	if rm.GetUseRelays() {
-		relays = rm.addMapRelays(f, vpnIp, hostinfo.remotes.CopyRelays(), hh.counter, time.Now())
+		relays = rm.addMapRelays(f, vpnIp, hostinfo.GetRemotes().CopyRelays(), hh.counter, time.Now())
 	}
 	rm.startChains(f, vpnIp, hh, relays, now, later)
 	if len(relays) == 0 {

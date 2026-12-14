@@ -31,9 +31,10 @@ func TestStartRelaysLogDedupe(t *testing.T) {
 		hostinfo := &HostInfo{
 			vpnAddrs:     []netip.Addr{vpnIp},
 			localIndexId: 1,
-			remotes:      NewRemoteList([]netip.Addr{vpnIp}, nil),
 		}
-		hostinfo.remotes.relays = []netip.Addr{vpnIp}
+		rl := NewRemoteList([]netip.Addr{vpnIp}, nil)
+		rl.relays = []netip.Addr{vpnIp}
+		hostinfo.SetRemotes(rl)
 		return &HandshakeHostInfo{hostinfo: hostinfo}
 	}
 
@@ -82,7 +83,7 @@ func TestStartRelaysLogDedupe(t *testing.T) {
 		buf.Reset()
 
 		// The lighthouse handed us a new set this round.
-		hh.hostinfo.remotes.relays = []netip.Addr{vpnIp, otherRelay}
+		hh.hostinfo.GetRemotes().relays = []netip.Addr{vpnIp, otherRelay}
 
 		rm.StartRelays(f, vpnIp, hh, nil, nil)
 		assert.Equal(t, []netip.Addr{vpnIp, otherRelay}, hh.lastRelays)
@@ -126,9 +127,9 @@ func TestHandleCreateRelayRequestRejectsSpoofedFrom(t *testing.T) {
 	target := &HostInfo{
 		vpnAddrs:     []netip.Addr{targetAddr},
 		localIndexId: 2,
-		remotes:      NewRemoteList([]netip.Addr{targetAddr}, nil),
 		relayState:   newRelayState(),
 	}
+	target.SetRemotes(NewRemoteList([]netip.Addr{targetAddr}, nil))
 	target.SetRemote(netip.MustParseAddrPort("192.0.2.2:4242"))
 	hm.unlockedAddHostInfo(mallory, f)
 	hm.unlockedAddHostInfo(target, f)
