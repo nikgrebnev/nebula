@@ -155,6 +155,64 @@ func (f *Interface) sendInsideEncrypt(hostinfo *HostInfo, ci *ConnectionState, s
 // kernel-supplied superpacket bytes never get written into a separate
 // scratch arena: SegmentSuperpacket builds each segment's plaintext in
 // segScratch[:segLen] in turn, and we encrypt directly into a fresh SendBatch slot.
+// resolveRelay picks the relay to send this peer's traffic through.
+// want names a specific relay; the zero value means any usable relay.
+// Unresolvable relay entries are removed from hostinfo.relayState.
+func (f *Interface) resolveRelay(hostinfo *HostInfo, want netip.Addr) (*HostInfo, *Relay) {
+	if want.IsValid() {
+		if !hostinfo.relayState.hasRelay(want) {
+			return nil, nil
+		}
+		relayHostInfo, relay, err := f.hostMap.QueryVpnAddrsRelayFor(hostinfo.vpnAddrs, want)
+		if err != nil {
+			hostinfo.relayState.DeleteRelay(want)
+			hostinfo.logger(f.l).Info("Failed to find a HostInfo for relay",
+				"relay", want,
+				"error", err,
+			)
+			return nil, nil
+		}
+		return relayHostInfo, relay
+	}
+
+	for _, relayIP := range hostinfo.relayState.CopyRelayIps() {
+		relayHostInfo, relay, err := f.hostMap.QueryVpnAddrsRelayFor(hostinfo.vpnAddrs, relayIP)
+		if err != nil {
+			hostinfo.relayState.DeleteRelay(relayIP)
+			hostinfo.logger(f.l).Info("Failed to find a HostInfo for relay",
+				"relay", relayIP,
+				"error", err,
+			)
+			continue
+		}
+		return relayHostInfo, relay
+	}
+	return nil, nil
+}
+
+// relayForSending decides whether this peer's traffic should be relayed and
+// through which relay. An active path-probe pin overrides a direct remote;
+// if the pinned relay disappears, the pin is cleared and sending falls back
+// to direct or any remaining relay so the peer is never stranded.
+func (f *Interface) relayForSending(hostinfo *HostInfo) (*HostInfo, *Relay) {
+	pin := hostinfo.PinnedRelay()
+	if !pin.IsValid() && hostinfo.GetRemote().IsValid() {
+		return nil, nil
+	}
+
+	if pin.IsValid() {
+		if relayHostInfo, relay := f.resolveRelay(hostinfo, pin); relayHostInfo != nil {
+			return relayHostInfo, relay
+		}
+		hostinfo.pinRelay(netip.Addr{})
+		if hostinfo.GetRemote().IsValid() {
+			return nil, nil
+		}
+	}
+
+	return f.resolveRelay(hostinfo, netip.Addr{})
+}
+
 func (f *Interface) sendInsideMessage(hostinfo *HostInfo, pkt tio.Packet, nb []byte, sendBatch *batch.SendBatch) {
 	ci := hostinfo.ConnectionState
 	if ci.eKey == nil {
@@ -176,29 +234,14 @@ func (f *Interface) sendInsideMessage(hostinfo *HostInfo, pkt tio.Packet, nb []b
 	}
 
 	remote := hostinfo.GetRemote()
-	if !remote.IsValid() { //the relay path
-		//first, find our relay hostinfo:
-		var relayHostInfo *HostInfo
-		var relay *Relay
-		var err error
-		for _, relayIP := range hostinfo.relayState.CopyRelayIps() {
-			relayHostInfo, relay, err = f.hostMap.QueryVpnAddrsRelayFor(hostinfo.vpnAddrs, relayIP)
-			if err != nil {
-				hostinfo.relayState.DeleteRelay(relayIP)
-				hostinfo.logger(f.l).Info("sendNoMetrics failed to find HostInfo",
-					"relay", relayIP,
-					"error", err,
-				)
-				continue
-			}
-			break
-		}
-		if relayHostInfo == nil || relay == nil {
-			//failure already logged
-			return
-		}
+	relayHostInfo, relay := f.relayForSending(hostinfo)
+	if relayHostInfo == nil && !remote.IsValid() {
+		// No direct remote and no usable relay.
+		return
+	}
 
-		err = tio.SegmentSuperpacket(pkt, func(seg []byte) error {
+	if relayHostInfo != nil { //the relay path
+		err := tio.SegmentSuperpacket(pkt, func(seg []byte) error {
 			//relay header + header + plaintext + AEAD tag + relay tag
 			scratch := sendBatch.Reserve(len(seg) + header.MaxOverhead)
 
@@ -525,10 +568,19 @@ func (f *Interface) SendVia(via *HostInfo, relay *Relay, ad, nb, out []byte, noc
 }
 
 func (f *Interface) sendNoMetrics(t header.MessageType, st header.MessageSubType, ci *ConnectionState, hostinfo *HostInfo, remote netip.AddrPort, p, nb, out []byte, q int) {
+	f.sendNoMetricsVia(t, st, ci, hostinfo, remote, hostinfo.PinnedRelay(), p, nb, out, q)
+}
+
+// sendNoMetricsVia sends a control/test packet using either an explicit direct
+// remote, a forced relay (for path probing or an active pin), or the default path.
+func (f *Interface) sendNoMetricsVia(t header.MessageType, st header.MessageSubType, ci *ConnectionState, hostinfo *HostInfo, remote netip.AddrPort, forceRelay netip.Addr, p, nb, out []byte, q int) {
 	if ci.eKey == nil {
 		return
 	}
-	useRelay := !remote.IsValid() && !hostinfo.GetRemote().IsValid()
+	if forceRelay.IsValid() && !hostinfo.relayState.hasRelay(forceRelay) {
+		forceRelay = netip.Addr{}
+	}
+	useRelay := !remote.IsValid() && (!hostinfo.GetRemote().IsValid() || forceRelay.IsValid())
 
 	// The encrypt appends to out in place and a relayed packet is then wrapped in place,
 	// so out has to fit the whole packet up front or the encrypt reallocates out from under SendVia.
@@ -602,7 +654,7 @@ func (f *Interface) sendNoMetrics(t header.MessageType, st header.MessageSubType
 				)
 			}
 		}
-	} else if hr := hostinfo.GetRemote(); hr.IsValid() {
+	} else if hr := hostinfo.GetRemote(); hr.IsValid() && !forceRelay.IsValid() {
 		err = f.writers[q].WriteTo(out, hr)
 		if err != nil {
 			if l, ok := logging.RateLimited(f.l, f.udpTxErrLimiter); ok {
@@ -614,18 +666,8 @@ func (f *Interface) sendNoMetrics(t header.MessageType, st header.MessageSubType
 		}
 	} else {
 		// Try to send via a relay
-		for _, relayIP := range hostinfo.relayState.CopyRelayIps() {
-			relayHostInfo, relay, err := f.hostMap.QueryVpnAddrsRelayFor(hostinfo.vpnAddrs, relayIP)
-			if err != nil {
-				hostinfo.relayState.DeleteRelay(relayIP)
-				hostinfo.logger(f.l).Info("sendNoMetrics failed to find HostInfo",
-					"relay", relayIP,
-					"error", err,
-				)
-				continue
-			}
+		if relayHostInfo, relay := f.resolveRelay(hostinfo, forceRelay); relayHostInfo != nil {
 			f.SendVia(relayHostInfo, relay, out, nb, fullOut[:header.Len+len(out)], true, q)
-			break
 		}
 	}
 }

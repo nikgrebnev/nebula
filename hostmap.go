@@ -285,6 +285,17 @@ type HostInfo struct {
 	// timers.rehandshake_interval to decide when to re-handshake for a better path.
 	pathCheckedAt time.Time
 
+	// pinnedRelay, when set, sends this peer's traffic through the named relay
+	// even when a direct remote exists. Managed by timers.path_probe_interval.
+	pinnedRelay atomic.Pointer[netip.Addr]
+
+	// probeMu guards the active probe round, timestamps, and rolling pathStats.
+	probeMu              sync.Mutex
+	probe                *pathProbeState
+	lastProbeAt          time.Time
+	lastEmergencyProbeAt time.Time
+	pathStats            map[pathKey]pathStat
+
 	// lastUsed tracks the last time ConnectionManager checked the tunnel and it was in use.
 	// This value will be behind against actual tunnel utilization in the hot path.
 	// This should only be used by the ConnectionManagers ticker routine.

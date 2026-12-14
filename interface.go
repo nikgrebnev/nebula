@@ -668,6 +668,7 @@ func (f *Interface) statsEmitter() func() {
 	return func() {
 		f.firewall.EmitStats()
 		f.handshakeManager.EmitStats()
+		f.hostMap.emitPathStats()
 		udpStats()
 
 		certState := f.pki.getCertState()

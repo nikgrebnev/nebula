@@ -48,6 +48,16 @@ type connectionManager struct {
 	// route) can replace a slower or relayed one. Zero (default) disables it.
 	pathRecheckInterval atomic.Int64
 
+	// pathProbeInterval, when non-zero, actively probes every candidate path to
+	// each active peer (direct and relays) and pins traffic to the fastest one.
+	// Zero (default) disables path probing.
+	pathProbeInterval atomic.Int64
+	// pathProbeMargin is the minimum RTT advantage required before switching
+	// paths, preventing oscillation between near-equal routes.
+	pathProbeMargin atomic.Int64
+	// probeRound numbers rounds monotonically so late replies from earlier rounds are ignored.
+	probeRound atomic.Uint64
+
 	l *slog.Logger
 }
 
@@ -126,6 +136,26 @@ func (cm *connectionManager) reload(c *config.C, r *config.Reload, initial bool)
 			}
 		} else if !initial && r != nil {
 			r.Failed()
+		}
+	}
+
+	if initial || c.HasChanged("timers.path_probe_interval") || c.HasChanged("timers.path_probe_margin") {
+		oldInterval := time.Duration(cm.pathProbeInterval.Load())
+		newInterval := c.GetDuration("timers.path_probe_interval", 0)
+		newMargin := c.GetDuration("timers.path_probe_margin", 10*time.Millisecond)
+		cm.pathProbeInterval.Store(int64(newInterval))
+		cm.pathProbeMargin.Store(int64(newMargin))
+		if initial && newInterval > 0 {
+			cm.l.Info("Path probe configured",
+				"interval", newInterval,
+				"margin", newMargin,
+			)
+		} else if !initial {
+			cm.l.Info("Path probe interval has changed",
+				"oldDuration", oldInterval,
+				"newDuration", newInterval,
+				"margin", newMargin,
+			)
 		}
 	}
 
@@ -244,6 +274,16 @@ func (cm *connectionManager) doTrafficCheck(localIndex uint32, p, nb, out []byte
 
 	case sendTestPacket:
 		cm.intf.SendMessageToHostInfo(header.Test, header.TestRequest, hostinfo, p, nb, out)
+	}
+
+	// Only probe active primary tunnels (tryRehandshake, sendTestPacket);
+	// doNothing with a non-nil hostinfo is a dying secondary tunnel marked
+	// pendingDeletion, which must not be kept alive by probe replies.
+	switch decision {
+	case sendTestPacket, tryRehandshake:
+		if hostinfo != nil {
+			cm.maybePathProbe(hostinfo, nb, out, now, decision == sendTestPacket)
+		}
 	}
 
 	cm.resetRelayTrafficCheck(hostinfo)
@@ -535,6 +575,7 @@ func (cm *connectionManager) swapPrimary(current, primary *HostInfo) {
 	cm.hostMap.Lock()
 	// Make sure the primary is still the same after the write lock. This avoids a race with a rehandshake.
 	if cm.hostMap.Hosts[current.vpnAddrs[0]] == primary {
+		carryPathPreference(primary, current)
 		cm.hostMap.unlockedMakePrimary(current)
 	}
 	cm.hostMap.Unlock()
@@ -569,6 +610,229 @@ func (cm *connectionManager) isInvalidCertificate(now time.Time, hostinfo *HostI
 	} else {
 		//if we reach here, the cert is no longer valid, but we're configured to keep tunnels from now-invalid certs open
 		return false
+	}
+}
+
+// maybePathProbe judges a finished probe round, or opens a new round when due
+// (or immediately for emergency failover when an active tunnel goes silent and
+// an alternate path is available).
+func (cm *connectionManager) maybePathProbe(hostinfo *HostInfo, nb, out []byte, now time.Time, silent bool) {
+	interval := time.Duration(cm.pathProbeInterval.Load())
+	if interval <= 0 || hostinfo.ConnectionState == nil {
+		return
+	}
+
+	if cm.judgeInFlightProbe(hostinfo, now, silent) {
+		return
+	}
+
+	var relays []netip.Addr
+	if hostinfo.probeDue(now, interval) {
+		relays = cm.probeCandidates(hostinfo)
+	} else {
+		if !silent || !hostinfo.emergencyProbeCanStart(now, emergencyProbeCooldown) {
+			return
+		}
+		relays = cm.probeCandidates(hostinfo)
+		if !hasAlternatePath(hostinfo, relays) || !hostinfo.emergencyProbeDue(now, emergencyProbeCooldown) {
+			return
+		}
+	}
+
+	round := cm.probeRound.Add(1)
+	legs := hostinfo.startPathProbe(round, now, relays)
+	if len(legs) == 0 {
+		cm.l.Debug("Path probe skipped",
+			"vpnAddrs", hostinfo.vpnAddrs,
+			"reason", "no path",
+			"haveDirectRemote", hostinfo.GetRemote().IsValid(),
+			"relays", relays,
+		)
+		return
+	}
+	cm.l.Debug("Path probe sent",
+		"vpnAddrs", hostinfo.vpnAddrs,
+		"round", round,
+		"legs", len(legs),
+	)
+	for i, l := range legs {
+		payload := pathProbePayload(round, i)
+		remote, via := netip.AddrPort{}, l.relay
+		if !l.relay.IsValid() {
+			// Naming the direct remote explicitly bypasses any active relay pin.
+			remote, via = hostinfo.GetRemote(), netip.Addr{}
+		}
+		cm.intf.sendNoMetricsVia(header.Test, header.TestRequest, hostinfo.ConnectionState,
+			hostinfo, remote, via, payload, nb, out, 0)
+	}
+}
+
+func (cm *connectionManager) judgeInFlightProbe(hostinfo *HostInfo, now time.Time, silent bool) bool {
+	p := hostinfo.takePathProbe(now)
+	if p == nil && silent {
+		p = hostinfo.takeSilentPathProbe()
+	}
+	if p == nil {
+		return false
+	}
+	cm.judgePathProbe(hostinfo, p)
+	return true
+}
+
+// probeCandidates returns the established relays that can currently carry
+// traffic to hostinfo: relays already attached to the tunnel plus any locally
+// configured relays. Missing relays are requested so lost paths can recover.
+func (cm *connectionManager) probeCandidates(hostinfo *HostInfo) []netip.Addr {
+	var out []netip.Addr
+	seen := make(map[netip.Addr]struct{})
+
+	add := func(r netip.Addr) {
+		if !r.IsValid() || r == hostinfo.vpnAddrs[0] {
+			return
+		}
+		if _, ok := seen[r]; ok {
+			return
+		}
+		seen[r] = struct{}{}
+		if _, _, err := cm.intf.hostMap.QueryVpnAddrsRelayFor(hostinfo.vpnAddrs, r); err != nil {
+			cm.askForRelay(hostinfo, r)
+			return
+		}
+		hostinfo.relayState.InsertRelayTo(r)
+		out = append(out, r)
+	}
+
+	for _, r := range hostinfo.relayState.CopyRelayIps() {
+		add(r)
+	}
+	if cm.intf.lightHouse != nil {
+		for _, r := range cm.intf.lightHouse.GetRelaysForMe() {
+			add(r)
+		}
+	}
+	return out
+}
+
+// askForRelay requests or re-requests a relay for hostinfo through relay so
+// that a recovered relay can return to the probe candidate list.
+func (cm *connectionManager) askForRelay(hostinfo *HostInfo, relay netip.Addr) {
+	if cm.intf.relayManager == nil || !cm.intf.relayManager.GetUseRelays() {
+		return
+	}
+	relayHostInfo := cm.intf.hostMap.QueryVpnAddr(relay)
+	if relayHostInfo == nil || !relayHostInfo.GetRemote().IsValid() {
+		return
+	}
+	cm.l.Debug("Path probe is rebuilding a relay so the path can be measured again",
+		"vpnAddrs", hostinfo.vpnAddrs,
+		"relay", relay,
+	)
+	cm.intf.relayManager.requestRelay(cm.intf, hostinfo.logger(cm.l), slog.LevelDebug,
+		relayHostInfo, hostinfo.vpnAddrs[0])
+}
+
+// judgePathProbe records a completed round into rolling statistics and updates
+// the peer's relay pin when another responding path beats the current path by
+// more than pathProbeMargin (or when the current path stopped answering).
+func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeState) {
+	margin := time.Duration(cm.pathProbeMargin.Load())
+	pinned := hostinfo.PinnedRelay()
+
+	hostinfo.notePathRound(p)
+
+	if p.measureOnly {
+		if cm.l.Enabled(context.Background(), slog.LevelDebug) {
+			cm.l.Debug("Path probe measured the only path",
+				"vpnAddrs", hostinfo.vpnAddrs,
+				"paths", p.describe(),
+			)
+		}
+		return
+	}
+
+	// Only paths that answered in the current round are eligible to be selected,
+	// so historical medians can never resurrect a path that just went silent.
+	var best probeLeg
+	haveBest := false
+	for _, l := range p.legs {
+		if !l.got {
+			continue
+		}
+		typ, ok := hostinfo.pathTypical(l.key())
+		if !ok {
+			continue
+		}
+		cand := probeLeg{relay: l.relay, rtt: typ, got: true}
+		if !haveBest || cand.rtt < best.rtt {
+			best = cand
+			haveBest = true
+		}
+	}
+
+	if !haveBest {
+		cm.l.Info("Path probe got no replies",
+			"vpnAddrs", hostinfo.vpnAddrs,
+			"paths", p.describe(),
+		)
+		return
+	}
+
+	current, haveCurrent := p.leg(pinned)
+	if haveCurrent {
+		if typ, ok := hostinfo.pathTypical(pathKey{relay: pinned}); ok {
+			current.rtt = typ
+		}
+	}
+	if haveCurrent && best.rtt+margin >= current.rtt {
+		cm.l.Debug("Path probe kept the same path",
+			"vpnAddrs", hostinfo.vpnAddrs,
+			"paths", p.describe(),
+			"pinnedRelay", pinned,
+			"margin", margin,
+		)
+		return
+	}
+
+	want := best.relay
+	if want == pinned {
+		cm.l.Debug("Path probe kept the same path",
+			"vpnAddrs", hostinfo.vpnAddrs,
+			"paths", p.describe(),
+			"pinnedRelay", pinned,
+		)
+		return
+	}
+
+	reason := "faster by more than the margin"
+	if !haveCurrent {
+		switch {
+		case !pinned.IsValid():
+			reason = "no path was in use"
+		case p.carries(pinned):
+			reason = "path in use stopped answering"
+		default:
+			reason = "path in use is gone"
+		}
+	}
+
+	hostinfo.pinRelay(want)
+	if want.IsValid() {
+		cm.l.Info("Path probe pinned a faster relay",
+			"vpnAddrs", hostinfo.vpnAddrs,
+			"relay", want,
+			"wasPinned", pinned,
+			"reason", reason,
+			"paths", p.describe(),
+			"margin", margin,
+		)
+	} else {
+		cm.l.Info("Path probe released the pinned relay",
+			"vpnAddrs", hostinfo.vpnAddrs,
+			"wasPinned", pinned,
+			"reason", reason,
+			"paths", p.describe(),
+			"margin", margin,
+		)
 	}
 }
 
@@ -650,7 +914,9 @@ func (cm *connectionManager) tryRehandshake(hostinfo *HostInfo) {
 			)
 		default:
 			var from string
-			if r := hostinfo.remote.Load(); r != nil && r.IsValid() {
+			if pin := hostinfo.PinnedRelay(); pin.IsValid() && hostinfo.relayState.hasRelay(pin) {
+				from = "relay via " + pin.String()
+			} else if r := hostinfo.remote.Load(); r != nil && r.IsValid() {
 				from = "direct " + r.String()
 			} else if relays := hostinfo.relayState.CopyRelayIps(); len(relays) > 0 {
 				from = "relay via " + relays[0].String()

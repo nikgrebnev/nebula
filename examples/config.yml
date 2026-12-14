@@ -556,6 +556,14 @@ logging:
   # Only the peer with the lower VPN IP drives re-handshakes for a pair.
   # Unset (0) by default, preserving existing behavior. Reloadable.
   #rehandshake_interval: 30m
+  # How often to actively probe all candidate paths to each active peer (the
+  # direct remote and each established relay) and pin traffic to the fastest
+  # path based on a rolling median RTT. Unset (0) by default, preserving
+  # existing behavior. Reloadable.
+  #path_probe_interval: 60s
+  # Minimum RTT advantage a candidate path must hold over the current path
+  # before traffic switches onto it. Default 10ms. Reloadable.
+  #path_probe_margin: 10ms
 
 # Nebula security group configuration
 firewall:

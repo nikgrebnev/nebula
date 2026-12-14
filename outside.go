@@ -161,8 +161,9 @@ func (f *Interface) readOutsidePackets(via ViaSender, packet []byte, rxc *rxCont
 		switch h.Subtype {
 		case header.TestReply:
 			// Useful for the Roaming and connectionManager side-effects above. It also ends a handshake that is
-			// confirming on this tunnel.
+			// confirming on this tunnel, and records path-probe RTT replies when enabled.
 			f.handshakeManager.testReplyReceived(hostinfo)
+			hostinfo.notePathProbeReply(out, time.Now())
 		case header.TestRequest:
 			if header.MaxOverhead+len(out) > len(rxc.scratch) {
 				// A reply that cannot fit in scratch is dropped no matter the log level.

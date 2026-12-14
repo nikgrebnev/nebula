@@ -764,6 +764,7 @@ func (hm *HandshakeManager) CheckAndComplete(hostinfo *HostInfo, f *Interface) (
 	}
 
 	hostinfo.pathCheckedAt = time.Now()
+	carryPathPreference(existingHostInfo, hostinfo)
 	hm.mainHostMap.unlockedAddHostInfo(hostinfo, f)
 	hm.ecmpGateways.markUp(hostinfo.vpnAddrs...)
 	return existingHostInfo, nil
@@ -781,9 +782,12 @@ func describePath(via ViaSender) string {
 }
 
 // describeCarriedPath formats the path data traffic will actually take on hostinfo.
-// A valid direct remote takes precedence even if the handshake packet itself arrived
-// via a relay.
+// An active path-probe relay pin takes precedence over a direct remote, mirroring
+// relayForSending.
 func describeCarriedPath(hostinfo *HostInfo, via ViaSender) string {
+	if pin := hostinfo.PinnedRelay(); pin.IsValid() && hostinfo.relayState.hasRelay(pin) {
+		return "relay via " + pin.String()
+	}
 	if r := hostinfo.remote.Load(); r != nil && r.IsValid() {
 		return "direct " + r.String()
 	}
@@ -822,6 +826,9 @@ func (hm *HandshakeManager) Complete(hh *HandshakeHostInfo, f *Interface) {
 		hm.unlockedDeleteVpnAddrs(hostinfo)
 	} else {
 		hm.unlockedDeleteHostInfo(hostinfo)
+	}
+	if len(hostinfo.vpnAddrs) > 0 {
+		carryPathPreference(hm.mainHostMap.Hosts[hostinfo.vpnAddrs[0]], hostinfo)
 	}
 	hostinfo.pathCheckedAt = time.Now()
 	hm.mainHostMap.unlockedAddHostInfo(hostinfo, f)
