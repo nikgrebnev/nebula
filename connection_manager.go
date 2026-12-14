@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"hash/fnv"
 	"log/slog"
 	"net/netip"
 	"sync"
@@ -55,6 +56,10 @@ type connectionManager struct {
 	// pathProbeMargin is the minimum RTT advantage required before switching
 	// paths, preventing oscillation between near-equal routes.
 	pathProbeMargin atomic.Int64
+	// pathProbeSpread is the percentage behind the fastest path that still counts
+	// as equally good for stable per-pair relay distribution. Zero keeps strict
+	// fastest-path pinning.
+	pathProbeSpread atomic.Int64
 	// probeRound numbers rounds monotonically so late replies from earlier rounds are ignored.
 	probeRound atomic.Uint64
 
@@ -139,22 +144,31 @@ func (cm *connectionManager) reload(c *config.C, r *config.Reload, initial bool)
 		}
 	}
 
-	if initial || c.HasChanged("timers.path_probe_interval") || c.HasChanged("timers.path_probe_margin") {
+	if initial || c.HasChanged("timers.path_probe_interval") || c.HasChanged("timers.path_probe_margin") ||
+		c.HasChanged("timers.path_probe_spread") {
 		oldInterval := time.Duration(cm.pathProbeInterval.Load())
 		newInterval := c.GetDuration("timers.path_probe_interval", 0)
 		newMargin := c.GetDuration("timers.path_probe_margin", 10*time.Millisecond)
+		newSpread := c.GetInt("timers.path_probe_spread", 0)
+		if newSpread < 0 {
+			cm.l.Warn("timers.path_probe_spread cannot be negative, clamping to 0", "provided", newSpread)
+			newSpread = 0
+		}
 		cm.pathProbeInterval.Store(int64(newInterval))
 		cm.pathProbeMargin.Store(int64(newMargin))
+		cm.pathProbeSpread.Store(int64(newSpread))
 		if initial && newInterval > 0 {
 			cm.l.Info("Path probe configured",
 				"interval", newInterval,
 				"margin", newMargin,
+				"spread", newSpread,
 			)
 		} else if !initial {
 			cm.l.Info("Path probe interval has changed",
 				"oldDuration", oldInterval,
 				"newDuration", newInterval,
 				"margin", newMargin,
+				"spread", newSpread,
 			)
 		}
 	}
@@ -731,11 +745,31 @@ func (cm *connectionManager) askForRelay(hostinfo *HostInfo, relay netip.Addr) {
 		relayHostInfo, hostinfo.vpnAddrs[0])
 }
 
+// pairSeed produces a stable hash for the (local, peer) pair used to spread
+// equally good relays across different pairs. Seeding from both ends ensures
+// every host does not pick the same relay for a given target peer.
+func (cm *connectionManager) pairSeed(hostinfo *HostInfo) uint64 {
+	h := fnv.New64a()
+	if cm.intf != nil {
+		for _, a := range cm.intf.myVpnAddrs {
+			b := a.As16()
+			h.Write(b[:])
+		}
+	}
+	for _, a := range hostinfo.vpnAddrs {
+		b := a.As16()
+		h.Write(b[:])
+	}
+	return h.Sum64()
+}
+
 // judgePathProbe records a completed round into rolling statistics and updates
 // the peer's relay pin when another responding path beats the current path by
-// more than pathProbeMargin (or when the current path stopped answering).
+// more than pathProbeMargin, when a clean direct path recovers within the
+// anti-flap cap, or when the current path stopped answering.
 func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeState) {
 	margin := time.Duration(cm.pathProbeMargin.Load())
+	spread := int(cm.pathProbeSpread.Load())
 	pinned := hostinfo.PinnedRelay()
 
 	hostinfo.notePathRound(p)
@@ -752,8 +786,7 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 
 	// Only paths that answered in the current round are eligible to be selected,
 	// so historical medians can never resurrect a path that just went silent.
-	var best probeLeg
-	haveBest := false
+	var live []probeLeg
 	for _, l := range p.legs {
 		if !l.got {
 			continue
@@ -762,13 +795,12 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 		if !ok {
 			continue
 		}
-		cand := probeLeg{relay: l.relay, rtt: typ, got: true}
-		if !haveBest || cand.rtt < best.rtt {
-			best = cand
-			haveBest = true
-		}
+		live = append(live, probeLeg{relay: l.relay, rtt: typ, got: true})
 	}
 
+	// Within the configured spread, prefer direct paths and otherwise spread
+	// pairs deterministically across equivalent relays.
+	best, haveBest := chooseLeg(live, spread, cm.pairSeed(hostinfo))
 	if !haveBest {
 		cm.l.Info("Path probe got no replies",
 			"vpnAddrs", hostinfo.vpnAddrs,
@@ -783,7 +815,21 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 			current.rtt = typ
 		}
 	}
-	if haveCurrent && best.rtt+margin >= current.rtt {
+
+	// Returning from a pinned relay to a direct path does not require beating
+	// the relay by the full margin: direct avoids third-node relay load and
+	// extra hops. Capping allowed slowdown above the relay at min(spread%,
+	// margin/2) and requiring pathProbeRounds consecutive clean answers prevents
+	// flapping, while moving back onto a relay still requires the full margin.
+	spreadCap := current.rtt * time.Duration(spread) / 100
+	if margin/2 < spreadCap {
+		spreadCap = margin / 2
+	}
+	directReturn := haveCurrent && pinned.IsValid() && !best.relay.IsValid() &&
+		best.rtt <= current.rtt+spreadCap &&
+		hostinfo.pathCleanForReturn(best.key())
+
+	if !directReturn && haveCurrent && best.rtt+margin >= current.rtt {
 		cm.l.Debug("Path probe kept the same path",
 			"vpnAddrs", hostinfo.vpnAddrs,
 			"paths", p.describe(),
@@ -813,6 +859,8 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 		default:
 			reason = "path in use is gone"
 		}
+	} else if directReturn && best.rtt+margin >= current.rtt {
+		reason = "direct path recovered and matches or beats pinned relay"
 	}
 
 	hostinfo.pinRelay(want)

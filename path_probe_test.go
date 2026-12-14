@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/slackhq/nebula/cert"
+	"github.com/slackhq/nebula/config"
 	"github.com/slackhq/nebula/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -575,4 +576,76 @@ func Test_ConnectionManager_MeasureOnlyNeverPins(t *testing.T) {
 			assert.Equal(t, tc.lossy, st.lossRatio() > 0)
 		})
 	}
+}
+
+func Test_ConnectionManager_PathProbeSpreadReload(t *testing.T) {
+	l := test.NewLogger()
+	c := config.NewC(l)
+	require.NoError(t, c.LoadString("timers:\n  path_probe_interval: 30s\n  path_probe_spread: 15\n"))
+	cm, err := newConnectionManagerFromConfig(l, c, newHostMap(l), nil)
+	require.NoError(t, err)
+	assert.Equal(t, int64(15), cm.pathProbeSpread.Load())
+
+	// Changing only path_probe_spread must take effect on HUP reload.
+	require.NoError(t, c.ReloadConfigString("timers:\n  path_probe_interval: 30s\n  path_probe_spread: 25\n"))
+	assert.Equal(t, int64(25), cm.pathProbeSpread.Load())
+}
+
+func Test_ConnectionManager_JudgePathProbe_DirectReturnAntiFlap(t *testing.T) {
+	l := test.NewLogger()
+	cm := &connectionManager{l: l}
+	cm.pathProbeMargin.Store(int64(10 * time.Millisecond))
+	cm.pathProbeSpread.Store(15)
+
+	relay := netip.MustParseAddr("172.1.1.2")
+	round := func(directRTT, relayRTT time.Duration, directAnswered, relayAnswered bool) *pathProbeState {
+		return &pathProbeState{
+			round:   1,
+			started: time.Now(),
+			legs: []probeLeg{
+				{rtt: directRTT, got: directAnswered},
+				{relay: relay, rtt: relayRTT, got: relayAnswered},
+			},
+		}
+	}
+
+	t.Run("releases pinned relay after consecutive clean direct rounds within cap", func(t *testing.T) {
+		hi := probePeer(t, "172.1.1.9", "172.1.1.2")
+		hi.pinRelay(relay)
+
+		// Direct matches relay (within margin=10ms, so margin alone would stay pinned).
+		// Must wait for pathProbeRounds consecutive clean answers before releasing.
+		cm.judgePathProbe(hi, round(20*time.Millisecond, 20*time.Millisecond, true, true))
+		assert.Equal(t, relay, hi.PinnedRelay())
+		cm.judgePathProbe(hi, round(20*time.Millisecond, 20*time.Millisecond, true, true))
+		assert.Equal(t, relay, hi.PinnedRelay())
+		cm.judgePathProbe(hi, round(20*time.Millisecond, 20*time.Millisecond, true, true))
+		assert.False(t, hi.PinnedRelay().IsValid(), "3 clean rounds matching relay should release pin")
+	})
+
+	t.Run("lossy direct path does not release pinned relay", func(t *testing.T) {
+		hi := probePeer(t, "172.1.1.9", "172.1.1.2")
+		hi.pinRelay(relay)
+
+		cm.judgePathProbe(hi, round(0, 20*time.Millisecond, false, true))
+		cm.judgePathProbe(hi, round(18*time.Millisecond, 20*time.Millisecond, true, true))
+		cm.judgePathProbe(hi, round(18*time.Millisecond, 20*time.Millisecond, true, true))
+		assert.Equal(t, relay, hi.PinnedRelay(), "recent loss must keep relay pinned")
+	})
+
+	t.Run("spreadCap prevents flapping when relay beats direct by more than margin", func(t *testing.T) {
+		// Margin 2ms, spread 15%, relay 100ms, direct 105ms:
+		// spread% would be 15ms, but spreadCap = min(15ms, margin/2=1ms) = 1ms.
+		// Direct (105ms) must not release the relay (100ms), avoiding a release->repin loop.
+		cmTight := &connectionManager{l: l}
+		cmTight.pathProbeMargin.Store(int64(2 * time.Millisecond))
+		cmTight.pathProbeSpread.Store(15)
+
+		hi := probePeer(t, "172.1.1.9", "172.1.1.2")
+		hi.pinRelay(relay)
+		for range 4 {
+			cmTight.judgePathProbe(hi, round(105*time.Millisecond, 100*time.Millisecond, true, true))
+		}
+		assert.Equal(t, relay, hi.PinnedRelay(), "relay beating direct by > margin must stay pinned")
+	})
 }

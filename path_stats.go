@@ -133,6 +133,20 @@ func (i *HostInfo) pathTypical(k pathKey) (time.Duration, bool) {
 	return i.pathStats[k].typical()
 }
 
+// pathCleanForReturn reports whether path k answered all of the last
+// pathProbeRounds consecutive rounds with zero loss, preventing premature
+// return from a pinned relay to a still-flapping direct path.
+func (i *HostInfo) pathCleanForReturn(k pathKey) bool {
+	i.probeMu.Lock()
+	defer i.probeMu.Unlock()
+	s, ok := i.pathStats[k]
+	if !ok || s.rounds < pathProbeRounds || s.nAnswered < pathProbeRounds {
+		return false
+	}
+	mask := uint16((1 << pathProbeRounds) - 1)
+	return s.outcomes&mask == 0
+}
+
 // pathSnapshot is a lock-free copy of one path's measurements for export.
 type pathSnapshot struct {
 	key         pathKey

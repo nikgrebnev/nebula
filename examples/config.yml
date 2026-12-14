@@ -564,6 +564,12 @@ logging:
   # Minimum RTT advantage a candidate path must hold over the current path
   # before traffic switches onto it. Default 10ms. Reloadable.
   #path_probe_margin: 10ms
+  # Percentage behind the fastest path that still counts as equally good.
+  # When 0 (default), strictly the fastest path is pinned. Setting a positive
+  # percentage (e.g. 15) spreads relayed pairs across equivalent relays using a
+  # stable per-pair hash so traffic does not concentrate onto a single relay,
+  # while always preferring a direct path within the cutoff. Reloadable.
+  #path_probe_spread: 0
 
 # Nebula security group configuration
 firewall:
