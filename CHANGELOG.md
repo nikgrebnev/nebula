@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `timers.rehandshake_interval` periodically re-handshakes active established tunnels so a faster or recovered direct path can replace a relayed or degraded one (disabled by default; reloadable).
 - `timers.path_probe_interval` and `timers.path_probe_margin` actively measure RTT and loss across direct and relayed paths for each active peer, pinning traffic onto the fastest responding path using rolling medians and exposing per-path stats in `ControlHostInfo` and metrics (`path.peers_measured`, `path.peers_lossy`). Disabled by default; reloadable.
 - `timers.path_probe_spread` distributes relayed peer pairs across equivalent relays within a percentage of the fastest RTT using a stable per-pair hash while preferring direct paths and enabling hysteresis-safe direct-path recovery. Default 0; reloadable.
+- `timers.relay_direct_retry_interval` automatically upgrades relay-only tunnels back to direct paths with exponential backoff, lighthouse cache refresh, coordinated in-tunnel UDP hole punching, and non-disruptive direct-only handshakes. Defaults to `3m` when `timers.path_probe_interval` is enabled; reloadable.
 
 ### Removed
 

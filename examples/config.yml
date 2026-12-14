@@ -570,6 +570,14 @@ logging:
   # stable per-pair hash so traffic does not concentrate onto a single relay,
   # while always preferring a direct path within the cutoff. Reloadable.
   #path_probe_spread: 0
+  # Base interval for automatic direct-path recovery on relay-only tunnels (no
+  # direct remote set). Uses exponential backoff (1x, 2x, 5x, 10x, capped at
+  # 30m), coordinates UDP hole punching over the live relayed tunnel, and runs
+  # a direct-only handshake so the existing relayed tunnel is never disturbed
+  # if direct remains unreachable. Defaults to 3m when path_probe_interval is
+  # enabled, or 0 (disabled) otherwise. Ignored when rehandshake_interval > 0.
+  # Set to 0s to disable explicitly. Reloadable.
+  #relay_direct_retry_interval: 3m
 
 # Nebula security group configuration
 firewall:

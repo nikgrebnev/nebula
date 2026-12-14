@@ -27,6 +27,7 @@ const (
 	migrateRelays  trafficDecision = 4
 	tryRehandshake trafficDecision = 5
 	sendTestPacket trafficDecision = 6
+	checkIdleRelay trafficDecision = 7
 )
 
 type connectionManager struct {
@@ -48,6 +49,10 @@ type connectionManager struct {
 	// to periodically re-handshake so a better path (such as a recovered direct
 	// route) can replace a slower or relayed one. Zero (default) disables it.
 	pathRecheckInterval atomic.Int64
+	// relayDirectRetryInterval, when non-zero (default 3m when path probing is
+	// enabled), attempts direct-only recovery handshakes with exponential backoff
+	// for relay-only tunnels whose peer has a known public underlay address.
+	relayDirectRetryInterval atomic.Int64
 
 	// pathProbeInterval, when non-zero, actively probes every candidate path to
 	// each active peer (direct and relays) and pins traffic to the fastest one.
@@ -145,7 +150,7 @@ func (cm *connectionManager) reload(c *config.C, r *config.Reload, initial bool)
 	}
 
 	if initial || c.HasChanged("timers.path_probe_interval") || c.HasChanged("timers.path_probe_margin") ||
-		c.HasChanged("timers.path_probe_spread") {
+		c.HasChanged("timers.path_probe_spread") || c.HasChanged("timers.relay_direct_retry_interval") {
 		oldInterval := time.Duration(cm.pathProbeInterval.Load())
 		newInterval := c.GetDuration("timers.path_probe_interval", 0)
 		newMargin := c.GetDuration("timers.path_probe_margin", 10*time.Millisecond)
@@ -154,14 +159,22 @@ func (cm *connectionManager) reload(c *config.C, r *config.Reload, initial bool)
 			cm.l.Warn("timers.path_probe_spread cannot be negative, clamping to 0", "provided", newSpread)
 			newSpread = 0
 		}
+		var relayRetry time.Duration
+		if c.IsSet("timers.relay_direct_retry_interval") {
+			relayRetry = max(c.GetDuration("timers.relay_direct_retry_interval", 0), 0)
+		} else if newInterval > 0 {
+			relayRetry = defaultRelayDirectRetryInterval
+		}
 		cm.pathProbeInterval.Store(int64(newInterval))
 		cm.pathProbeMargin.Store(int64(newMargin))
 		cm.pathProbeSpread.Store(int64(newSpread))
-		if initial && newInterval > 0 {
+		cm.relayDirectRetryInterval.Store(int64(relayRetry))
+		if initial && (newInterval > 0 || relayRetry > 0) {
 			cm.l.Info("Path probe configured",
 				"interval", newInterval,
 				"margin", newMargin,
 				"spread", newSpread,
+				"relayDirectRetry", relayRetry,
 			)
 		} else if !initial {
 			cm.l.Info("Path probe interval has changed",
@@ -169,6 +182,7 @@ func (cm *connectionManager) reload(c *config.C, r *config.Reload, initial bool)
 				"newDuration", newInterval,
 				"margin", newMargin,
 				"spread", newSpread,
+				"relayDirectRetry", relayRetry,
 			)
 		}
 	}
@@ -288,6 +302,9 @@ func (cm *connectionManager) doTrafficCheck(localIndex uint32, p, nb, out []byte
 
 	case sendTestPacket:
 		cm.intf.SendMessageToHostInfo(header.Test, header.TestRequest, hostinfo, p, nb, out)
+
+	case checkIdleRelay:
+		cm.maybeRetryDirectForRelayOnly(hostinfo, nb, out, now)
 	}
 
 	// Only probe active primary tunnels (tryRehandshake, sendTestPacket);
@@ -297,6 +314,7 @@ func (cm *connectionManager) doTrafficCheck(localIndex uint32, p, nb, out []byte
 	case sendTestPacket, tryRehandshake:
 		if hostinfo != nil {
 			cm.maybePathProbe(hostinfo, nb, out, now, decision == sendTestPacket)
+			cm.maybeRetryDirectForRelayOnly(hostinfo, nb, out, now)
 		}
 	}
 
@@ -509,9 +527,14 @@ func (cm *connectionManager) makeTrafficDecision(localIndex uint32, now time.Tim
 			}
 
 			// If we aren't sending or receiving traffic then its an unused tunnel and we don't to test the tunnel.
-			// Just maintain NAT state if configured to do so.
+			// Just maintain NAT state if configured to do so, and still let relay-only
+			// tunnels attempt direct-path recovery with backoff.
 			cm.punchy.SendPunch(hostinfo)
 			cm.trafficTimer.Add(hostinfo.localIndexId, cm.checkInterval)
+			if cm.relayDirectRetryInterval.Load() > 0 && cm.pathRecheckInterval.Load() == 0 &&
+				!hostinfo.GetRemote().IsValid() && len(hostinfo.relayState.CopyRelayIps()) > 0 {
+				return checkIdleRelay, hostinfo, nil
+			}
 			return doNothing, nil, nil
 		}
 
@@ -982,4 +1005,188 @@ func (cm *connectionManager) tryRehandshake(hostinfo *HostInfo) {
 			return
 		}
 	}
+}
+
+var directPunchPayload = []byte("PNCH")
+
+func isDirectPunchPayload(b []byte) bool {
+	return len(b) == len(directPunchPayload) && bytes.Equal(b, directPunchPayload)
+}
+
+const (
+	defaultRelayDirectRetryInterval = 3 * time.Minute
+	maxRelayDirectRetryBackoff      = 30 * time.Minute
+	relayDirectHighPeerJitter       = 45 * time.Second
+)
+
+func relayDirectBackoff(base time.Duration, tries uint8) time.Duration {
+	var mult time.Duration
+	switch tries {
+	case 0:
+		mult = 1
+	case 1:
+		mult = 2
+	case 2:
+		mult = 5
+	default:
+		mult = 10
+	}
+	d := base * mult
+	if d > maxRelayDirectRetryBackoff {
+		return maxRelayDirectRetryBackoff
+	}
+	return d
+}
+
+func hasPublicRemoteList(rem *RemoteList) bool {
+	if rem == nil {
+		return false
+	}
+	for _, ap := range rem.CopyAddrs(nil) {
+		a := ap.Addr().Unmap()
+		if a.IsValid() && a.IsGlobalUnicast() && !a.IsPrivate() {
+			return true
+		}
+	}
+	return false
+}
+
+func hasPublicRemote(hostinfo *HostInfo) bool {
+	if hostinfo == nil {
+		return false
+	}
+	return hasPublicRemoteList(hostinfo.remotes)
+}
+
+// remotesForDirectRecovery returns the freshest RemoteList available for
+// hostinfo without mutating hostinfo.remotes. When the lighthouse cache holds a
+// permitted public underlay address (e.g. learned after a relayed handshake or
+// after CloseTunnel), it is preferred over any stale snapshot on hostinfo.
+func (f *Interface) remotesForDirectRecovery(hostinfo *HostInfo) *RemoteList {
+	if hostinfo == nil {
+		return nil
+	}
+	if f != nil && f.lightHouse != nil && len(hostinfo.vpnAddrs) > 0 {
+		if cached := f.lightHouse.QueryCache(hostinfo.vpnAddrs); cached != nil {
+			if hasPublicRemoteList(cached) || hostinfo.remotes == nil {
+				return cached
+			}
+		}
+	}
+	return hostinfo.remotes
+}
+
+// maybeRetryDirectForRelayOnly attempts to upgrade a relay-only tunnel (no
+// direct remote set) back to a direct path with exponential backoff and
+// coordinated UDP hole punching. When timers.rehandshake_interval is configured,
+// full periodic re-handshakes already handle recovery so this path yields.
+func (cm *connectionManager) maybeRetryDirectForRelayOnly(hostinfo *HostInfo, nb, out []byte, now time.Time) {
+	if cm.pathRecheckInterval.Load() > 0 {
+		return
+	}
+	base := time.Duration(cm.relayDirectRetryInterval.Load())
+	if base <= 0 || hostinfo == nil || hostinfo.GetRemote().IsValid() {
+		return
+	}
+	if cm.intf == nil || cm.intf.handshakeManager == nil || len(hostinfo.vpnAddrs) == 0 {
+		return
+	}
+	relays := hostinfo.relayState.CopyRelayIps()
+	if len(relays) == 0 {
+		return
+	}
+
+	rl := cm.intf.remotesForDirectRecovery(hostinfo)
+	hasPub := hasPublicRemoteList(rl)
+
+	hostinfo.probeMu.Lock()
+	tries := hostinfo.relayDirectTries
+	last := hostinfo.relayDirectLastAt
+	pending := hostinfo.relayDirectPendingQuery
+	hostinfo.probeMu.Unlock()
+
+	// If a lighthouse query triggered by an earlier pass just brought back a
+	// permitted public underlay address, run the direct-recovery handshake right
+	// away without waiting another backoff interval.
+	if !(pending && hasPub) {
+		anchor := hostinfo.pathCheckedAt
+		if last.After(anchor) {
+			anchor = last
+		}
+		if anchor.IsZero() {
+			return
+		}
+
+		wait := relayDirectBackoff(base, tries)
+		if len(cm.intf.myVpnAddrs) > 0 && cm.intf.myVpnAddrs[0].Compare(hostinfo.vpnAddrs[0]) > 0 {
+			wait += relayDirectHighPeerJitter
+		}
+		if now.Sub(anchor) < wait {
+			return
+		}
+	}
+
+	if !hasPub {
+		// No public remote is cached yet: either the tunnel formed via relay
+		// before a HostQueryReply arrived, or remote_allow_list filtered out the
+		// peer's public IPs. Issue a non-disruptive lighthouse query without
+		// touching the active tunnel; StartHandshake runs only if a permitted
+		// public address appears.
+		if cm.intf.lightHouse == nil {
+			return
+		}
+		hostinfo.probeMu.Lock()
+		if hostinfo.relayDirectTries < 10 {
+			hostinfo.relayDirectTries++
+		}
+		hostinfo.relayDirectLastAt = now
+		hostinfo.relayDirectPendingQuery = true
+		hostinfo.probeMu.Unlock()
+
+		cm.intf.lightHouse.QueryServer(hostinfo.vpnAddrs[0])
+		return
+	}
+
+	hostinfo.probeMu.Lock()
+	if !pending && hostinfo.relayDirectTries < 10 {
+		hostinfo.relayDirectTries++
+	}
+	attempt := hostinfo.relayDirectTries
+	if attempt == 0 {
+		attempt = 1
+	}
+	hostinfo.relayDirectLastAt = now
+	hostinfo.relayDirectPendingQuery = false
+	hostinfo.probeMu.Unlock()
+
+	var from string
+	if pin := hostinfo.PinnedRelay(); pin.IsValid() && hostinfo.relayState.hasRelay(pin) {
+		from = "relay via " + pin.String()
+	} else {
+		from = "relay via " + relays[0].String()
+	}
+
+	// Coordinate simultaneous UDP hole punching before the direct-only
+	// handshake: ask the peer over the live relayed tunnel to punch our public
+	// remotes (opening stateful firewall/NAT conntrack on its side), and punch
+	// its public remotes locally. Because the handshake runs directOnly, a fast
+	// relay reply cannot short-circuit hole punching and a failed attempt leaves
+	// the live relayed tunnel completely undisturbed.
+	if hostinfo.ConnectionState != nil && len(nb) > 0 && len(out) > 0 {
+		cm.intf.SendMessageToHostInfo(header.Test, header.TestRequest, hostinfo, directPunchPayload, nb, out)
+	}
+	if cm.punchy != nil {
+		cm.punchy.PunchPublicRemotes(rl)
+	}
+
+	cm.l.Info("Re-handshaking relay-only tunnel to recover direct path",
+		"vpnAddrs", hostinfo.vpnAddrs,
+		"attempt", attempt,
+		"nextBackoff", relayDirectBackoff(base, attempt),
+		"currentPath", from,
+	)
+	cm.intf.handshakeManager.StartHandshake(hostinfo.vpnAddrs[0], func(hh *HandshakeHostInfo) {
+		hh.directOnly = true
+		hh.pathRecheck.Store(&from)
+	})
 }

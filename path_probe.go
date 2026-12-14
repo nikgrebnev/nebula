@@ -245,16 +245,37 @@ func (p *pathProbeState) best() (probeLeg, bool) {
 	return best, found
 }
 
-// carryPathPreference copies a measured relay pin and rolling path statistics
-// onto a replacement HostInfo during re-handshake or primary swap.
+// carryPathPreference copies a measured relay pin, rolling path statistics,
+// and relay-to-direct recovery backoff state onto a replacement HostInfo during
+// re-handshake or primary swap.
 // Only one probeMu is acquired at a time so concurrent carries cannot deadlock.
 func carryPathPreference(prev, next *HostInfo) {
 	if prev == nil || next == nil || prev == next {
 		return
 	}
-	if pin := prev.PinnedRelay(); pin.IsValid() {
+	// Carry a measured relay pin unless the previous tunnel had no direct remote
+	// at all and the new handshake just established one — a relay-only tunnel
+	// never measured or rejected direct, so the recovered direct path should be
+	// used immediately.
+	if pin := prev.PinnedRelay(); pin.IsValid() && !(next.GetRemote().IsValid() && !prev.GetRemote().IsValid()) {
 		next.pinRelay(pin)
 	}
+	prev.probeMu.Lock()
+	rdTries, rdLast := prev.relayDirectTries, prev.relayDirectLastAt
+	prev.probeMu.Unlock()
+
+	next.probeMu.Lock()
+	if next.GetRemote().IsValid() {
+		next.relayDirectTries = 0
+		next.relayDirectLastAt = time.Time{}
+		next.relayDirectPendingQuery = false
+	} else {
+		next.relayDirectTries = rdTries
+		next.relayDirectLastAt = rdLast
+		next.relayDirectPendingQuery = false
+	}
+	next.probeMu.Unlock()
+
 	next.adoptPathStats(prev.copyPathStats())
 }
 

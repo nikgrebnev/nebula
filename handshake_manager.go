@@ -129,6 +129,11 @@ type HandshakeHostInfo struct {
 	// was triggered by timers.rehandshake_interval, so completion can log whether
 	// traffic moved to a different path.
 	pathRecheck atomic.Pointer[string]
+	// directOnly skips StartRelays when attempting direct-path recovery for a
+	// peer that already has a live relayed tunnel, so a faster relay reply
+	// cannot short-circuit hole punching and a failed direct probe leaves the
+	// existing relayed tunnel undisturbed.
+	directOnly bool
 
 	fragPeerState
 }
@@ -442,10 +447,13 @@ func (hm *HandshakeManager) timeoutHandshake(hh *HandshakeHostInfo, vpnIp netip.
 	if hh.phase() == phaseConfirming {
 		hh.hostinfo.logger(hm.l).Info("Handshake timed out, the peer never confirmed it; closing tunnel", fields...)
 		hm.f.closeTunnel(hh.hostinfo)
+		hm.metricTimedOut.Inc(1)
+	} else if hh.directOnly {
+		hh.hostinfo.logger(hm.l).Debug("Direct-recovery handshake timed out, keeping existing relay tunnel", fields...)
 	} else {
 		hh.hostinfo.logger(hm.l).Info("Handshake timed out", fields...)
+		hm.metricTimedOut.Inc(1)
 	}
-	hm.metricTimedOut.Inc(1)
 	// A newer handshake may have already installed an active tunnel for vpnIp
 	// (e.g., while a confirming handshake was still retrying); only mark the
 	// ECMP gateway down if no active tunnel remains.
