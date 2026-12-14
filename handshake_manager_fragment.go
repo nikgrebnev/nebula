@@ -171,7 +171,9 @@ func (hm *HandshakeManager) sendOutboundBroadcast(hh *HandshakeHostInfo, vpnIp n
 		}, hh.repairOwner())
 		onRemote(addr, err)
 	})
-	hm.f.relayManager.StartRelays(hm.f, vpnIp, hh, now, later)
+	if !hh.directOnly {
+		hm.f.relayManager.StartRelays(hm.f, vpnIp, hh, now, later)
+	}
 	return nil
 }
 

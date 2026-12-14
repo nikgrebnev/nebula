@@ -207,6 +207,27 @@ func (p *Punchy) sendPunchToAllRemotes(hostinfo *HostInfo) {
 	}
 }
 
+// PunchPublicRemotes sends an immediate 1-byte UDP hole-punch packet to every
+// known non-private global unicast underlay address in rl. Used during
+// coordinated relay-to-direct recovery so both sides open NAT/firewall
+// conntrack simultaneously; peers whose public addresses are filtered by
+// remote_allow_list have no permitted public remotes and are untouched.
+func (p *Punchy) PunchPublicRemotes(rl *RemoteList) int {
+	if p == nil || rl == nil || !p.punch.Load() || p.punchConn == nil {
+		return 0
+	}
+	sent := 0
+	for _, ap := range rl.CopyAddrs(nil) {
+		a := ap.Addr().Unmap()
+		if a.IsValid() && a.IsGlobalUnicast() && !a.IsPrivate() {
+			p.metricPunchyTx.Inc(1)
+			p.punchConn.WriteTo([]byte{1}, ap)
+			sent++
+		}
+	}
+	return sent
+}
+
 // Start wires the runtime dependencies and spawns the scheduler worker.
 func (p *Punchy) Start(ctx context.Context, ifce EncWriter, hm *HostMap, lh lighthouseChecker) {
 	p.ctx = ctx

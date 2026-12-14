@@ -276,14 +276,19 @@ func (p *pathProbeState) best() (probeLeg, bool) {
 	return best, found
 }
 
-// carryPathPreference copies a measured relay pin and rolling path statistics
-// onto a replacement HostInfo during re-handshake or primary swap.
+// carryPathPreference copies a measured relay pin, rolling path statistics,
+// and relay-to-direct recovery backoff state onto a replacement HostInfo during
+// re-handshake or primary swap.
 // Only one probeMu is acquired at a time so concurrent carries cannot deadlock.
 func carryPathPreference(prev, next *HostInfo) {
 	if prev == nil || next == nil || prev == next {
 		return
 	}
-	if pin := prev.PinnedRelay(); pin.IsValid() {
+	// Carry a measured relay pin unless the previous tunnel had no direct remote
+	// at all and the new handshake just established one — a relay-only tunnel
+	// never measured or rejected direct, so the recovered direct path should be
+	// used immediately.
+	if pin := prev.PinnedRelay(); pin.IsValid() && !(next.GetRemote().IsValid() && !prev.GetRemote().IsValid()) {
 		next.pinPath(pin, prev.PinnedChainNext())
 	}
 	prev.probeMu.Lock()
@@ -294,6 +299,22 @@ func carryPathPreference(prev, next *HostInfo) {
 		next.mapSeenRelay, next.mapSeenCost = seenRelay, seenCost
 		next.probeMu.Unlock()
 	}
+	prev.probeMu.Lock()
+	rdTries, rdLast := prev.relayDirectTries, prev.relayDirectLastAt
+	prev.probeMu.Unlock()
+
+	next.probeMu.Lock()
+	if next.GetRemote().IsValid() {
+		next.relayDirectTries = 0
+		next.relayDirectLastAt = time.Time{}
+		next.relayDirectPendingQuery = false
+	} else {
+		next.relayDirectTries = rdTries
+		next.relayDirectLastAt = rdLast
+		next.relayDirectPendingQuery = false
+	}
+	next.probeMu.Unlock()
+
 	next.adoptPathStats(prev.copyPathStats())
 }
 
@@ -409,4 +430,67 @@ func dropChainsWhenSingleHop(live []probeLeg) []probeLeg {
 		return live
 	}
 	return slices.DeleteFunc(live, probeLeg.isChain)
+}
+
+// chooseLeg selects the winning path from answered legs in a probe round.
+//
+// With spreadPct <= 0 this returns the single fastest leg. When spreadPct > 0,
+// any leg within spreadPct percent of the fastest counts as equally good, and
+// relay ties are broken by a stable per-pair seed so different pairs spread
+// across equivalent relays instead of concentrating onto one single point of
+// failure while any given pair stays put across rounds and restarts.
+//
+// A direct path within the cutoff always wins over relays so third-node relay
+// capacity is never consumed unnecessarily.
+func chooseLeg(legs []probeLeg, spreadPct int, seed uint64) (probeLeg, bool) {
+	var best probeLeg
+	found := false
+	for _, l := range legs {
+		if !l.got {
+			continue
+		}
+		if !found || l.rtt < best.rtt {
+			best = l
+			found = true
+		}
+	}
+	if !found || spreadPct <= 0 {
+		return best, found
+	}
+
+	// Cutoff is inclusive so exact ties are admitted and the fastest path is
+	// never excluded by integer division rounding.
+	cutoff := best.rtt + best.rtt*time.Duration(spreadPct)/100
+
+	var (
+		equals     []probeLeg
+		bestDirect probeLeg
+		haveDirect bool
+	)
+	for _, l := range legs {
+		if !l.got || l.rtt > cutoff {
+			continue
+		}
+		if !l.relay.IsValid() {
+			if !haveDirect || l.rtt < bestDirect.rtt {
+				bestDirect = l
+				haveDirect = true
+			}
+			continue
+		}
+		equals = append(equals, l)
+	}
+	if haveDirect {
+		return bestDirect, true
+	}
+	if len(equals) <= 1 {
+		return best, true
+	}
+
+	// Sort by relay address so selection is independent of the order legs were
+	// appended and stays stable for a given pair across rounds and restarts.
+	slices.SortFunc(equals, func(a, b probeLeg) int {
+		return a.relay.Compare(b.relay)
+	})
+	return equals[seed%uint64(len(equals))], true
 }

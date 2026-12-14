@@ -165,6 +165,10 @@ func (f *Interface) readOutsidePackets(via ViaSender, packet []byte, rxc *rxCont
 			f.handshakeManager.testReplyReceived(hostinfo)
 			hostinfo.notePathProbeReply(out, time.Now())
 		case header.TestRequest:
+			if isDirectPunchPayload(out) {
+				f.handleDirectPunchRequest(hostinfo, time.Now())
+				return
+			}
 			if header.MaxOverhead+len(out) > len(rxc.scratch) {
 				// A reply that cannot fit in scratch is dropped no matter the log level.
 				if f.l.Enabled(context.Background(), slog.LevelDebug) {
@@ -569,4 +573,35 @@ func (f *Interface) handleRecvError(addr netip.AddrPort, h *header.H) {
 	f.closeTunnel(hostinfo)
 	// We also delete it from pending hostmap to allow for fast reconnect.
 	f.handshakeManager.DeleteHostInfo(hostinfo)
+}
+
+const directPunchRxCooldown = 5 * time.Second
+
+// handleDirectPunchRequest responds to an in-tunnel "PNCH" hint sent by a peer
+// trying to upgrade a relay-only tunnel to a direct path. Punching back from
+// our own socket opens local stateful firewall/NAT conntrack so the peer's
+// direct handshake packets can reach us even when unsolicited inbound UDP is
+// dropped by default.
+func (f *Interface) handleDirectPunchRequest(hostinfo *HostInfo, now time.Time) {
+	if hostinfo == nil || len(hostinfo.vpnAddrs) == 0 {
+		return
+	}
+	hostinfo.probeMu.Lock()
+	if !hostinfo.lastDirectPunchRx.IsZero() && now.Sub(hostinfo.lastDirectPunchRx) < directPunchRxCooldown {
+		hostinfo.probeMu.Unlock()
+		return
+	}
+	hostinfo.lastDirectPunchRx = now
+	hostinfo.probeMu.Unlock()
+
+	rl := f.remotesForDirectRecovery(hostinfo)
+	if !hasPublicRemoteList(rl) {
+		if f.lightHouse != nil {
+			f.lightHouse.QueryServer(hostinfo.vpnAddrs[0])
+		}
+		return
+	}
+	if f.connectionManager != nil && f.connectionManager.punchy != nil {
+		f.connectionManager.punchy.PunchPublicRemotes(rl)
+	}
 }
