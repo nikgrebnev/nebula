@@ -73,6 +73,16 @@ type connectionManager struct {
 	// probeRound numbers rounds monotonically so late replies from earlier rounds are ignored.
 	probeRound atomic.Uint64
 
+	// bulkProbeInterval controls staggered background 32KB bulk probing.
+	// bulkProbeGate (default false) enables automatic routing exclusion and
+	// direct-promotion gating on legs that fail 32KB bursts.
+	bulkProbeInterval atomic.Int64
+	bulkProbeGate     atomic.Bool
+	bulkBgMu          sync.Mutex
+	bulkBgNextAt      time.Time
+	bulkBgBusy        bool
+	bulkCtx           context.Context
+
 	l *slog.Logger
 }
 
@@ -155,7 +165,8 @@ func (cm *connectionManager) reload(c *config.C, r *config.Reload, initial bool)
 	}
 
 	if initial || c.HasChanged("timers.path_probe_interval") || c.HasChanged("timers.path_probe_margin") ||
-		c.HasChanged("timers.path_probe_spread") || c.HasChanged("timers.relay_direct_retry_interval") {
+		c.HasChanged("timers.path_probe_spread") || c.HasChanged("timers.relay_direct_retry_interval") ||
+		c.HasChanged("timers.bulk_probe_interval") || c.HasChanged("timers.bulk_probe_gate") {
 		oldInterval := time.Duration(cm.pathProbeInterval.Load())
 		newInterval := c.GetDuration("timers.path_probe_interval", 0)
 		newMargin := c.GetDuration("timers.path_probe_margin", 10*time.Millisecond)
@@ -170,16 +181,27 @@ func (cm *connectionManager) reload(c *config.C, r *config.Reload, initial bool)
 		} else if newInterval > 0 {
 			relayRetry = defaultRelayDirectRetryInterval
 		}
+		var bulkInt time.Duration
+		if c.IsSet("timers.bulk_probe_interval") {
+			bulkInt = max(c.GetDuration("timers.bulk_probe_interval", 0), 0)
+		} else if newInterval > 0 {
+			bulkInt = bulkDefaultInterval
+		}
+		bulkGate := c.GetBool("timers.bulk_probe_gate", false)
 		cm.pathProbeInterval.Store(int64(newInterval))
 		cm.pathProbeMargin.Store(int64(newMargin))
 		cm.pathProbeSpread.Store(int64(newSpread))
 		cm.relayDirectRetryInterval.Store(int64(relayRetry))
-		if initial && (newInterval > 0 || relayRetry > 0) {
+		cm.bulkProbeInterval.Store(int64(bulkInt))
+		cm.bulkProbeGate.Store(bulkGate)
+		if initial && (newInterval > 0 || relayRetry > 0 || bulkInt > 0) {
 			cm.l.Info("Path probe configured",
 				"interval", newInterval,
 				"margin", newMargin,
 				"spread", newSpread,
 				"relayDirectRetry", relayRetry,
+				"bulkInterval", bulkInt,
+				"bulkGate", bulkGate,
 			)
 		} else if !initial {
 			cm.l.Info("Path probe interval has changed",
@@ -188,6 +210,8 @@ func (cm *connectionManager) reload(c *config.C, r *config.Reload, initial bool)
 				"margin", newMargin,
 				"spread", newSpread,
 				"relayDirectRetry", relayRetry,
+				"bulkInterval", bulkInt,
+				"bulkGate", bulkGate,
 			)
 		}
 	}
@@ -258,6 +282,10 @@ func (cm *connectionManager) getAndResetTrafficCheck(h *HostInfo, now time.Time)
 }
 
 func (cm *connectionManager) Start(ctx context.Context) {
+	cm.bulkBgMu.Lock()
+	cm.bulkCtx = ctx
+	cm.bulkBgMu.Unlock()
+
 	clockSource := time.NewTicker(cm.trafficTimer.t.tickDuration)
 	defer clockSource.Stop()
 
@@ -320,6 +348,7 @@ func (cm *connectionManager) doTrafficCheck(localIndex uint32, p, nb, out []byte
 		if hostinfo != nil {
 			cm.maybePathProbe(hostinfo, nb, out, now, decision == sendTestPacket)
 			cm.maybeRetryDirectForRelayOnly(hostinfo, nb, out, now)
+			cm.maybeBulkProbe(hostinfo, now)
 		}
 	}
 
@@ -951,6 +980,7 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 
 	// Only paths that answered in the current round are eligible to be selected,
 	// so historical medians can never resurrect a path that just went silent.
+	now := time.Now()
 	var live []probeLeg
 	for _, l := range p.legs {
 		if !l.got {
@@ -961,6 +991,9 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 			continue
 		}
 		live = append(live, probeLeg{relay: l.relay, chainNext: l.chainNext, rtt: typ, got: true})
+	}
+	if cm.bulkProbeGate.Load() {
+		live = filterBulkBlocked(hostinfo, live, now)
 	}
 	live = dropChainsWhenSingleHop(live)
 
@@ -983,6 +1016,7 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 			current.rtt = typ
 		}
 	}
+	curBulkBlocked := cm.bulkProbeGate.Load() && hostinfo.bulkBlocked(cur, now) && best.key() != cur
 	chainToSingle := haveCurrent && current.isChain() && !best.isChain()
 
 	// Returning from a pinned relay to a direct path does not require beating
@@ -996,9 +1030,10 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 	}
 	directReturn := haveCurrent && pinned.IsValid() && !best.relay.IsValid() &&
 		best.rtt <= current.rtt+spreadCap &&
-		hostinfo.pathCleanForReturn(best.key())
+		hostinfo.pathCleanForReturn(best.key()) &&
+		(!cm.bulkProbeGate.Load() || !hostinfo.bulkBlocked(best.key(), now))
 
-	if (haveCurrent && !chainToSingle && !directReturn && best.rtt+margin >= current.rtt) || best.key() == cur {
+	if (!curBulkBlocked && haveCurrent && !chainToSingle && !directReturn && best.rtt+margin >= current.rtt) || best.key() == cur {
 		cm.l.Debug("Path probe kept the same path",
 			"vpnAddrs", hostinfo.vpnAddrs,
 			"paths", p.describe(),
@@ -1010,11 +1045,26 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 
 	want := best.relay
 
-	reason := "faster by more than the margin"
-	if chainToSingle {
-		reason = "a chain gives way to a direct or one-hop path"
+	// When bulk_probe_gate is enabled, do not promote a direct leg over a working
+	// relay until that direct leg has passed a 32KB bulk check within TTL.
+	if cm.bulkProbeGate.Load() && !best.relay.IsValid() && pinned.IsValid() && haveCurrent && !curBulkBlocked {
+		if !hostinfo.bulkPassedRecently(best.key(), now, bulkProbeBlockTTL) {
+			cm.triggerAsyncBulkProbe(hostinfo, best.key(), now, false)
+			cm.l.Info("Path probe holding direct promotion pending 32KB bulk check",
+				"vpnAddrs", hostinfo.vpnAddrs,
+				"pinnedRelay", pinned,
+				"paths", p.describe(),
+			)
+			return
+		}
 	}
-	if !haveCurrent {
+
+	reason := "faster by more than the margin"
+	if curBulkBlocked {
+		reason = "path in use failed 32KB bulk check"
+	} else if chainToSingle {
+		reason = "a chain gives way to a direct or one-hop path"
+	} else if !haveCurrent {
 		switch {
 		case !pinned.IsValid():
 			reason = "no path was in use"

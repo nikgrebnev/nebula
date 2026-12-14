@@ -29,6 +29,7 @@ type linkSample struct {
 	seq                       uint64
 	rttUs, lossPermille, ageS uint32
 	active                    bool
+	bulkState                 uint32
 	at                        time.Time // local arrival time
 }
 
@@ -179,7 +180,7 @@ func (r *linkRow) addEntry(origin netip.Addr, seq uint64, sameSeq bool, e *LinkE
 	if loss > 1000 {
 		loss = 1000
 	}
-	r.entries[k] = linkSample{seq: seq, rttUs: e.RttUs, lossPermille: loss, ageS: e.AgeS, active: e.Active, at: now}
+	r.entries[k] = linkSample{seq: seq, rttUs: e.RttUs, lossPermille: loss, ageS: e.AgeS, active: e.Active, bulkState: e.BulkState, at: now}
 	return true, false
 }
 
@@ -250,6 +251,7 @@ type linkEntryView struct {
 	Peer, Via, ChainNext      netip.Addr
 	RttUs, LossPermille, AgeS uint32
 	Active                    bool
+	BulkState                 uint32
 	At                        time.Time
 }
 
@@ -288,7 +290,7 @@ func (r *linkRow) view(origin netip.Addr, now time.Time) linkRowView {
 		}
 		v.Entries = append(v.Entries, linkEntryView{
 			Peer: k.peer, Via: k.via, ChainNext: k.chainNext,
-			RttUs: s.rttUs, LossPermille: s.lossPermille, AgeS: s.ageS, Active: s.active, At: s.at,
+			RttUs: s.rttUs, LossPermille: s.lossPermille, AgeS: s.ageS, Active: s.active, BulkState: s.bulkState, At: s.at,
 		})
 	}
 	sort.Slice(v.Entries, func(i, j int) bool { return linkEntryLess(v.Entries[i], v.Entries[j]) })

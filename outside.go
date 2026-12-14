@@ -161,9 +161,13 @@ func (f *Interface) readOutsidePackets(via ViaSender, packet []byte, rxc *rxCont
 		switch h.Subtype {
 		case header.TestReply:
 			// Useful for the Roaming and connectionManager side-effects above. It also ends a handshake that is
-			// confirming on this tunnel, and records path-probe RTT replies when enabled.
+			// confirming on this tunnel, and records path-probe or bulk-probe replies when enabled.
 			f.handshakeManager.testReplyReceived(hostinfo)
-			hostinfo.notePathProbeReply(out, time.Now())
+			if isBulkProbePayload(out) {
+				hostinfo.noteBulkProbeReply(out, time.Now())
+			} else {
+				hostinfo.notePathProbeReply(out, time.Now())
+			}
 		case header.TestRequest:
 			if isDirectPunchPayload(out) {
 				f.handleDirectPunchRequest(hostinfo, time.Now())

@@ -56,6 +56,7 @@ type Control struct {
 	cancel                 context.CancelFunc
 	sshStart               func()
 	statsStart             func()
+	statusStart            func()
 	dnsStart               func()
 	hostDNSStart           func()
 	hostDNSRestore         func()
@@ -64,6 +65,11 @@ type Control struct {
 	connectionManagerStart func(context.Context)
 	linkReportStart        func(context.Context)
 	mapPushStart           func(context.Context)
+
+	bulkMu         sync.Mutex
+	bulkRunning    bool
+	bulkLastAt     time.Time
+	bulkLastReport BulkTestReport
 }
 
 type ControlHostInfo struct {
@@ -76,6 +82,9 @@ type ControlHostInfo struct {
 	CurrentRemote          netip.AddrPort   `json:"currentRemote"`
 	CurrentRelaysToMe      []netip.Addr     `json:"currentRelaysToMe"`
 	CurrentRelaysThroughMe []netip.Addr     `json:"currentRelaysThroughMe"`
+	// ForwardingFor lists peers whose relayed traffic this host actually forwards
+	// (ForwardingType only), excluding relays where this host is the endpoint.
+	ForwardingFor []netip.Addr `json:"forwardingFor"`
 	// PinnedRelay is the relay selected by timers.path_probe_interval, or invalid
 	// when traffic follows the normal direct-first routing rules.
 	PinnedRelay netip.Addr `json:"pinnedRelay"`
@@ -85,17 +94,20 @@ type ControlHostInfo struct {
 	ChainsThroughMe int `json:"chainsThroughMe"`
 	// Paths holds rolling per-path RTT and loss statistics learned by path probing.
 	Paths []ControlPathStat `json:"paths"`
+	// Bulk holds the latest 32KB bulk transfer probe result for the active path.
+	Bulk *ControlBulkStat `json:"bulk,omitempty"`
 }
 
 // ControlPathStat summarizes rolling path-probe measurements for one candidate path.
 type ControlPathStat struct {
-	Via     netip.Addr `json:"via"`            // invalid means the direct path
-	Chain   netip.Addr `json:"chain,omitzero"` // second relay of a 2-hop chain through Via
-	Current bool       `json:"current"`
-	RttMs   float64    `json:"rttMs"`
-	HaveRtt bool       `json:"haveRtt"`
-	LossPct float64    `json:"lossPct"`
-	AgeS    int        `json:"ageS"`
+	Via     netip.Addr       `json:"via"`            // invalid means the direct path
+	Chain   netip.Addr       `json:"chain,omitzero"` // second relay of a 2-hop chain through Via
+	Current bool             `json:"current"`
+	RttMs   float64          `json:"rttMs"`
+	HaveRtt bool             `json:"haveRtt"`
+	LossPct float64          `json:"lossPct"`
+	AgeS    int              `json:"ageS"`
+	Bulk    *ControlBulkStat `json:"bulk,omitempty"`
 }
 
 // Start actually runs nebula, this is a nonblocking call.
@@ -130,6 +142,9 @@ func (c *Control) Start() error {
 	}
 	if c.statsStart != nil {
 		go c.statsStart()
+	}
+	if c.statusStart != nil {
+		go c.statusStart()
 	}
 	if c.dnsStart != nil {
 		go c.dnsStart()
@@ -313,6 +328,32 @@ func (c *Control) linkMapView(now time.Time) ([]linkRowView, bool) {
 	return rm.snapshot(now), true
 }
 
+// certNameFor returns the certificate name for vpnIp from local cert state or
+// hostMap, or "" when unknown. Safe on partial test Interfaces.
+func (c *Control) certNameFor(vpnIp netip.Addr) string {
+	if c == nil || c.f == nil || !vpnIp.IsValid() {
+		return ""
+	}
+	if len(c.f.myVpnAddrs) > 0 && c.f.myVpnAddrs[0] == vpnIp {
+		if c.f.pki != nil {
+			if cs := c.f.pki.getCertState(); cs != nil {
+				if dc := cs.GetDefaultCertificate(); dc != nil {
+					return trimOriginName(dc.Name())
+				}
+			}
+		}
+		return ""
+	}
+	if c.f.hostMap != nil {
+		if hi := c.f.hostMap.QueryVpnAddr(vpnIp); hi != nil {
+			if hc := hi.GetCert(); hc != nil && hc.Certificate != nil {
+				return trimOriginName(hc.Certificate.Name())
+			}
+		}
+	}
+	return ""
+}
+
 // ListHostmapHosts returns details about the actual or pending (handshaking) hostmap by vpn ip
 func (c *Control) ListHostmapHosts(pendingMap bool) []ControlHostInfo {
 	if pendingMap {
@@ -479,6 +520,7 @@ func (c *Control) Device() overlay.Device {
 }
 
 func copyHostInfo(h *HostInfo, preferredRanges []netip.Prefix) ControlHostInfo {
+	now := time.Now()
 	chi := ControlHostInfo{
 		VpnAddrs:               make([]netip.Addr, len(h.vpnAddrs)),
 		LocalIndex:             h.localIndexId,
@@ -486,11 +528,17 @@ func copyHostInfo(h *HostInfo, preferredRanges []netip.Prefix) ControlHostInfo {
 		RemoteAddrs:            h.GetRemotes().CopyAddrs(preferredRanges),
 		CurrentRelaysToMe:      h.relayState.CopyRelayIps(),
 		CurrentRelaysThroughMe: h.relayState.CopyRelayForIps(),
+		ForwardingFor:          h.relayState.CopyForwardingPeers(),
 		CurrentRemote:          h.GetRemote(),
 		PinnedRelay:            h.PinnedRelay(),
 		PinnedChainNext:        h.PinnedChainNext(),
 		ChainsThroughMe:        len(h.relayState.CopyChainRelays()),
-		Paths:                  controlPathStats(h, time.Now()),
+		Paths:                  controlPathStats(h, now),
+	}
+	if cur, ok := h.currentPathKey(); ok {
+		if br, bok := h.bulkResultFor(cur); bok {
+			chi.Bulk = controlBulkStatOf(br, now)
+		}
 	}
 
 	for i, a := range h.vpnAddrs {
@@ -520,7 +568,7 @@ func controlPathStats(h *HostInfo, now time.Time) []ControlPathStat {
 	cur, haveCur := h.currentPathKey()
 	out := make([]ControlPathStat, 0, len(snaps))
 	for _, sn := range snaps {
-		out = append(out, ControlPathStat{
+		ps := ControlPathStat{
 			Via:     sn.key.relay,
 			Chain:   sn.key.chainNext,
 			Current: haveCur && sn.key == cur,
@@ -528,7 +576,11 @@ func controlPathStats(h *HostInfo, now time.Time) []ControlPathStat {
 			HaveRtt: sn.haveTypical,
 			LossPct: roundTenth(sn.loss * 100),
 			AgeS:    int(sn.age / time.Second),
-		})
+		}
+		if br, bok := h.bulkResultFor(sn.key); bok {
+			ps.Bulk = controlBulkStatOf(br, now)
+		}
+		out = append(out, ps)
 	}
 	return out
 }

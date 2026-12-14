@@ -54,13 +54,17 @@ message LinkEntry {
   Addr Peer = 1;
   // Relay VPN address for a relayed path; omitted for a direct path.
   Addr Via = 2;
-  uint32 RttUs = 3;
-  uint32 LossPermille = 4;
-  uint32 AgeS = 5;
-  // True when this path is currently selected for traffic to Peer.
-  bool Active = 6;
   // Second relay VPN address for a 2-hop relay chain; omitted for direct and 1-hop paths.
-  Addr ChainNext = 7;
+  Addr ChainNext = 3;
+  uint32 RttUs = 4;
+  uint32 LossPermille = 5;
+  uint32 AgeS = 6;
+  // Local uplink index for direct paths; 0 = default uplink.
+  uint32 Uplink = 7;
+  // True when this path is currently selected for traffic to Peer.
+  bool Active = 8;
+  // Latest 32 KB bulk transfer probe result: 0 = unmeasured, 1 = ok, 2 = cut, 3 = fail.
+  uint32 BulkState = 9;
 }
 
 message Addr {

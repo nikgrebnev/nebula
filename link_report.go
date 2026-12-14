@@ -16,6 +16,10 @@ import (
 // buildLinkEntries turns rolling path-probe statistics into LinkReport entries.
 // Unanswered paths and measurements older than maxAge are omitted.
 func buildLinkEntries(hosts []*HostInfo, now time.Time, maxAge time.Duration) []*LinkEntry {
+	return buildLinkEntriesGated(hosts, now, maxAge, false)
+}
+
+func buildLinkEntriesGated(hosts []*HostInfo, now time.Time, maxAge time.Duration, bulkGate bool) []*LinkEntry {
 	if maxAge <= 0 {
 		return nil
 	}
@@ -33,6 +37,12 @@ func buildLinkEntries(hosts []*HostInfo, now time.Time, maxAge time.Duration) []
 			}
 			e := linkEntryFor(h, s)
 			e.Active = haveCur && s.key == cur
+			if br, bok := h.bulkResultFor(s.key); bok && now.Sub(br.At) <= bulkProbeBlockTTL {
+				e.BulkState = bulkStateCode(br.State)
+			}
+			if bulkGate && h.bulkBlocked(s.key, now) {
+				e.LossPermille = 1000
+			}
 			out = append(out, e)
 		}
 	}
@@ -85,9 +95,10 @@ type linkReporter struct {
 	w       EncWriter
 	self    netip.Addr // first VPN address of this node
 	amRelay func() bool
-	// chainReady, lowMTU, and selfName are optional hooks set before Start.
+	// chainReady, lowMTU, bulkGate, and selfName are optional hooks set before Start.
 	chainReady    func() bool
 	lowMTU        func() bool
+	bulkGate      func() bool
 	selfName      func() string
 	probeInterval func() time.Duration
 
@@ -141,7 +152,8 @@ func (r *linkReporter) reload(c *config.C, initial bool) {
 // every configured lighthouse, or applies it locally and forwards to sync_with
 // peers when running on a lighthouse.
 func (r *linkReporter) report(now time.Time) {
-	entries := buildLinkEntries(r.hostMap.uniqueHosts(), now, 3*r.probeInterval())
+	bulkGate := r.bulkGate != nil && r.bulkGate()
+	entries := buildLinkEntriesGated(r.hostMap.uniqueHosts(), now, 3*r.probeInterval(), bulkGate)
 	seq := r.seq.Add(1)
 	chunks := chunkBySize(entries, linkReportMaxEntries, linkReportMaxBytes)
 	if len(chunks) == 0 {

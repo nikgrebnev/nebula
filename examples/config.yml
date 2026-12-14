@@ -487,6 +487,19 @@ tun:
   # '_' and '-', up to 63 characters.
   #identity: nebula
 
+# Optional read-only HTTP status endpoint showing active peers, the path in use
+# (direct vs relay vs measured relay pin), per-path RTT/loss stats, and peers
+# actively forwarded through this host.
+#
+#   GET /status        HTML diagnostic page
+#   GET /status.json   machine-readable JSON report
+#   GET /              redirects to /status
+#
+# Bind to loopback or this node's Nebula overlay IP so it is not exposed publicly.
+# Not reloadable.
+#status:
+  #listen: 127.0.0.1:4280
+
 # Configure logging level
 logging:
   # trace, debug, info, warn, or error. Default is info and is reloadable.
@@ -610,6 +623,15 @@ logging:
   # enabled, or 0 (disabled) otherwise. Ignored when rehandshake_interval > 0.
   # Set to 0s to disable explicitly. Reloadable.
   #relay_direct_retry_interval: 3m
+  # How often to run staggered background 32KB bulk transfer probes (30x1152B
+  # TestRequest bursts) per active peer to detect mid-stream DPI cutoffs and
+  # PMTUD blackholes that tiny 16-byte path probes miss. Defaults to 5m when
+  # path_probe_interval is enabled, or 0 (disabled) otherwise. Reloadable.
+  #bulk_probe_interval: 5m
+  # When true, excludes paths with a recent failing/cut 32KB bulk check from
+  # path-probe selection and holds direct-path promotion over a working relay
+  # until direct passes a 32KB check. Default false (observe-only). Reloadable.
+  #bulk_probe_gate: false
 
 # Nebula security group configuration
 firewall:
