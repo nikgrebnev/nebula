@@ -59,6 +59,8 @@ message LinkEntry {
   uint32 AgeS = 5;
   // True when this path is currently selected for traffic to Peer.
   bool Active = 6;
+  // Second relay VPN address for a 2-hop relay chain; omitted for direct and 1-hop paths.
+  Addr ChainNext = 7;
 }
 
 message Addr {
@@ -107,4 +109,9 @@ message NebulaControl {
 
   Addr RelayToAddr = 6;
   Addr RelayFromAddr = 7;
+
+  // Optional second relay VPN address requested by the initiator for a 2-hop relay chain.
+  Addr ChainNext = 8;
+  // Number of transit relays already crossed by this CreateRelayRequest (max 1 accepted).
+  uint32 Transits = 9;
 }

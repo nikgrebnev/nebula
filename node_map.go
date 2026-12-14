@@ -93,13 +93,17 @@ func (lh *LightHouse) detourSnapshot(now time.Time) *detourSnap {
 	return s
 }
 
-// detourRelays returns up to max cheapest single-relay detours to target.
+// detourRelays returns up to max cheapest single-relay detours to target
+// (skipping 2-hop chains, which are queried explicitly via chainDetours).
 func (lh *LightHouse) detourRelays(target netip.Addr, now time.Time, max int) []netip.Addr {
 	if lh == nil || max <= 0 {
 		return nil
 	}
 	var out []netip.Addr
 	for _, d := range lh.detourSnapshot(now).by[target] {
+		if d.Chain.IsValid() {
+			continue
+		}
 		if out = append(out, d.Relay); len(out) == max {
 			break
 		}
@@ -107,9 +111,8 @@ func (lh *LightHouse) detourRelays(target netip.Addr, now time.Time, max int) []
 	return out
 }
 
-// detourCost reports what local detours currently say about reaching target
-// through relay: its estimated cost, whether relay is listed, and whether any
-// detours exist to target.
+// detourCost reports what local single-relay detours currently say about
+// reaching target through relay.
 func (lh *LightHouse) detourCost(target, relay netip.Addr, now time.Time) (cost uint32, listed, any bool) {
 	if lh == nil {
 		return 0, false, false
@@ -119,10 +122,64 @@ func (lh *LightHouse) detourCost(target, relay netip.Addr, now time.Time) (cost 
 		return 0, false, false
 	}
 	for _, d := range snap.by[target] {
+		if d.Chain.IsValid() {
+			continue
+		}
 		any = true
 		if d.Relay == relay && !listed {
 			cost, listed = d.CostUs, true
 		}
 	}
 	return cost, listed, any
+}
+
+// maxChainsPerTarget caps how many 2-hop chains one handshake attempt or probe
+// round may request for a single target.
+const maxChainsPerTarget = 2
+
+// chainDetours returns up to max two-relay detours to target, cheapest first.
+func (lh *LightHouse) chainDetours(target netip.Addr, now time.Time, max int) []detour {
+	if lh == nil || max <= 0 {
+		return nil
+	}
+	var out []detour
+	if snap := lh.detourSnapshot(now); snap != nil {
+		for _, d := range snap.by[target] {
+			if d.Chain.IsValid() {
+				out = appendChain(out, d)
+			}
+		}
+	}
+	if p := lh.pinnedChains.Load(); p != nil {
+		for _, d := range (*p)[target] {
+			if d.Chain.IsValid() {
+				out = appendChain(out, d)
+			}
+		}
+	}
+	if len(out) > max {
+		out = out[:max]
+	}
+	return out
+}
+
+// appendChain appends d unless a chain with the same first relay already exists
+// in out (an endpoint holds one terminal slot per (R1, target)).
+func appendChain(out []detour, d detour) []detour {
+	for _, o := range out {
+		if o.Relay == d.Relay {
+			return out
+		}
+	}
+	return append(out, d)
+}
+
+// chainListed reports whether local detours for target still list relay -> next.
+func (lh *LightHouse) chainListed(target, relay, next netip.Addr, now time.Time) bool {
+	for _, d := range lh.chainDetours(target, now, maxChainsPerTarget) {
+		if d.Relay == relay && d.Chain == next {
+			return true
+		}
+	}
+	return false
 }

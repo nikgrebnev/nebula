@@ -7,10 +7,11 @@ import (
 	"time"
 )
 
-// detour describes one single-relay path from this node to Target via Relay.
+// detour describes one path from this node to Target via Relay (and Chain as
+// the second relay when Target has no single-relay detour).
 type detour struct {
-	Target, Relay netip.Addr
-	CostUs        uint32
+	Target, Relay, Chain netip.Addr
+	CostUs               uint32
 }
 
 // maxDetoursPerTarget caps how many relays a node computes from the map per
@@ -53,14 +54,18 @@ type detourIndex struct {
 	dead   map[netip.Addr]map[netip.Addr]bool
 	relays map[netip.Addr]bool // origins advertising am_relay && !lowMTU
 	nodes  []netip.Addr        // every address seen, sorted
-	// relayNodes is pre-filtered and sorted so detoursFor scans only eligible relays.
+	// relayNodes and chainNodes are pre-filtered and sorted so detour searches
+	// never scan non-relay peers.
 	relayNodes []netip.Addr
+	chainNodes []netip.Addr
+	// chainReady reflects Flags bit 1 (am_relay && !lowMTU && non-empty chain_peers).
+	chainReady map[netip.Addr]bool
 }
 
 // freshDirectEntry reports whether e is a fresh direct measurement (alive or
 // 100%-loss), accounting for both the reporting node's AgeS and time held in the map.
 func freshDirectEntry(origin netip.Addr, e linkEntryView, now time.Time) bool {
-	if e.Via.IsValid() {
+	if e.Via.IsValid() || e.ChainNext.IsValid() {
 		return false
 	}
 	if !e.Peer.IsValid() || e.Peer == origin {
@@ -84,9 +89,10 @@ func usableDetourEntry(origin netip.Addr, e linkEntryView, now time.Time) bool {
 
 func newDetourIndex(rows []linkRowView, now time.Time) *detourIndex {
 	ix := &detourIndex{
-		links:  make(map[netip.Addr]map[netip.Addr]uint32),
-		dead:   make(map[netip.Addr]map[netip.Addr]bool),
-		relays: make(map[netip.Addr]bool),
+		links:      make(map[netip.Addr]map[netip.Addr]uint32),
+		dead:       make(map[netip.Addr]map[netip.Addr]bool),
+		relays:     make(map[netip.Addr]bool),
+		chainReady: make(map[netip.Addr]bool),
 	}
 	seen := make(map[netip.Addr]struct{})
 	for _, r := range rows {
@@ -97,6 +103,7 @@ func newDetourIndex(rows []linkRowView, now time.Time) *detourIndex {
 		lowMTU := r.Flags&linkFlagLowMTU != 0
 		isRelay := r.Flags&linkFlagAmRelay != 0 && !lowMTU
 		ix.relays[r.Origin] = isRelay
+		ix.chainReady[r.Origin] = isRelay && r.Flags&linkFlagChainReady != 0
 		for _, e := range r.Entries {
 			if usableDetourEntry(r.Origin, e, now) {
 				ix.addLink(r.Origin, e)
@@ -114,6 +121,9 @@ func newDetourIndex(rows []linkRowView, now time.Time) *detourIndex {
 	for _, a := range ix.nodes {
 		if ix.relays[a] {
 			ix.relayNodes = append(ix.relayNodes, a)
+		}
+		if ix.chainReady[a] {
+			ix.chainNodes = append(ix.chainNodes, a)
 		}
 	}
 	return ix
@@ -185,8 +195,63 @@ func (ix *detourIndex) detoursFor(self, b netip.Addr) []detour {
 	return out
 }
 
-// computeDetours computes this node's single-relay detours per target from an
-// immutable link-map snapshot.
+// chainDetoursFor computes two-relay detours self -> X -> Y -> b. Only invoked
+// when b has no single-relay detour so chains remain a strict last resort and
+// the candidate search stays restricted to chain-ready relays.
+func (ix *detourIndex) chainDetoursFor(self, b netip.Addr) []detour {
+	firsts, seconds := ix.chainCandidates(self, b)
+	var out []detour
+	for _, x := range firsts {
+		ax, _ := ix.link(self, x)
+		for _, y := range seconds {
+			if y == x {
+				continue
+			}
+			xy, ok := ix.link(x, y)
+			if !ok {
+				continue
+			}
+			yb, _ := ix.link(y, b)
+			out = append(out, detour{Target: b, Relay: x, Chain: y, CostUs: addCostUs(addCostUs(ax, xy), yb)})
+		}
+	}
+	sortChainDetours(out)
+	if len(out) > maxDetoursPerTarget {
+		out = out[:maxDetoursPerTarget]
+	}
+	return out
+}
+
+func (ix *detourIndex) chainCandidates(self, b netip.Addr) (firsts, seconds []netip.Addr) {
+	for _, n := range ix.chainNodes {
+		if n == self || n == b {
+			continue
+		}
+		if _, ok := ix.link(self, n); ok {
+			firsts = append(firsts, n)
+		}
+		if _, ok := ix.link(n, b); ok {
+			seconds = append(seconds, n)
+		}
+	}
+	return firsts, seconds
+}
+
+func sortChainDetours(ds []detour) {
+	sort.Slice(ds, func(i, j int) bool {
+		if ds[i].CostUs != ds[j].CostUs {
+			return ds[i].CostUs < ds[j].CostUs
+		}
+		if c := ds[i].Relay.Compare(ds[j].Relay); c != 0 {
+			return c < 0
+		}
+		return ds[i].Chain.Compare(ds[j].Chain) < 0
+	})
+}
+
+// computeDetours computes this node's detours per target from an immutable
+// link-map snapshot: single-relay detours when available, or two-relay chains
+// only when no single-relay detour exists.
 func computeDetours(rows []linkRowView, self netip.Addr, now time.Time) map[netip.Addr][]detour {
 	res := make(map[netip.Addr][]detour)
 	if !self.IsValid() || len(rows) == 0 {
@@ -199,9 +264,16 @@ func computeDetours(rows []linkRowView, self netip.Addr, now time.Time) map[neti
 		if b == self {
 			continue
 		}
-		if d := ix.detoursFor(self, b); len(d) > 0 {
+		if d := ix.detoursTo(self, b); len(d) > 0 {
 			res[b] = d
 		}
 	}
 	return res
+}
+
+func (ix *detourIndex) detoursTo(self, b netip.Addr) []detour {
+	if d := ix.detoursFor(self, b); len(d) > 0 {
+		return d
+	}
+	return ix.chainDetoursFor(self, b)
 }

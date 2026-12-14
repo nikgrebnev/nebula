@@ -79,13 +79,18 @@ type ControlHostInfo struct {
 	// PinnedRelay is the relay selected by timers.path_probe_interval, or invalid
 	// when traffic follows the normal direct-first routing rules.
 	PinnedRelay netip.Addr `json:"pinnedRelay"`
+	// PinnedChainNext is the second relay when PinnedRelay is a 2-hop chain; zero otherwise.
+	PinnedChainNext netip.Addr `json:"pinnedChainNext,omitzero"`
+	// ChainsThroughMe counts live 2-hop chain links carried on this peer's tunnel.
+	ChainsThroughMe int `json:"chainsThroughMe"`
 	// Paths holds rolling per-path RTT and loss statistics learned by path probing.
 	Paths []ControlPathStat `json:"paths"`
 }
 
 // ControlPathStat summarizes rolling path-probe measurements for one candidate path.
 type ControlPathStat struct {
-	Via     netip.Addr `json:"via"` // invalid means the direct path
+	Via     netip.Addr `json:"via"`            // invalid means the direct path
+	Chain   netip.Addr `json:"chain,omitzero"` // second relay of a 2-hop chain through Via
 	Current bool       `json:"current"`
 	RttMs   float64    `json:"rttMs"`
 	HaveRtt bool       `json:"haveRtt"`
@@ -259,11 +264,12 @@ func (c *Control) RebindUDPServer() {
 	c.f.rebindEpoch.Add(1)
 }
 
-// ControlDetour describes one single-relay detour computed from this host's
-// local link map: reach Target through Relay at estimated CostUs.
+// ControlDetour describes one detour computed from this host's local link map:
+// reach Target through Relay (and Chain when a 2-hop chain) at estimated CostUs.
 type ControlDetour struct {
 	Target netip.Addr `json:"target"`
 	Relay  netip.Addr `json:"relay"`
+	Chain  netip.Addr `json:"chain,omitzero"`
 	CostUs uint32     `json:"costUs"`
 }
 
@@ -288,7 +294,7 @@ func flattenDetours(snap *detourSnap) []ControlDetour {
 	var out []ControlDetour
 	for _, t := range targets {
 		for _, d := range snap.by[t] {
-			out = append(out, ControlDetour{Target: d.Target, Relay: d.Relay, CostUs: d.CostUs})
+			out = append(out, ControlDetour{Target: d.Target, Relay: d.Relay, Chain: d.Chain, CostUs: d.CostUs})
 		}
 	}
 	return out
@@ -482,6 +488,8 @@ func copyHostInfo(h *HostInfo, preferredRanges []netip.Prefix) ControlHostInfo {
 		CurrentRelaysThroughMe: h.relayState.CopyRelayForIps(),
 		CurrentRemote:          h.GetRemote(),
 		PinnedRelay:            h.PinnedRelay(),
+		PinnedChainNext:        h.PinnedChainNext(),
+		ChainsThroughMe:        len(h.relayState.CopyChainRelays()),
 		Paths:                  controlPathStats(h, time.Now()),
 	}
 
@@ -514,6 +522,7 @@ func controlPathStats(h *HostInfo, now time.Time) []ControlPathStat {
 	for _, sn := range snaps {
 		out = append(out, ControlPathStat{
 			Via:     sn.key.relay,
+			Chain:   sn.key.chainNext,
 			Current: haveCur && sn.key == cur,
 			RttMs:   roundTenth(float64(sn.typical) / float64(time.Millisecond)),
 			HaveRtt: sn.haveTypical,

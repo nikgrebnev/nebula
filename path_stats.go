@@ -11,7 +11,8 @@ import (
 
 // pathKey identifies one candidate path to a peer. The zero value is the direct path.
 type pathKey struct {
-	relay netip.Addr
+	relay     netip.Addr
+	chainNext netip.Addr // second relay when the path is a 2-hop chain through relay
 }
 
 // pathOutcomeRounds is the sliding window length used for loss ratio calculations.
@@ -72,7 +73,7 @@ func (s pathStat) lossRatio() float64 {
 
 // key returns the pathKey represented by this probe leg.
 func (l probeLeg) key() pathKey {
-	return pathKey{relay: l.relay}
+	return pathKey{relay: l.relay, chainNext: l.chainNext}
 }
 
 // notePathRound records a finished round under each path measured and prunes
@@ -179,7 +180,10 @@ func (i *HostInfo) pathSnapshots(now time.Time) []pathSnapshot {
 		return nil
 	}
 	slices.SortFunc(out, func(a, b pathSnapshot) int {
-		return a.key.relay.Compare(b.key.relay)
+		if c := a.key.relay.Compare(b.key.relay); c != 0 {
+			return c
+		}
+		return a.key.chainNext.Compare(b.key.chainNext)
 	})
 	return out
 }
@@ -187,7 +191,7 @@ func (i *HostInfo) pathSnapshots(now time.Time) []pathSnapshot {
 // currentPathKey returns the path traffic currently uses for this peer.
 func (i *HostInfo) currentPathKey() (pathKey, bool) {
 	if pin := i.PinnedRelay(); pin.IsValid() {
-		return pathKey{relay: pin}, true
+		return pathKey{relay: pin, chainNext: i.PinnedChainNext()}, true
 	}
 	if i.GetRemote().IsValid() {
 		return pathKey{}, true
@@ -196,6 +200,21 @@ func (i *HostInfo) currentPathKey() (pathKey, bool) {
 		return pathKey{relay: ips[0]}, true
 	}
 	return pathKey{}, false
+}
+
+// statFor looks up path statistics for k, falling back to any recorded path
+// through k.relay when k.chainNext is unset (e.g., an unpinned relay-only peer).
+// Caller holds probeMu.
+func (i *HostInfo) statFor(k pathKey) (pathStat, bool) {
+	if s, ok := i.pathStats[k]; ok || !k.relay.IsValid() {
+		return s, ok
+	}
+	for pk, s := range i.pathStats {
+		if pk.relay == k.relay {
+			return s, true
+		}
+	}
+	return pathStat{}, false
 }
 
 // lossyPathRatio is the threshold (5%) at which a peer's active path counts as lossy.
@@ -210,7 +229,7 @@ func countPathPeers(hosts []*HostInfo) (measured, lossy int) {
 			continue
 		}
 		h.probeMu.Lock()
-		s, have := h.pathStats[k]
+		s, have := h.statFor(k)
 		h.probeMu.Unlock()
 		if !have {
 			continue

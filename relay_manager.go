@@ -24,12 +24,22 @@ type relayManager struct {
 	// useMap allows handshakes and path probes to try relays discovered in the
 	// local link map (relay.use_map).
 	useMap atomic.Bool
+	// chainPeers is the allowlist of peer relays this relay permits 2-hop chains with.
+	chainPeers atomic.Pointer[map[netip.Addr]struct{}]
+	// useChains allows this node, as an endpoint, to request 2-hop chains when no
+	// direct path or single-hop relay succeeds (relay.use_chains).
+	useChains atomic.Bool
 	// lowMTU marks this relay as having a narrow underlay MTU so automatic
 	// map-based detours can skip it.
 	lowMTU atomic.Bool
 	// onFlagChange is an optional hook (wired to linkReporter.Nudge) invoked
 	// when a config reload changes flags advertised in LinkReport.
 	onFlagChange func()
+	// chainLog rate-limits chain refusal log lines per (from, to) pair.
+	chainLog chainLogLimiter
+	// sendControl and startHandshake are optional test hooks (nil in production).
+	sendControl    func(f *Interface, hi *HostInfo, msg []byte)
+	startHandshake func(f *Interface, addr netip.Addr)
 }
 
 func NewRelayManager(ctx context.Context, l *slog.Logger, hostmap *HostMap, c *config.C) *relayManager {
@@ -49,15 +59,18 @@ func NewRelayManager(ctx context.Context, l *slog.Logger, hostmap *HostMap, c *c
 }
 
 func (rm *relayManager) reload(c *config.C, initial bool) error {
-	if initial || c.HasChanged("relay.am_relay") || c.HasChanged("relay.use_relays") || c.HasChanged("relay.low_mtu") || c.HasChanged("relay.use_map") {
+	if initial || c.HasChanged("relay.am_relay") || c.HasChanged("relay.use_relays") || c.HasChanged("relay.low_mtu") ||
+		c.HasChanged("relay.use_map") || c.HasChanged("relay.chain_peers") || c.HasChanged("relay.use_chains") {
 		oldAmRelay := rm.amRelay.Load()
+		oldChainReady := rm.chainReady()
 		oldLowMTU := rm.lowMTU.Load()
 
 		amRelay := c.GetBool("relay.am_relay", false)
 		rm.amRelay.Store(amRelay)
 		// Forwarding for others and using relays of one's own are independent:
 		// a relay host may still need another relay to reach peers it has no
-		// direct path to.
+		// direct path to. 2-hop chains form only between mutually configured
+		// relay.chain_peers and never exceed two transit relays.
 		rm.useRelays.Store(c.GetBool("relay.use_relays", true))
 		rm.lowMTU.Store(c.GetBool("relay.low_mtu", false))
 
@@ -67,11 +80,47 @@ func (rm *relayManager) reload(c *config.C, initial bool) error {
 		}
 		rm.useMap.Store(useMap)
 
-		if !initial && rm.onFlagChange != nil && (oldAmRelay != amRelay || oldLowMTU != rm.lowMTU.Load()) {
+		peers := parseChainPeers(c, rm.l)
+		rm.chainPeers.Store(&peers)
+		rm.useChains.Store(c.GetBool("relay.use_chains", false))
+
+		if !initial && rm.onFlagChange != nil &&
+			(oldAmRelay != amRelay || oldChainReady != rm.chainReady() || oldLowMTU != rm.lowMTU.Load()) {
 			rm.onFlagChange()
 		}
 	}
 	return nil
+}
+
+func parseChainPeers(c *config.C, l *slog.Logger) map[netip.Addr]struct{} {
+	peers := map[netip.Addr]struct{}{}
+	for _, v := range c.GetStringSlice("relay.chain_peers", nil) {
+		a, err := netip.ParseAddr(v)
+		if err != nil {
+			l.Warn("Parse relay.chain_peers entry failed", "peer", v, "error", err)
+			continue
+		}
+		peers[a.Unmap()] = struct{}{}
+	}
+	return peers
+}
+
+func (rm *relayManager) isChainPeer(addr netip.Addr) bool {
+	p := rm.chainPeers.Load()
+	if p == nil {
+		return false
+	}
+	_, ok := (*p)[addr]
+	return ok
+}
+
+func (rm *relayManager) GetUseChains() bool {
+	return rm.useChains.Load()
+}
+
+func (rm *relayManager) chainReady() bool {
+	p := rm.chainPeers.Load()
+	return rm.GetAmRelay() && p != nil && len(*p) > 0
 }
 
 func (rm *relayManager) GetAmRelay() bool {
@@ -94,6 +143,19 @@ func (rm *relayManager) GetLowMTU() bool {
 // asking it to relay traffic for peerAddr. Shared by StartRelays and path
 // probing so lost or disestablished relays can be rebuilt for an established tunnel.
 func (rm *relayManager) requestRelay(f *Interface, hl *slog.Logger, level slog.Level, relayHostInfo *HostInfo, peerAddr netip.Addr) {
+	rm.sendRelayRequest(f, hl, level, relayHostInfo, peerAddr, netip.Addr{})
+}
+
+// requestChainRelay asks hiR1 to establish a 2-hop chain to target via next.
+// Leaves any already-Established single-hop relay on hiR1 untouched.
+func (rm *relayManager) requestChainRelay(f *Interface, hl *slog.Logger, level slog.Level, hiR1 *HostInfo, target, next netip.Addr) {
+	if existing, ok := hiR1.relayState.QueryRelayForByIp(target); ok && existing.State == Established {
+		return
+	}
+	rm.sendRelayRequest(f, hl, level, hiR1, target, next)
+}
+
+func (rm *relayManager) sendRelayRequest(f *Interface, hl *slog.Logger, level slog.Level, relayHostInfo *HostInfo, peerAddr, chainNext netip.Addr) {
 	vpnIp := peerAddr
 	relay := relayHostInfo.vpnAddrs[0]
 
@@ -105,45 +167,28 @@ func (rm *relayManager) requestRelay(f *Interface, hl *slog.Logger, level slog.L
 		if existing.State == Disestablished {
 			relayHostInfo.relayState.UpdateRelayForByIpState(vpnIp, Requested)
 		}
+		chainNext = rm.settleChainNext(f, relayHostInfo, existing, chainNext)
 		idx = existing.LocalIndex
 		hl.Log(context.Background(), level, "Re-send CreateRelay request", "relay", relay.String())
 	} else {
 		var err error
 		idx, err = AddRelay(rm.l, relayHostInfo, rm.hostmap, vpnIp, nil, TerminalType, Requested)
 		if err != nil {
-			// No local relay state was installed, so a CreateRelayRequest would hand the
-			// peer an index we could never resolve. Skip it.
 			hl.Info("Failed to add relay to hostmap", "relay", relay.String(), "error", err)
 			return
 		}
+		if chainNext.IsValid() {
+			relayHostInfo.relayState.SetChainNext(vpnIp, chainNext)
+		}
 	}
 
-	m := NebulaControl{
-		Type:                NebulaControl_CreateRelayRequest,
-		InitiatorRelayIndex: idx,
+	v := cert.Version2
+	if c := relayHostInfo.GetCert(); c != nil {
+		v = c.Certificate.Version()
 	}
-
-	switch relayHostInfo.GetCert().Certificate.Version() {
-	case cert.Version1:
-		if !f.myVpnAddrs[0].Is4() {
-			hl.Error("can not establish v1 relay with a v6 network because the relay is not running a current nebula version")
-			return
-		}
-
-		if !vpnIp.Is4() {
-			hl.Error("can not establish v1 relay with a v6 remote network because the relay is not running a current nebula version")
-			return
-		}
-
-		b := f.myVpnAddrs[0].As4()
-		m.OldRelayFromAddr = binary.BigEndian.Uint32(b[:])
-		b = vpnIp.As4()
-		m.OldRelayToAddr = binary.BigEndian.Uint32(b[:])
-	case cert.Version2:
-		m.RelayFromAddr = netAddrToProtoAddr(f.myVpnAddrs[0])
-		m.RelayToAddr = netAddrToProtoAddr(vpnIp)
-	default:
-		hl.Error("Unknown certificate version found while creating relay")
+	m, err := buildRelayRequest(v, idx, f.myVpnAddrs[0], vpnIp, chainNext)
+	if err != nil {
+		hl.Error("Failed to build the CreateRelayRequest", "relay", relay.String(), "error", err)
 		return
 	}
 
@@ -151,15 +196,73 @@ func (rm *relayManager) requestRelay(f *Interface, hl *slog.Logger, level slog.L
 	if err != nil {
 		hl.Error("Failed to marshal Control message to create relay", "error", err)
 	} else {
-		// This must send over relayHostInfo, not over hm.Hosts[ip]
-		f.SendMessageToHostInfo(header.Control, 0, relayHostInfo, msg, make([]byte, 12), make([]byte, mtu))
+		rm.sendToHost(f, relayHostInfo, msg)
 		rm.l.Log(context.Background(), level, "send CreateRelayRequest",
 			"relayFrom", f.myVpnAddrs[0],
 			"relayTo", vpnIp,
 			"initiatorRelayIndex", idx,
 			"relay", relay,
+			"chainNext", chainNext,
 		)
 	}
+}
+
+func (rm *relayManager) settleChainNext(f *Interface, hi *HostInfo, existing *Relay, chainNext netip.Addr) netip.Addr {
+	peer := existing.PeerAddr
+	if chainNext.IsValid() {
+		hi.relayState.SetChainNext(peer, chainNext)
+		return chainNext
+	}
+	if !existing.ChainNext.IsValid() {
+		return chainNext
+	}
+	if f.lightHouse.chainListed(peer, hi.vpnAddrs[0], existing.ChainNext, time.Now()) {
+		return existing.ChainNext
+	}
+	hi.relayState.SetChainNext(peer, netip.Addr{})
+	return netip.Addr{}
+}
+
+func buildRelayRequest(v cert.Version, idx uint32, from, to netip.Addr, chainNext ...netip.Addr) (NebulaControl, error) {
+	m := NebulaControl{
+		Type:                NebulaControl_CreateRelayRequest,
+		InitiatorRelayIndex: idx,
+	}
+	if len(chainNext) > 0 && chainNext[0].IsValid() {
+		m.ChainNext = netAddrToProtoAddr(chainNext[0])
+	}
+	switch v {
+	case cert.Version1:
+		if !from.Is4() || !to.Is4() {
+			return m, fmt.Errorf("can not establish a v1 relay between %s and %s: the relay is not running a current nebula version", from, to)
+		}
+		b := from.As4()
+		m.OldRelayFromAddr = binary.BigEndian.Uint32(b[:])
+		b = to.As4()
+		m.OldRelayToAddr = binary.BigEndian.Uint32(b[:])
+	case cert.Version2:
+		m.RelayFromAddr = netAddrToProtoAddr(from)
+		m.RelayToAddr = netAddrToProtoAddr(to)
+	default:
+		return m, errors.New("unknown certificate version found while creating relay")
+	}
+	return m, nil
+}
+
+func (rm *relayManager) sendToHost(f *Interface, hi *HostInfo, msg []byte) {
+	if rm.sendControl != nil {
+		rm.sendControl(f, hi, msg)
+		return
+	}
+	f.SendMessageToHostInfo(header.Control, 0, hi, msg, make([]byte, 12), make([]byte, mtu))
+}
+
+func (rm *relayManager) handshakeWith(f *Interface, addr netip.Addr) {
+	if rm.startHandshake != nil {
+		rm.startHandshake(f, addr)
+		return
+	}
+	f.Handshake(addr)
 }
 
 // StartRelays drives the relay-establishment side of an outbound handshake attempt.
@@ -173,6 +276,7 @@ func (rm *relayManager) StartRelays(f *Interface, vpnIp netip.Addr, hh *Handshak
 	if rm.GetUseRelays() {
 		relays = rm.addMapRelays(f, vpnIp, hostinfo.remotes.CopyRelays(), hh.counter, time.Now())
 	}
+	rm.startChains(f, vpnIp, hh, relays, now, later)
 	if len(relays) == 0 {
 		hh.lastRelays = nil
 		return
@@ -250,42 +354,21 @@ func (rm *relayManager) StartRelays(f *Interface, vpnIp netip.Addr, hh *Handshak
 func AddRelay(l *slog.Logger, relayHostInfo *HostInfo, hm *HostMap, vpnIp netip.Addr, remoteIdx *uint32, relayType int, state int) (uint32, error) {
 	hm.Lock()
 	defer hm.Unlock()
-	for range 32 {
-		index, err := generateIndex(l)
-		if err != nil {
-			return 0, err
-		}
-
-		_, inRelays := hm.Relays[index]
-		if !inRelays {
-			// Avoid standing up a relay that can't be used since only the primary hostinfo
-			// will be pointed to by the relay logic
-			//TODO: if there was an existing primary and it had relay state, should we merge?
-			if !hm.unlockedMakePrimary(relayHostInfo) {
-				// The tunnel was torn down after the caller grabbed relayHostInfo. A relay standing
-				// on an unlinked hostinfo would never carry traffic, and its Relays entry could
-				// never be reclaimed since the delete-time cleanup has already run.
-				return 0, errors.New("relay hostinfo is no longer in the hostmap")
-			}
-
-			hm.Relays[index] = relayHostInfo
-			newRelay := Relay{
-				Type:       relayType,
-				State:      state,
-				LocalIndex: index,
-				PeerAddr:   vpnIp,
-			}
-
-			if remoteIdx != nil {
-				newRelay.RemoteIndex = *remoteIdx
-			}
-			relayHostInfo.relayState.InsertRelay(vpnIp, index, &newRelay)
-
-			return index, nil
-		}
+	index, err := hm.unlockedNewRelayIndex(l, relayHostInfo)
+	if err != nil {
+		return 0, err
 	}
-
-	return 0, errors.New("failed to generate unique localIndexId")
+	newRelay := Relay{
+		Type:       relayType,
+		State:      state,
+		LocalIndex: index,
+		PeerAddr:   vpnIp,
+	}
+	if remoteIdx != nil {
+		newRelay.RemoteIndex = *remoteIdx
+	}
+	relayHostInfo.relayState.InsertRelay(vpnIp, index, &newRelay)
+	return index, nil
 }
 
 // EstablishRelay updates a Requested Relay to become an Established Relay, which can pass traffic. wasRequested reports
@@ -387,22 +470,18 @@ func (rm *relayManager) handleCreateRelayResponse(v cert.Version, h *HostInfo, f
 			// use it from there.
 			return
 		}
-		// The relay I asked for is up; a handshake waiting on it can go now.
-		f.handshakeManager.relayEstablished(relay.PeerAddr, h.vpnAddrs[0], func(p []byte) error {
-			f.sendHandshakeVia(h, relay, p)
-			return nil
-		})
+		if f.handshakeManager != nil {
+			// The relay I asked for is up; a handshake waiting on it can go now.
+			f.handshakeManager.relayEstablished(relay.PeerAddr, h.vpnAddrs[0], func(p []byte) error {
+				f.sendHandshakeVia(h, relay, p)
+				return nil
+			})
+		}
 		return
 	}
-	// I'm the middle man. Let the initiator know that the I've established the relay they requested.
-	peerHostInfo := rm.hostmap.QueryVpnAddr(relay.PeerAddr)
-	if peerHostInfo == nil {
-		rm.l.Error("Can't find a HostInfo for peer", "relayTo", relay.PeerAddr)
-		return
-	}
-	peerRelay, ok := peerHostInfo.relayState.QueryForwardingByIp(relayTo)
+	// I'm the middle man. Let the initiator know that I've established the relay they requested.
+	peerHostInfo, peerRelay, ok := rm.pairedHalf(relay, relayTo)
 	if !ok {
-		rm.l.Error("peerRelay does not have Relay state for relayTo", "relayTo", peerHostInfo.vpnAddrs[0])
 		return
 	}
 	switch peerRelay.State {
@@ -410,49 +489,58 @@ func (rm *relayManager) handleCreateRelayResponse(v cert.Version, h *HostInfo, f
 		// I initiated the request to this peer, but haven't heard back from the peer yet. I must wait for this peer
 		// to respond to complete the connection.
 	case PeerRequested, Disestablished, Established:
-		peerHostInfo.relayState.UpdateForwardingByIpState(relayTo, Established)
-		resp := NebulaControl{
-			Type:                NebulaControl_CreateRelayResponse,
-			ResponderRelayIndex: peerRelay.LocalIndex,
-			InitiatorRelayIndex: peerRelay.RemoteIndex,
-		}
+		peerHostInfo.relayState.UpdateRelayForByIdxState(peerRelay.LocalIndex, Established)
+		rm.sendRelayResponse(v, f, peerHostInfo, peerRelay, m)
+	}
+}
 
-		peer := peerHostInfo.vpnAddrs[0]
-		if v == cert.Version1 {
-			if !peer.Is4() {
-				rm.l.Error("Refusing to CreateRelayResponse for a v1 relay with an ipv6 address",
-					"relayFrom", peer,
-					"relayTo", relayTo,
-					"initiatorRelayIndex", resp.InitiatorRelayIndex,
-					"responderRelayIndex", resp.ResponderRelayIndex,
-					"vpnAddrs", peerHostInfo.vpnAddrs,
-				)
-				return
-			}
-
-			b := peer.As4()
-			resp.OldRelayFromAddr = binary.BigEndian.Uint32(b[:])
-			b = relayTo.As4()
-			resp.OldRelayToAddr = binary.BigEndian.Uint32(b[:])
-		} else {
-			resp.RelayFromAddr = netAddrToProtoAddr(peer)
-			resp.RelayToAddr = m.RelayToAddr
-		}
-
-		msg, err := resp.Marshal()
-		if err != nil {
-			rm.l.Error("relayManager Failed to marshal Control CreateRelayResponse message to create relay", "error", err)
+func (rm *relayManager) sendRelayResponse(v cert.Version, f *Interface, peerHostInfo *HostInfo, peerRelay *Relay, m *NebulaControl) {
+	resp := NebulaControl{
+		Type:                NebulaControl_CreateRelayResponse,
+		ResponderRelayIndex: peerRelay.LocalIndex,
+		InitiatorRelayIndex: peerRelay.RemoteIndex,
+	}
+	from, to := responseAddrs(peerHostInfo, peerRelay, m)
+	if v == cert.Version1 {
+		if !from.Is4() || !to.Is4() {
+			rm.l.Error("Refusing to CreateRelayResponse for a v1 relay with an ipv6 address",
+				"relayFrom", from,
+				"relayTo", to,
+				"initiatorRelayIndex", resp.InitiatorRelayIndex,
+				"responderRelayIndex", resp.ResponderRelayIndex,
+				"vpnAddrs", peerHostInfo.vpnAddrs,
+			)
 			return
 		}
-		f.SendMessageToHostInfo(header.Control, 0, peerHostInfo, msg, make([]byte, 12), make([]byte, mtu))
-		rm.l.Info("send CreateRelayResponse",
-			"relayFrom", peer,
-			"relayTo", relayTo,
-			"initiatorRelayIndex", resp.InitiatorRelayIndex,
-			"responderRelayIndex", resp.ResponderRelayIndex,
-			"vpnAddrs", peerHostInfo.vpnAddrs,
-		)
+		b := from.As4()
+		resp.OldRelayFromAddr = binary.BigEndian.Uint32(b[:])
+		b = to.As4()
+		resp.OldRelayToAddr = binary.BigEndian.Uint32(b[:])
+	} else {
+		resp.RelayFromAddr = netAddrToProtoAddr(from)
+		resp.RelayToAddr = netAddrToProtoAddr(to)
 	}
+
+	msg, err := resp.Marshal()
+	if err != nil {
+		rm.l.Error("relayManager Failed to marshal Control CreateRelayResponse message to create relay", "error", err)
+		return
+	}
+	rm.sendToHost(f, peerHostInfo, msg)
+	rm.l.Info("send CreateRelayResponse",
+		"relayFrom", from,
+		"relayTo", to,
+		"initiatorRelayIndex", resp.InitiatorRelayIndex,
+		"responderRelayIndex", resp.ResponderRelayIndex,
+		"vpnAddrs", peerHostInfo.vpnAddrs,
+	)
+}
+
+func responseAddrs(peerHI *HostInfo, half *Relay, m *NebulaControl) (from, to netip.Addr) {
+	if half.InChain() {
+		return half.Chain.from, half.Chain.to
+	}
+	return peerHI.vpnAddrs[0], protoAddrToNetAddr(m.RelayToAddr)
 }
 
 func (rm *relayManager) handleCreateRelayRequest(v cert.Version, h *HostInfo, f *Interface, m *NebulaControl) {
@@ -472,6 +560,13 @@ func (rm *relayManager) handleCreateRelayRequest(v cert.Version, h *HostInfo, f 
 	// an issue migrating relays over to newly re-handshaked host info objects.
 	if f.myVpnAddrsTable.Contains(from) {
 		logMsg.Error("Discarding relay request from myself", "myIP", from)
+		return
+	}
+
+	// A request with Transits > 0 is the second hop of a 2-hop chain; R2
+	// enforces Transits == 1 and mutual relay.chain_peers membership.
+	if m.Transits > 0 {
+		rm.handleChainHop(v, h, f, m, from, target)
 		return
 	}
 
@@ -559,6 +654,10 @@ func (rm *relayManager) handleCreateRelayRequest(v cert.Version, h *HostInfo, f 
 		if !rm.GetAmRelay() {
 			return
 		}
+		if m.ChainNext != nil {
+			rm.handleChainRequest(v, h, f, m, from, target)
+			return
+		}
 		if !slices.Contains(h.vpnAddrs, from) {
 			logMsg.Info("Discarding relay request where relayFrom is not the sending peer")
 			return
@@ -567,11 +666,14 @@ func (rm *relayManager) handleCreateRelayRequest(v cert.Version, h *HostInfo, f 
 		if peer == nil {
 			// Try to establish a connection to this host. If we get a future relay request,
 			// we'll be ready!
-			f.Handshake(target)
+			rm.handshakeWith(f, target)
 			return
 		}
 		if !peer.GetRemote().IsValid() {
 			// Only create relays to peers for whom I have a direct connection
+			return
+		}
+		if !rm.settleSingleHopSlots(h, peer, from, target, time.Now(), logMsg) {
 			return
 		}
 		var index uint32
@@ -618,7 +720,7 @@ func (rm *relayManager) handleCreateRelayRequest(v cert.Version, h *HostInfo, f 
 		if err != nil {
 			logMsg.Error("relayManager Failed to marshal Control message to create relay", "error", err)
 		} else {
-			f.SendMessageToHostInfo(header.Control, 0, peer, msg, make([]byte, 12), make([]byte, mtu))
+			rm.sendToHost(f, peer, msg)
 			rm.l.Info("send CreateRelayRequest",
 				"relayFrom", h.vpnAddrs[0],
 				"relayTo", target,
@@ -628,14 +730,22 @@ func (rm *relayManager) handleCreateRelayRequest(v cert.Version, h *HostInfo, f 
 			)
 		}
 
-		// Also track the half-created Relay state just received
-		_, ok = h.relayState.QueryForwardingByIp(target)
-		if !ok {
-			_, err := AddRelay(rm.l, h, f.hostMap, target, &m.InitiatorRelayIndex, ForwardingType, PeerRequested)
-			if err != nil {
-				logMsg.Error("relayManager Failed to allocate a local index for relay", "error", err)
-				return
-			}
+		// Also track the half-created Relay state just received and pair both halves
+		idxFrom, ok := rm.ensureSenderHalf(h, target, m.InitiatorRelayIndex, f.hostMap, logMsg)
+		if ok {
+			rm.pairForwardingHalves(peer, index, h, idxFrom)
 		}
 	}
+}
+
+func (rm *relayManager) ensureSenderHalf(h *HostInfo, target netip.Addr, initiatorIdx uint32, hm *HostMap, logMsg *slog.Logger) (uint32, bool) {
+	if fromRelay, ok := h.relayState.QueryForwardingByIp(target); ok {
+		return fromRelay.LocalIndex, true
+	}
+	idx, err := AddRelay(rm.l, h, hm, target, &initiatorIdx, ForwardingType, PeerRequested)
+	if err != nil {
+		logMsg.Error("relayManager Failed to allocate a local index for relay", "error", err)
+		return 0, false
+	}
+	return idx, true
 }

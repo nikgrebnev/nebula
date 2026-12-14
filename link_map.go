@@ -22,7 +22,7 @@ const linkRowMaxEntries = 1024
 
 // linkKey identifies one measured path from a row's origin.
 type linkKey struct {
-	peer, via netip.Addr // invalid via = direct path
+	peer, via, chainNext netip.Addr // invalid via = direct path; valid chainNext = 2-hop chain
 }
 
 type linkSample struct {
@@ -167,7 +167,7 @@ func (r *linkRow) addEntry(origin netip.Addr, seq uint64, sameSeq bool, e *LinkE
 	if !peer.IsValid() || peer.IsUnspecified() || peer == origin {
 		return false, false
 	}
-	k := linkKey{peer: peer, via: optionalLinkAddr(e.Via)}
+	k := linkKey{peer: peer, via: optionalLinkAddr(e.Via), chainNext: optionalLinkAddr(e.ChainNext)}
 	if old, ok := r.entries[k]; ok {
 		if sameSeq && old.seq == seq {
 			return false, false
@@ -247,7 +247,7 @@ func (m *linkMap) expireLocked(now time.Time) {
 }
 
 type linkEntryView struct {
-	Peer, Via                 netip.Addr
+	Peer, Via, ChainNext      netip.Addr
 	RttUs, LossPermille, AgeS uint32
 	Active                    bool
 	At                        time.Time
@@ -287,7 +287,7 @@ func (r *linkRow) view(origin netip.Addr, now time.Time) linkRowView {
 			continue
 		}
 		v.Entries = append(v.Entries, linkEntryView{
-			Peer: k.peer, Via: k.via,
+			Peer: k.peer, Via: k.via, ChainNext: k.chainNext,
 			RttUs: s.rttUs, LossPermille: s.lossPermille, AgeS: s.ageS, Active: s.active, At: s.at,
 		})
 	}
@@ -299,7 +299,10 @@ func linkEntryLess(a, b linkEntryView) bool {
 	if c := a.Peer.Compare(b.Peer); c != 0 {
 		return c < 0
 	}
-	return a.Via.Compare(b.Via) < 0
+	if c := a.Via.Compare(b.Via); c != 0 {
+		return c < 0
+	}
+	return a.ChainNext.Compare(b.ChainNext) < 0
 }
 
 // handleLinkReport stores a node's measured link report. Origin is always

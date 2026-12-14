@@ -305,3 +305,36 @@ func Test_RelayManager_LowMTUReloadNudgesReporter(t *testing.T) {
 	assert.True(t, rm.GetLowMTU())
 	assert.Equal(t, 1, nudged)
 }
+
+func Test_LinkReporter_ChainReadyFlag(t *testing.T) {
+	cases := []struct {
+		name       string
+		amRelay    bool
+		chainReady func() bool
+		want       uint32
+	}{
+		{"relay, not chain ready", true, func() bool { return false }, linkFlagAmRelay},
+		{"relay and chain ready", true, func() bool { return true }, linkFlagAmRelay | linkFlagChainReady},
+		{"hook unset", true, nil, linkFlagAmRelay},
+		{"neither", false, nil, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			am := tc.amRelay
+			r := &linkReporter{amRelay: func() bool { return am }, chainReady: tc.chainReady}
+			assert.Equal(t, tc.want, r.flags())
+		})
+	}
+}
+
+func Test_RelayManager_ChainReadyReachesReport(t *testing.T) {
+	l := test.NewLogger()
+	c := config.NewC(l)
+	require.NoError(t, c.LoadString("relay:\n  am_relay: true\n  chain_peers: [100.64.0.2]\n"))
+	rm := NewRelayManager(t.Context(), l, newHostMap(l), c)
+	r := &linkReporter{amRelay: rm.GetAmRelay, chainReady: rm.chainReady}
+	assert.Equal(t, linkFlagAmRelay|linkFlagChainReady, r.flags())
+	res := c.ReloadConfigString("relay:\n  am_relay: true\n")
+	require.NoError(t, res.Err)
+	assert.Equal(t, linkFlagAmRelay, r.flags())
+}

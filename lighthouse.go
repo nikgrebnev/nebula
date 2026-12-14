@@ -98,6 +98,8 @@ type LightHouse struct {
 	nodeMap *linkMap
 	// detours caches the latest locally computed detour snapshot; replaced atomically.
 	detours atomic.Pointer[detourSnap]
+	// pinnedChains holds injected two-relay detours for e2e tests; empty in production.
+	pinnedChains atomic.Pointer[map[netip.Addr][]detour]
 	// lastMapPushWarn rate-limits debug logs for MapPush messages from non-lighthouses.
 	lastMapPushWarn atomic.Int64
 	// syncWith lists peer lighthouses to exchange LinkReportForward messages with.

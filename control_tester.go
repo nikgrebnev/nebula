@@ -4,6 +4,7 @@ package nebula
 
 import (
 	"net/netip"
+	"slices"
 	"time"
 
 	"github.com/slackhq/nebula/header"
@@ -219,4 +220,55 @@ func (c *Control) NodeMapRow(origin netip.Addr) (int, uint64) {
 		}
 	}
 	return -1, 0
+}
+
+// InjectChainDetour adds a synthetic two-relay detour to target (through relay,
+// then next) for e2e tests.
+func (c *Control) InjectChainDetour(target, relay, next netip.Addr) {
+	lh := c.f.lightHouse
+	for {
+		old := lh.pinnedChains.Load()
+		m := map[netip.Addr][]detour{}
+		if old != nil {
+			for k, v := range *old {
+				m[k] = slices.Clone(v)
+			}
+		}
+		m[target] = append(m[target], detour{Target: target, Relay: relay, Chain: next})
+		if lh.pinnedChains.CompareAndSwap(old, &m) {
+			return
+		}
+	}
+}
+
+// TestRelay is a snapshot of one relay record for e2e inspection of chain fields.
+type TestRelay struct {
+	Type      int
+	State     int
+	PeerAddr  netip.Addr
+	ChainFrom netip.Addr
+	ChainTo   netip.Addr
+	ChainLink bool
+	ChainNext netip.Addr
+}
+
+// GetRelayRecords returns every relay record kept on the tunnel to peer
+// (including chain links), or nil when no tunnel exists.
+func (c *Control) GetRelayRecords(peer netip.Addr) []TestRelay {
+	hi := c.f.hostMap.QueryVpnAddr(peer)
+	if hi == nil {
+		return nil
+	}
+	rs := &hi.relayState
+	rs.RLock()
+	defer rs.RUnlock()
+	var out []TestRelay
+	for _, r := range rs.relayForByIdx {
+		out = append(out, TestRelay{
+			Type: r.Type, State: r.State, PeerAddr: r.PeerAddr,
+			ChainFrom: r.Chain.from, ChainTo: r.Chain.to,
+			ChainLink: r.ChainLink, ChainNext: r.ChainNext,
+		})
+	}
+	return out
 }

@@ -176,7 +176,7 @@ func pruneMarks(marks map[netip.Addr]sentMark, rows []linkRowView) {
 func mapPushEntries(r linkRowView, now time.Time) []*LinkEntry {
 	var out []*LinkEntry
 	for _, e := range r.Entries {
-		if e.Via.IsValid() {
+		if e.Via.IsValid() || e.ChainNext.IsValid() {
 			continue
 		}
 		held := max(int64(now.Sub(e.At)/time.Second), 0)

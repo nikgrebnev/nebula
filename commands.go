@@ -79,6 +79,9 @@ type relayOutput struct {
 
 type relaysOutput struct {
 	Relays []*relayOutput
+	// Chains lists 2-hop relay chain links carried by this host, formatted as
+	// "chain from->to via <peer>".
+	Chains []string `json:",omitempty"`
 }
 
 type versionInfo struct {
@@ -594,7 +597,24 @@ func runPrintRelays(ifce *Interface) any {
 		}
 	}
 
+	co.Chains = chainLines(relays)
 	return co
+}
+
+func chainLines(relays map[uint32]*HostInfo) []string {
+	seen := map[*HostInfo]struct{}{}
+	var lines []string
+	for _, hi := range relays {
+		if _, done := seen[hi]; done {
+			continue
+		}
+		seen[hi] = struct{}{}
+		for _, r := range hi.relayState.CopyChainRelays() {
+			lines = append(lines, fmt.Sprintf("chain %s->%s via %s", r.Chain.from, r.Chain.to, hi.vpnAddrs[0]))
+		}
+	}
+	sort.Strings(lines)
+	return lines
 }
 
 func runPrintTunnel(ifce *Interface, a []string) (commands.Result, error) {

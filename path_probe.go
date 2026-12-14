@@ -41,9 +41,14 @@ const (
 type probeLeg struct {
 	// relay is the relay this leg traverses. An invalid address means the direct remote.
 	relay netip.Addr
-	rtt   time.Duration
-	got   bool
+	// chainNext is the second relay when this leg is a 2-hop chain through relay.
+	chainNext netip.Addr
+	rtt       time.Duration
+	got       bool
 }
+
+// isChain reports whether the leg traverses two relays.
+func (l probeLeg) isChain() bool { return l.chainNext.IsValid() }
 
 // pathProbeState tracks an in-flight probe round for one peer.
 type pathProbeState struct {
@@ -75,11 +80,31 @@ func (i *HostInfo) PinnedRelay() netip.Addr {
 // pinRelay pins traffic for this peer through addr even when a direct remote
 // exists. Passing the zero Addr clears the pin.
 func (i *HostInfo) pinRelay(addr netip.Addr) {
-	if !addr.IsValid() {
+	i.pinPath(addr, netip.Addr{})
+}
+
+// PinnedChainNext returns the second relay of the chain traffic for this peer
+// is pinned to, or the zero Addr when the pin is not a 2-hop chain.
+func (i *HostInfo) PinnedChainNext() netip.Addr {
+	if p := i.pinnedChainNext.Load(); p != nil {
+		return *p
+	}
+	return netip.Addr{}
+}
+
+// pinPath pins traffic to relay (and records next when the pin is a 2-hop chain).
+func (i *HostInfo) pinPath(relay, next netip.Addr) {
+	if !relay.IsValid() {
+		i.pinnedChainNext.Store(nil)
 		i.pinnedRelay.Store(nil)
 		return
 	}
-	i.pinnedRelay.Store(&addr)
+	if next.IsValid() {
+		i.pinnedChainNext.Store(&next)
+	} else {
+		i.pinnedChainNext.Store(nil)
+	}
+	i.pinnedRelay.Store(&relay)
 }
 
 // emergencyProbeCanStart reports whether a silent tunnel may trigger an immediate
@@ -139,13 +164,19 @@ func (i *HostInfo) probeDue(now time.Time, interval time.Duration) bool {
 // Single-path peers are still probed in measureOnly mode so RTT and loss metrics
 // are collected consistently for every active tunnel without altering routing.
 func (i *HostInfo) startPathProbe(round uint64, now time.Time, relays []netip.Addr) []probeLeg {
+	return i.startPathProbeChains(round, now, relays, nil)
+}
+
+// startPathProbeChains opens a probe round where relays present in chains map
+// to their second relay hop.
+func (i *HostInfo) startPathProbeChains(round uint64, now time.Time, relays []netip.Addr, chains map[netip.Addr]netip.Addr) []probeLeg {
 	legs := make([]probeLeg, 0, len(relays)+1)
 	if i.GetRemote().IsValid() {
 		// Direct remote is always leg 0 when present.
 		legs = append(legs, probeLeg{})
 	}
 	for _, r := range relays {
-		legs = append(legs, probeLeg{relay: r})
+		legs = append(legs, probeLeg{relay: r, chainNext: chains[r]})
 	}
 	if len(legs) == 0 {
 		return nil
@@ -253,7 +284,7 @@ func carryPathPreference(prev, next *HostInfo) {
 		return
 	}
 	if pin := prev.PinnedRelay(); pin.IsValid() {
-		next.pinRelay(pin)
+		next.pinPath(pin, prev.PinnedChainNext())
 	}
 	prev.probeMu.Lock()
 	seenRelay, seenCost := prev.mapSeenRelay, prev.mapSeenCost
@@ -369,4 +400,13 @@ func (i *HostInfo) noteMap(o mapObs, now time.Time) bool {
 	i.mapWarnAt = now
 	i.lastProbeAt = time.Time{}
 	return true
+}
+
+// dropChainsWhenSingleHop removes 2-hop chain legs whenever any direct or
+// single-relay leg answered, ensuring chains remain a strict last resort.
+func dropChainsWhenSingleHop(live []probeLeg) []probeLeg {
+	if !slices.ContainsFunc(live, func(l probeLeg) bool { return !l.isChain() }) {
+		return live
+	}
+	return slices.DeleteFunc(live, probeLeg.isChain)
 }

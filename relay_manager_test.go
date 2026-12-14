@@ -269,3 +269,52 @@ func TestTerminalAndForwardingCoexistSamePeer(t *testing.T) {
 	require.True(t, ok, "forwarding half on B for A must survive terminal request A -> Self via B")
 	assert.Equal(t, fwdB.LocalIndex, fwdBAfter.LocalIndex)
 }
+
+func TestRelayManagerChainKeys(t *testing.T) {
+	a1, a2 := netip.MustParseAddr("100.64.0.2"), netip.MustParseAddr("100.64.0.3")
+	cases := []struct {
+		name      string
+		yaml      string
+		wantPeers []netip.Addr
+		wantUse   bool
+		wantReady bool
+		notPeer   netip.Addr
+	}{
+		{"defaults", "relay:\n  am_relay: true\n", nil, false, false, a1},
+		{"list", "relay:\n  am_relay: true\n  chain_peers: [100.64.0.2, 100.64.0.3]\n  use_chains: true\n", []netip.Addr{a1, a2}, true, true, netip.MustParseAddr("100.64.0.9")},
+		{"bad address skipped", "relay:\n  am_relay: true\n  chain_peers: [nonsense, 100.64.0.2]\n", []netip.Addr{a1}, false, true, a2},
+		{"list without am_relay", "relay:\n  chain_peers: [100.64.0.2]\n", []netip.Addr{a1}, false, false, a2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l := test.NewLogger()
+			c := config.NewC(l)
+			require.NoError(t, c.LoadString(tc.yaml))
+			rm := NewRelayManager(t.Context(), l, newHostMap(l), c)
+			for _, p := range tc.wantPeers {
+				assert.True(t, rm.isChainPeer(p), p.String())
+			}
+			assert.False(t, rm.isChainPeer(tc.notPeer))
+			require.NotNil(t, rm.chainPeers.Load(), "empty list must be an empty map, not nil")
+			assert.Equal(t, tc.wantUse, rm.GetUseChains())
+			assert.Equal(t, tc.wantReady, rm.chainReady())
+		})
+	}
+
+	t.Run("reload", func(t *testing.T) {
+		l := test.NewLogger()
+		c := config.NewC(l)
+		require.NoError(t, c.LoadString("relay:\n  am_relay: true\n  chain_peers: [100.64.0.2]\n"))
+		rm := NewRelayManager(t.Context(), l, newHostMap(l), c)
+		require.True(t, rm.chainReady())
+		res := c.ReloadConfigString("relay:\n  am_relay: true\n  chain_peers: [100.64.0.3]\n  use_chains: true\n")
+		require.NoError(t, res.Err)
+		assert.False(t, rm.isChainPeer(a1))
+		assert.True(t, rm.isChainPeer(a2))
+		assert.True(t, rm.GetUseChains())
+		res = c.ReloadConfigString("relay:\n  am_relay: true\n")
+		require.NoError(t, res.Err)
+		assert.False(t, rm.chainReady())
+		assert.False(t, rm.GetUseChains())
+	})
+}

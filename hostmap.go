@@ -51,7 +51,23 @@ type Relay struct {
 	LocalIndex  uint32
 	RemoteIndex uint32
 	PeerAddr    netip.Addr
+
+	// PairIdx is the LocalIndex of the partner half of a forwarding relay.
+	// Forwarding follows the pair first so 2-hop chain halves never depend on
+	// address lookups.
+	PairIdx uint32
+	HasPair bool
+	// Chain identifies the endpoints (from, to) on both halves of a 2-hop chain.
+	Chain chainKey
+	// ChainLink marks the inter-relay half facing the peer relay (stored in
+	// RelayState.chain rather than forwardingByAddr/relayForByAddr).
+	ChainLink bool
+	// ChainNext is set on an initiator's terminal relay when requesting a 2-hop chain.
+	ChainNext netip.Addr
 }
+
+// InChain reports whether this relay record belongs to a 2-hop chain.
+func (r *Relay) InChain() bool { return r.Chain.valid() }
 
 type HostMap struct {
 	sync.RWMutex  //Because we concurrently read and write to our maps
@@ -86,25 +102,33 @@ type RelayState struct {
 	// mutual relay peers never overwrite each other's entries for the same PeerAddr.
 	relayForByAddr   map[netip.Addr]*Relay // Terminal relays keyed by PeerAddr
 	forwardingByAddr map[netip.Addr]*Relay // Forwarding halves keyed by PeerAddr (lazy)
-	relayForByIdx    map[uint32]*Relay     // Every relay (terminal and forwarding) keyed by LocalIndex
+	chain            map[chainKey]*Relay   // Inter-relay 2-hop chain links keyed by (from, to) (lazy)
+	relayForByIdx    map[uint32]*Relay     // Every relay (terminal, forwarding, and chain) keyed by LocalIndex
 }
 
 func (rs *RelayState) store(r *Relay) {
+	if rs.relayForByIdx == nil {
+		rs.relayForByIdx = make(map[uint32]*Relay)
+	}
+	rs.relayForByIdx[r.LocalIndex] = r
+	if r.ChainLink {
+		if rs.chain == nil {
+			rs.chain = make(map[chainKey]*Relay)
+		}
+		rs.chain[r.Chain] = r
+		return
+	}
 	if r.Type == ForwardingType {
 		if rs.forwardingByAddr == nil {
 			rs.forwardingByAddr = make(map[netip.Addr]*Relay)
 		}
 		rs.forwardingByAddr[r.PeerAddr] = r
-	} else {
-		if rs.relayForByAddr == nil {
-			rs.relayForByAddr = make(map[netip.Addr]*Relay)
-		}
-		rs.relayForByAddr[r.PeerAddr] = r
+		return
 	}
-	if rs.relayForByIdx == nil {
-		rs.relayForByIdx = make(map[uint32]*Relay)
+	if rs.relayForByAddr == nil {
+		rs.relayForByAddr = make(map[netip.Addr]*Relay)
 	}
-	rs.relayForByIdx[r.LocalIndex] = r
+	rs.relayForByAddr[r.PeerAddr] = r
 }
 
 func (rs *RelayState) DeleteRelay(ip netip.Addr) {
@@ -216,6 +240,8 @@ func (rs *RelayState) CompleteRelayByIP(vpnIp netip.Addr, remoteIdx uint32) bool
 	newRelay := *r
 	newRelay.State = Established
 	newRelay.RemoteIndex = remoteIdx
+	// A plain terminal relay completing over this slot clears any stale chain order.
+	newRelay.ChainNext = netip.Addr{}
 	rs.store(&newRelay)
 	return true
 }
@@ -264,24 +290,39 @@ func (rs *RelayState) QueryRelayForByIdx(idx uint32) (*Relay, bool) {
 	return r, ok
 }
 
+// RemoveRelayByIdx drops the relay with local index idx from every map it is
+// filed in. Each map entry is removed only if it still points to idx so a newer
+// relay that reused the same address or chain key is never disturbed.
+func (rs *RelayState) RemoveRelayByIdx(idx uint32) (*Relay, bool) {
+	rs.Lock()
+	defer rs.Unlock()
+	r, ok := rs.relayForByIdx[idx]
+	if !ok {
+		return nil, false
+	}
+	rs.unlockedRemove(r)
+	return r, true
+}
+
+func (rs *RelayState) unlockedRemove(r *Relay) {
+	if cur, ok := rs.relayForByIdx[r.LocalIndex]; ok && cur.LocalIndex == r.LocalIndex {
+		delete(rs.relayForByIdx, r.LocalIndex)
+	}
+	if cur, ok := rs.relayForByAddr[r.PeerAddr]; ok && cur.LocalIndex == r.LocalIndex {
+		delete(rs.relayForByAddr, r.PeerAddr)
+	}
+	if cur, ok := rs.forwardingByAddr[r.PeerAddr]; ok && cur.LocalIndex == r.LocalIndex {
+		delete(rs.forwardingByAddr, r.PeerAddr)
+	}
+	if cur, ok := rs.chain[r.Chain]; ok && cur.LocalIndex == r.LocalIndex {
+		delete(rs.chain, r.Chain)
+	}
+}
+
 func (rs *RelayState) InsertRelay(ip netip.Addr, idx uint32, r *Relay) {
 	rs.Lock()
 	defer rs.Unlock()
-	if r.Type == ForwardingType {
-		if rs.forwardingByAddr == nil {
-			rs.forwardingByAddr = make(map[netip.Addr]*Relay)
-		}
-		rs.forwardingByAddr[ip] = r
-	} else {
-		if rs.relayForByAddr == nil {
-			rs.relayForByAddr = make(map[netip.Addr]*Relay)
-		}
-		rs.relayForByAddr[ip] = r
-	}
-	if rs.relayForByIdx == nil {
-		rs.relayForByIdx = make(map[uint32]*Relay)
-	}
-	rs.relayForByIdx[idx] = r
+	rs.store(r)
 }
 
 type NetworkType uint8
@@ -347,6 +388,11 @@ type HostInfo struct {
 	// pinnedRelay, when set, sends this peer's traffic through the named relay
 	// even when a direct remote exists. Managed by timers.path_probe_interval.
 	pinnedRelay atomic.Pointer[netip.Addr]
+	// pinnedChainNext holds the second relay when the pinned path is a 2-hop chain.
+	pinnedChainNext atomic.Pointer[netip.Addr]
+	// wantChain is set when the latest probe round found no live direct or
+	// single-relay path, allowing the next probe to request 2-hop chains.
+	wantChain atomic.Bool
 
 	// probeMu guards the active probe round, timestamps, rolling pathStats,
 	// and map early-warning baseline.
@@ -715,6 +761,13 @@ func (hm *HostMap) queryVpnAddrsRelayByType(targetIps []netip.Addr, relayHostIp 
 	return nil, nil, errors.New("unable to find host with relay")
 }
 
+// RemoveRelayIndex deletes a relay local index from HostMap.Relays.
+func (hm *HostMap) RemoveRelayIndex(idx uint32) {
+	hm.Lock()
+	delete(hm.Relays, idx)
+	hm.Unlock()
+}
+
 func (hm *HostMap) unlockedDisestablishVpnAddrRelayFor(hi *HostInfo) {
 	for _, relayHostIp := range hi.relayState.CopyRelayIps() {
 		for _, h := range hm.unlockedGetHostList(relayHostIp) {
@@ -723,6 +776,9 @@ func (hm *HostMap) unlockedDisestablishVpnAddrRelayFor(hi *HostInfo) {
 	}
 	for _, rs := range hi.relayState.CopyAllRelayFor() {
 		if rs.Type == ForwardingType {
+			if hm.unlockedDisestablishPairHalf(rs) {
+				continue
+			}
 			for _, h := range hm.unlockedGetHostList(rs.PeerAddr) {
 				h.relayState.UpdateForwardingByIpState(hi.vpnAddrs[0], Disestablished)
 			}

@@ -220,8 +220,12 @@ func (f *Interface) handleOutsideRelayPacket(hostinfo *HostInfo, via ViaSender, 
 		}
 		f.readOutsidePackets(via, signedPayload, rxc)
 	case ForwardingType:
-		// Find the target HostInfo forwarding relay object
-		targetHI, targetRelay, err := f.hostMap.QueryVpnAddrsForwardingFor(hostinfo.vpnAddrs, relay.PeerAddr)
+		// Find the target HostInfo forwarding relay object (pair first, address fallback for non-chain relays)
+		targetHI, targetRelay, err := f.forwardTarget(hostinfo, relay)
+		if errors.Is(err, errChainNoPair) {
+			f.logChainNoPair(hostinfo, relay)
+			return
+		}
 		if err != nil {
 			hostinfo.logger(f.l).Info("Failed to find target host info by ip",
 				"relayTo", relay.PeerAddr,

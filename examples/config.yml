@@ -323,6 +323,13 @@ relay:
   # Set use_map to true to allow handshakes and path probes to try single-relay detours computed from
   # the lighthouse-pushed link map (requires lighthouse.map_push_interval on lighthouses). Default false. Reloadable.
   #use_map: false
+  # chain_peers lists peer relay VPN IPs that this relay permits 2-hop relay chains with (both relays
+  # must have am_relay: true and list each other). Empty disables chain forwarding (default). Reloadable.
+  #chain_peers:
+    #- "192.168.100.2"
+  # Set use_chains to true to allow this node to request 2-hop relay chains as a last resort when no
+  # direct path or single-hop relay succeeds. Default false. Reloadable.
+  #use_chains: false
 
 # Configure the private interface. Note: addr is baked into the nebula certificate
 tun:
