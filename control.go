@@ -65,6 +65,11 @@ type Control struct {
 	connectionManagerStart func(context.Context)
 	linkReportStart        func(context.Context)
 	mapPushStart           func(context.Context)
+
+	bulkMu         sync.Mutex
+	bulkRunning    bool
+	bulkLastAt     time.Time
+	bulkLastReport BulkTestReport
 }
 
 type ControlHostInfo struct {
@@ -85,16 +90,19 @@ type ControlHostInfo struct {
 	PinnedRelay netip.Addr `json:"pinnedRelay"`
 	// Paths holds rolling per-path RTT and loss statistics learned by path probing.
 	Paths []ControlPathStat `json:"paths"`
+	// Bulk holds the latest 32KB bulk transfer probe result for the active path.
+	Bulk *ControlBulkStat `json:"bulk,omitempty"`
 }
 
 // ControlPathStat summarizes rolling path-probe measurements for one candidate path.
 type ControlPathStat struct {
-	Via     netip.Addr `json:"via"` // invalid means the direct path
-	Current bool       `json:"current"`
-	RttMs   float64    `json:"rttMs"`
-	HaveRtt bool       `json:"haveRtt"`
-	LossPct float64    `json:"lossPct"`
-	AgeS    int        `json:"ageS"`
+	Via     netip.Addr       `json:"via"` // invalid means the direct path
+	Current bool             `json:"current"`
+	RttMs   float64          `json:"rttMs"`
+	HaveRtt bool             `json:"haveRtt"`
+	LossPct float64          `json:"lossPct"`
+	AgeS    int              `json:"ageS"`
+	Bulk    *ControlBulkStat `json:"bulk,omitempty"`
 }
 
 // Start actually runs nebula, this is a nonblocking call.
@@ -480,6 +488,7 @@ func (c *Control) Device() overlay.Device {
 }
 
 func copyHostInfo(h *HostInfo, preferredRanges []netip.Prefix) ControlHostInfo {
+	now := time.Now()
 	chi := ControlHostInfo{
 		VpnAddrs:               make([]netip.Addr, len(h.vpnAddrs)),
 		LocalIndex:             h.localIndexId,
@@ -490,7 +499,12 @@ func copyHostInfo(h *HostInfo, preferredRanges []netip.Prefix) ControlHostInfo {
 		ForwardingFor:          h.relayState.CopyForwardingPeers(),
 		CurrentRemote:          h.GetRemote(),
 		PinnedRelay:            h.PinnedRelay(),
-		Paths:                  controlPathStats(h, time.Now()),
+		Paths:                  controlPathStats(h, now),
+	}
+	if cur, ok := h.currentPathKey(); ok {
+		if br, bok := h.bulkResultFor(cur); bok {
+			chi.Bulk = controlBulkStatOf(br, now)
+		}
 	}
 
 	for i, a := range h.vpnAddrs {
@@ -520,14 +534,18 @@ func controlPathStats(h *HostInfo, now time.Time) []ControlPathStat {
 	cur, haveCur := h.currentPathKey()
 	out := make([]ControlPathStat, 0, len(snaps))
 	for _, sn := range snaps {
-		out = append(out, ControlPathStat{
+		ps := ControlPathStat{
 			Via:     sn.key.relay,
 			Current: haveCur && sn.key == cur,
 			RttMs:   roundTenth(float64(sn.typical) / float64(time.Millisecond)),
 			HaveRtt: sn.haveTypical,
 			LossPct: roundTenth(sn.loss * 100),
 			AgeS:    int(sn.age / time.Second),
-		})
+		}
+		if br, bok := h.bulkResultFor(sn.key); bok {
+			ps.Bulk = controlBulkStatOf(br, now)
+		}
+		out = append(out, ps)
 	}
 	return out
 }

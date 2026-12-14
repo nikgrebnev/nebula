@@ -264,6 +264,7 @@ func carryPathPreference(prev, next *HostInfo) {
 		next.probeMu.Unlock()
 	}
 	next.adoptPathStats(prev.copyPathStats())
+	next.adoptBulkStats(prev.copyBulkStats())
 }
 
 // carries reports whether the named relay (or direct path when invalid) was
