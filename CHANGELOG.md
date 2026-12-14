@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `timers.rehandshake_interval` periodically re-handshakes active established tunnels so a faster or recovered direct path can replace a relayed or degraded one (disabled by default; reloadable).
+
 ### Removed
 
 - Removed the deprecated boringcrypto builds (`make bin-boringcrypto`, `make release-boringcrypto`). Use the native

@@ -43,6 +43,10 @@ type connectionManager struct {
 	pendingDeletionInterval time.Duration
 	inactivityTimeout       atomic.Int64
 	dropInactive            atomic.Bool
+	// pathRecheckInterval, when non-zero, causes an established primary tunnel
+	// to periodically re-handshake so a better path (such as a recovered direct
+	// route) can replace a slower or relayed one. Zero (default) disables it.
+	pathRecheckInterval atomic.Int64
 
 	l *slog.Logger
 }
@@ -75,16 +79,56 @@ func newConnectionManagerFromConfig(l *slog.Logger, c *config.C, hm *HostMap, p 
 		trafficTimer:            NewLockingTimerWheel[uint32](minDuration, maxDuration),
 	}
 
-	cm.reload(c, true)
+	cm.reload(c, nil, true)
 	c.RegisterReloadCallback(func(c *config.C, r *config.Reload) {
 		r.RestartRequiredIfChanged("timers.connection_alive_interval", "timers.pending_deletion_interval")
-		cm.reload(c, false)
+		cm.reload(c, r, false)
 	})
 
 	return cm, nil
 }
 
-func (cm *connectionManager) reload(c *config.C, initial bool) {
+// rehandshakeIntervalFromConfig parses timers.rehandshake_interval as a Go duration.
+// Because other keys under timers (connection_alive_interval, pending_deletion_interval)
+// are plain integers in seconds, operators may accidentally pass a bare number here.
+// Logging a clear warning (and marking reload failed) avoids silently disabling the setting.
+func rehandshakeIntervalFromConfig(c *config.C, l *slog.Logger) (time.Duration, bool) {
+	raw := c.GetString("timers.rehandshake_interval", "")
+	if raw == "" {
+		return 0, true
+	}
+
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < 0 {
+		l.Warn("timers.rehandshake_interval is not a valid duration and was ignored",
+			"provided", raw,
+			"example", "30m",
+		)
+		return 0, false
+	}
+
+	return d, true
+}
+
+func (cm *connectionManager) reload(c *config.C, r *config.Reload, initial bool) {
+	if initial || c.HasChanged("timers.rehandshake_interval") {
+		old := time.Duration(cm.pathRecheckInterval.Load())
+		if d, ok := rehandshakeIntervalFromConfig(c, cm.l); ok {
+			cm.pathRecheckInterval.Store(int64(d))
+			if initial && d > 0 {
+				cm.l.Info("Path recheck configured", "interval", d)
+			}
+			if !initial {
+				cm.l.Info("Path recheck interval has changed",
+					"oldDuration", old,
+					"newDuration", d,
+				)
+			}
+		} else if !initial && r != nil {
+			r.Failed()
+		}
+	}
+
 	if initial || c.HasChanged("tunnels.inactivity_timeout") {
 		old := cm.getInactivityTimeout()
 		cm.inactivityTimeout.Store((int64)(c.GetDuration("tunnels.inactivity_timeout", 10*time.Minute)))
@@ -584,5 +628,44 @@ func (cm *connectionManager) tryRehandshake(hostinfo *HostInfo) {
 
 		cm.intf.handshakeManager.StartHandshake(hostinfo.vpnAddrs[0], nil)
 		return
+	}
+
+	// Periodic path recheck. Only one end of a pair initiates it (the host with
+	// the lower primary VPN address, matching shouldSwapPrimary's tie-break), so
+	// both ends do not simultaneously re-handshake into each other.
+	if interval := time.Duration(cm.pathRecheckInterval.Load()); interval > 0 {
+		since := hostinfo.pathCheckedAt
+		elapsed := time.Since(since)
+		switch {
+		case since.IsZero():
+			hostinfo.logger(cm.l).Debug("Path recheck skipped", "reason", "tunnel carries no establish timestamp")
+		case elapsed < interval:
+			// Not due yet.
+		case cm.intf.myVpnAddrs[0].Compare(hostinfo.vpnAddrs[0]) >= 0:
+			hostinfo.logger(cm.l).Debug("Path recheck skipped",
+				"reason", "peer drives this pair",
+				"elapsed", elapsed,
+				"mine", cm.intf.myVpnAddrs[0],
+				"peer", hostinfo.vpnAddrs[0],
+			)
+		default:
+			var from string
+			if r := hostinfo.remote.Load(); r != nil && r.IsValid() {
+				from = "direct " + r.String()
+			} else if relays := hostinfo.relayState.CopyRelayIps(); len(relays) > 0 {
+				from = "relay via " + relays[0].String()
+			}
+
+			cm.l.Info("Re-handshaking with remote",
+				"vpnAddrs", hostinfo.vpnAddrs,
+				"reason", "periodic path recheck",
+				"interval", interval,
+				"currentPath", from,
+			)
+			cm.intf.handshakeManager.StartHandshake(hostinfo.vpnAddrs[0], func(hh *HandshakeHostInfo) {
+				hh.pathRecheck.Store(&from)
+			})
+			return
+		}
 	}
 }

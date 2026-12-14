@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rcrowley/go-metrics"
@@ -123,6 +124,11 @@ type HandshakeHostInfo struct {
 	machine *handshake.Machine
 
 	outbound *outboundMessage // Last message an initiator built, resent on each retry
+
+	// pathRecheck holds the description of the previous path when this handshake
+	// was triggered by timers.rehandshake_interval, so completion can log whether
+	// traffic moved to a different path.
+	pathRecheck atomic.Pointer[string]
 
 	fragPeerState
 }
@@ -757,9 +763,37 @@ func (hm *HandshakeManager) CheckAndComplete(hostinfo *HostInfo, f *Interface) (
 		)
 	}
 
+	hostinfo.pathCheckedAt = time.Now()
 	hm.mainHostMap.unlockedAddHostInfo(hostinfo, f)
 	hm.ecmpGateways.markUp(hostinfo.vpnAddrs...)
 	return existingHostInfo, nil
+}
+
+// describePath formats how a handshake packet arrived.
+func describePath(via ViaSender) string {
+	if via.IsRelayed {
+		if via.relayHI != nil && len(via.relayHI.vpnAddrs) > 0 {
+			return "relay via " + via.relayHI.vpnAddrs[0].String()
+		}
+		return "relay " + via.UdpAddr.String()
+	}
+	return "direct " + via.UdpAddr.String()
+}
+
+// describeCarriedPath formats the path data traffic will actually take on hostinfo.
+// A valid direct remote takes precedence even if the handshake packet itself arrived
+// via a relay.
+func describeCarriedPath(hostinfo *HostInfo, via ViaSender) string {
+	if r := hostinfo.remote.Load(); r != nil && r.IsValid() {
+		return "direct " + r.String()
+	}
+	if via.IsRelayed && via.relayHI != nil && len(via.relayHI.vpnAddrs) > 0 {
+		return "relay via " + via.relayHI.vpnAddrs[0].String()
+	}
+	if relays := hostinfo.relayState.CopyRelayIps(); len(relays) > 0 {
+		return "relay via " + relays[0].String()
+	}
+	return describePath(via)
 }
 
 // Complete is a simpler version of CheckAndComplete when we already know we
@@ -789,6 +823,7 @@ func (hm *HandshakeManager) Complete(hh *HandshakeHostInfo, f *Interface) {
 	} else {
 		hm.unlockedDeleteHostInfo(hostinfo)
 	}
+	hostinfo.pathCheckedAt = time.Now()
 	hm.mainHostMap.unlockedAddHostInfo(hostinfo, f)
 	hm.ecmpGateways.markUp(hostinfo.vpnAddrs...)
 }
@@ -1462,6 +1497,22 @@ func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHost
 	}
 
 	hm.Complete(hh, f)
+
+	if was := hh.pathRecheck.Load(); was != nil && *was != "" {
+		now := describeCarriedPath(hostinfo, via)
+		if now == *was {
+			f.l.Info("Path recheck kept the same path",
+				"vpnAddrs", vpnAddrs,
+				"path", now,
+			)
+		} else {
+			f.l.Info("Path recheck switched path",
+				"vpnAddrs", vpnAddrs,
+				"oldPath", *was,
+				"newPath", now,
+			)
+		}
+	}
 
 	duration := time.Since(hh.startTime).Nanoseconds()
 	msg := "Handshake message received"

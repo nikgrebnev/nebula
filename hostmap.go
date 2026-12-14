@@ -281,6 +281,10 @@ type HostInfo struct {
 	lastRoam       time.Time
 	lastRoamRemote netip.AddrPort
 
+	// pathCheckedAt records when this tunnel was established. Used by
+	// timers.rehandshake_interval to decide when to re-handshake for a better path.
+	pathCheckedAt time.Time
+
 	// lastUsed tracks the last time ConnectionManager checked the tunnel and it was in use.
 	// This value will be behind against actual tunnel utilization in the hot path.
 	// This should only be used by the ConnectionManagers ticker routine.

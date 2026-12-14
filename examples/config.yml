@@ -544,6 +544,19 @@ logging:
   # This setting is reloadable
   #inactivity_timeout: 10m
 
+# Connection maintenance timers
+#timers:
+  # How often to check that a tunnel is still alive, in seconds. Default 5.
+  #connection_alive_interval: 5
+  # How long to wait before deleting a tunnel that stopped answering, in seconds. Default 10.
+  #pending_deletion_interval: 10
+  # How often an active established tunnel should periodically re-handshake so a
+  # faster or recovered direct path can replace a relayed or degraded one.
+  # Must be a Go duration string (e.g. "30m", "1h"), not a bare number of seconds.
+  # Only the peer with the lower VPN IP drives re-handshakes for a pair.
+  # Unset (0) by default, preserving existing behavior. Reloadable.
+  #rehandshake_interval: 30m
+
 # Nebula security group configuration
 firewall:
   # Action to take when a packet is not allowed by the firewall rules.

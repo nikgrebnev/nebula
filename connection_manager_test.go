@@ -1,6 +1,7 @@
 package nebula
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"net/netip"
@@ -594,4 +595,110 @@ func Test_NewConnectionManager_RejectsNonPositiveTimers(t *testing.T) {
 			require.ErrorContains(t, err, k)
 		}
 	}
+}
+
+// Test_ConnectionManager_PathRecheck verifies that timers.rehandshake_interval
+// triggers periodic re-handshakes for aged tunnels and that only the lower VPN
+// address in a pair drives it.
+func Test_ConnectionManager_PathRecheck(t *testing.T) {
+	l := test.NewLogger()
+	localrange := netip.MustParsePrefix("10.1.1.1/24")
+	preferredRanges := []netip.Prefix{localrange}
+
+	hostMap := newHostMap(l)
+	hostMap.preferredRanges.Store(&preferredRanges)
+
+	cs := &CertState{
+		initiatingVersion: cert.Version1,
+		privateKey:        []byte{},
+		v1Cert:            &dummyCert{version: cert.Version1},
+		v1Credential:      nil,
+	}
+
+	lh := newTestLighthouse()
+	ifce := &Interface{
+		hostMap:          hostMap,
+		inside:           &overlaytest.NoopTun{},
+		outside:          &udp.NoopConn{},
+		firewall:         &Firewall{},
+		lightHouse:       lh,
+		pki:              &PKI{},
+		handshakeManager: NewHandshakeManager(l, hostMap, lh, &udp.NoopConn{}, defaultHandshakeConfig),
+		l:                l,
+	}
+	ifce.pki.cs.Store(cs)
+	ifce.myVpnAddrs = []netip.Addr{netip.MustParseAddr("172.1.1.1")}
+
+	conf := config.NewC(l)
+	punchy := NewPunchyFromConfig(l, conf, nil)
+	nc, err := newConnectionManagerFromConfig(l, conf, hostMap, punchy)
+	require.NoError(t, err)
+	nc.intf = ifce
+	nc.pathRecheckInterval.Store(int64(time.Minute))
+
+	newPeer := func(addr string, stampAge time.Duration) *HostInfo {
+		vpnIp := netip.MustParseAddr(addr)
+		hi := &HostInfo{
+			vpnAddrs:        []netip.Addr{vpnIp},
+			ConnectionState: &ConnectionState{myCert: &dummyCert{version: cert.Version1}},
+		}
+		hi.pathCheckedAt = time.Now().Add(-stampAge)
+		return hi
+	}
+
+	pending := func() int {
+		n := 0
+		nc.intf.handshakeManager.ForEachVpnAddr(func(_ *HostInfo) { n++ })
+		return n
+	}
+
+	// A tunnel younger than the interval is left alone.
+	nc.tryRehandshake(newPeer("172.1.1.9", time.Second))
+	assert.Equal(t, 0, pending(), "a fresh tunnel must not be re-handshaked")
+
+	// A peer whose vpn addr is below ours drives this pair.
+	nc.tryRehandshake(newPeer("172.1.1.0", time.Hour))
+	assert.Equal(t, 0, pending(), "the lower addressed side drives, we must stay quiet")
+
+	// An aged tunnel to a higher addressed peer is ours to recheck.
+	nc.tryRehandshake(newPeer("172.1.1.9", time.Hour))
+	assert.Equal(t, 1, pending(), "an aged tunnel must be re-handshaked")
+
+	// Turning the feature off stops it.
+	nc.pathRecheckInterval.Store(0)
+	nc.tryRehandshake(newPeer("172.1.1.8", time.Hour))
+	assert.Equal(t, 1, pending(), "with the interval unset nothing new should start")
+}
+
+// Test_ConnectionManager_RehandshakeIntervalMustBeADuration verifies that a bare
+// number (like "30" instead of "30m") logs a clear warning instead of silently
+// disabling the feature, and marks config reload failed without clobbering a
+// previously valid duration.
+func Test_ConnectionManager_RehandshakeIntervalMustBeADuration(t *testing.T) {
+	var logged bytes.Buffer
+	l := test.NewLoggerWithOutput(&logged)
+
+	conf := config.NewC(l)
+	require.NoError(t, conf.LoadString("timers:\n  rehandshake_interval: 30\n"))
+
+	nc, err := newConnectionManagerFromConfig(l, conf, newHostMap(l), NewPunchyFromConfig(l, conf, nil))
+	require.NoError(t, err)
+	assert.Zero(t, nc.pathRecheckInterval.Load())
+	assert.Contains(t, logged.String(), "timers.rehandshake_interval is not a valid duration")
+
+	// Valid duration reloads cleanly.
+	logged.Reset()
+	res := conf.ReloadConfigString("timers:\n  rehandshake_interval: 30m\n")
+	require.NoError(t, res.Err)
+	assert.False(t, res.Failed)
+	assert.Equal(t, int64(30*time.Minute), nc.pathRecheckInterval.Load())
+	assert.NotContains(t, logged.String(), "not a valid duration")
+
+	// Invalid duration on reload reports Failed and keeps the previous valid value.
+	logged.Reset()
+	res = conf.ReloadConfigString("timers:\n  rehandshake_interval: 45\n")
+	require.NoError(t, res.Err)
+	assert.True(t, res.Failed)
+	assert.Equal(t, int64(30*time.Minute), nc.pathRecheckInterval.Load())
+	assert.Contains(t, logged.String(), "timers.rehandshake_interval is not a valid duration")
 }
