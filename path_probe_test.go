@@ -587,7 +587,9 @@ func Test_ConnectionManager_PathProbeSpreadReload(t *testing.T) {
 	assert.Equal(t, int64(15), cm.pathProbeSpread.Load())
 
 	// Changing only path_probe_spread must take effect on HUP reload.
-	require.NoError(t, c.ReloadConfigString("timers:\n  path_probe_interval: 30s\n  path_probe_spread: 25\n"))
+	res := c.ReloadConfigString("timers:\n  path_probe_interval: 30s\n  path_probe_spread: 25\n")
+	require.NoError(t, res.Err)
+	assert.False(t, res.Failed)
 	assert.Equal(t, int64(25), cm.pathProbeSpread.Load())
 }
 
