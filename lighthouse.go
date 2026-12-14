@@ -74,6 +74,14 @@ type LightHouse struct {
 	staticList  atomic.Pointer[map[netip.Addr]struct{}]
 	lighthouses atomic.Pointer[[]netip.Addr]
 
+	// configLighthouses holds lighthouse.hosts from config; lighthouses combines
+	// them with certificate-verified lighthouses learned from rosters.
+	configLighthouses atomic.Pointer[[]netip.Addr]
+	roster            *lhRoster
+	rosterOnce        sync.Once
+	// rosterOut is attached by a lighthouse to every HostUpdateNotificationAck.
+	rosterOut atomic.Pointer[[]*LighthouseEntry]
+
 	interval     atomic.Int64
 	updateCancel context.CancelFunc
 	ifce         EncWriter
@@ -148,6 +156,7 @@ func newLightHouseFromConfig(ctx context.Context, l *slog.Logger, c *config.C, c
 		queryChan:          make(chan netip.Addr, c.GetUint32("handshakes.query_buffer", 1024)),
 		queryDropped:       metrics.GetOrRegisterCounter("lighthouse.query.dropped", nil),
 		l:                  l,
+		roster:             newLhRoster(),
 	}
 	h.localAddrsFn = func(al *LocalAllowList) []netip.Addr {
 		addrs, err := nicfinder.Find(ctx, h.l, al)
@@ -155,8 +164,7 @@ func newLightHouseFromConfig(ctx context.Context, l *slog.Logger, c *config.C, c
 		return addrs
 	}
 
-	lighthouses := make([]netip.Addr, 0)
-	h.lighthouses.Store(&lighthouses)
+	h.applyEffectiveLighthouses(false)
 	staticList := make(map[netip.Addr]struct{})
 	h.staticList.Store(&staticList)
 
@@ -391,7 +399,8 @@ func (lh *LightHouse) reload(c *config.C, initial bool, r *config.Reload) error 
 			return err
 		}
 
-		lh.lighthouses.Store(&lhList)
+		lh.configLighthouses.Store(&lhList)
+		lh.reloadRosterSources(lhList, initial)
 		if !initial {
 			//NOTE: we are not tearing down existing lighthouse connections because they might be used for non lighthouse traffic
 			lh.l.Info("lighthouse.hosts has changed")
@@ -438,6 +447,19 @@ func (lh *LightHouse) reload(c *config.C, initial bool, r *config.Reload) error 
 
 	if initial || c.HasChanged("lighthouse.map_push_interval") {
 		lh.reloadMapPushInterval(c.GetDuration("lighthouse.map_push_interval", 0))
+	}
+
+	// Parsed last so an invalid roster never blocks applying the keys above.
+	if initial || c.HasChanged("lighthouse.roster") {
+		if err := lh.reloadRoster(c.Get("lighthouse.roster"), initial); err != nil {
+			return err
+		}
+	}
+	if initial || c.HasChanged("lighthouse.roster_group") {
+		lh.reloadRosterGroup(c.GetString("lighthouse.roster_group", ""), initial)
+	}
+	if initial || c.HasChanged("lighthouse.roster_cache") {
+		lh.reloadRosterCache(c.GetString("lighthouse.roster_cache", ""), initial)
 	}
 
 	return nil
@@ -644,6 +666,12 @@ func (lh *LightHouse) DeleteVpnAddrs(allVpnAddrs []netip.Addr) {
 		if _, ok := staticList[addr]; ok {
 			return
 		}
+	}
+
+	// Keep addresses for roster-learned lighthouses even if their tunnel closes,
+	// since they have no static_host_map entry to fall back to.
+	if lh.roster != nil && lh.roster.keeps(allVpnAddrs) {
+		return
 	}
 
 	// None of the VpnAddrs were present. Now we can do the deletes.
@@ -960,6 +988,10 @@ func (lh *LightHouse) innerQueryServer(addr netip.Addr, nb, out []byte) {
 }
 
 func (lh *LightHouse) StartUpdateWorker() {
+	if !lh.amLighthouse {
+		lh.rosterOnce.Do(lh.startRosterWorker)
+	}
+
 	interval := lh.GetUpdateInterval()
 	if lh.amLighthouse || interval == 0 {
 		return
@@ -1195,6 +1227,9 @@ func (lhh *LightHouseHandler) resetMeta() *NebulaMeta {
 	details.Origin = nil
 	details.Flags = 0
 	details.OriginName = ""
+	// Set to nil rather than [:0]: lighthouses attach a shared read-only slice
+	// here on reply, so trimming would let a subsequent Unmarshal mutate it.
+	details.Roster = nil
 	lhh.meta.Details = details
 
 	return lhh.meta
@@ -1237,7 +1272,7 @@ func (lhh *LightHouseHandler) HandleRequest(rAddr netip.AddrPort, fromVpnAddrs [
 		lhh.handleHostPunchNotification(n, fromVpnAddrs, w)
 
 	case NebulaMeta_HostUpdateNotificationAck:
-		// noop
+		lhh.handleHostUpdateNotificationAck(n, fromVpnAddrs)
 
 	case NebulaMeta_LinkReport:
 		now := time.Now()
@@ -1530,6 +1565,11 @@ func (lhh *LightHouseHandler) handleHostUpdateNotification(n *NebulaMeta, fromVp
 	default:
 		lhh.l.Error("invalid protocol version", "useVersion", useVersion)
 		return
+	}
+
+	// Attach the shared read-only lighthouse roster (resetMeta clears with nil).
+	if r := lhh.lh.rosterOut.Load(); r != nil && len(*r) > 0 {
+		n.Details.Roster = *r
 	}
 
 	ln, err := n.MarshalTo(lhh.pb)

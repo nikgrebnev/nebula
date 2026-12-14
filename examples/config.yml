@@ -73,6 +73,22 @@ lighthouse:
   # IMPORTANT2: THIS SHOULD BE LIGHTHOUSES' NEBULA IPs, NOT LIGHTHOUSES' REAL ROUTABLE IPs
   hosts:
     - "192.168.100.1"
+  # roster (lighthouses only) lists the network's lighthouses and their underlay
+  # ip:port endpoints. Attached to every HostUpdateNotificationAck so nodes can
+  # discover lighthouses not listed in their static config. Unset disables
+  # advertising. Reloadable.
+  #roster:
+    #- vpn: "192.168.100.1"
+    #  addrs: ["198.51.100.1:4242"]
+  # roster_group enables learning lighthouses from received rosters. A candidate
+  # is promoted to an active lighthouse only after a tunnel verifies that its
+  # CA-signed certificate carries this group. Empty/unset disables learning.
+  # Reloadable; clearing forgets learned lighthouses.
+  #roster_group: lh
+  # roster_cache persists learned lighthouses atomically to disk so a node can
+  # rejoin the network after restart even if its statically configured
+  # lighthouses are offline. Requires roster_group. Empty/unset disables caching.
+  #roster_cache: /etc/nebula/lighthouses.json
 
   # remote_allow_list allows you to control ip ranges that this node will
   # consider when handshaking to another node. By default, any remote IPs are

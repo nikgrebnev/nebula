@@ -354,6 +354,14 @@ func (c *Control) certNameFor(vpnIp netip.Addr) string {
 	return ""
 }
 
+// Lighthouses returns all known lighthouses (configured and roster-learned).
+func (c *Control) Lighthouses() []ControlLighthouse {
+	if c.f == nil || c.f.lightHouse == nil {
+		return nil
+	}
+	return c.f.lightHouse.rosterView(time.Now())
+}
+
 // ListHostmapHosts returns details about the actual or pending (handshaking) hostmap by vpn ip
 func (c *Control) ListHostmapHosts(pendingMap bool) []ControlHostInfo {
 	if pendingMap {

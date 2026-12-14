@@ -699,6 +699,15 @@ func (f *Interface) GetCertState() *CertState {
 	return f.pki.getCertState()
 }
 
+// verifyCachedCert checks that a peer's cached certificate is still valid
+// against the current CA pool and blocklist.
+func (f *Interface) verifyCachedCert(now time.Time, c *cert.CachedCertificate) bool {
+	if f.pki == nil {
+		return true
+	}
+	return f.pki.GetCAPool().VerifyCachedCertificate(now, c) == nil
+}
+
 // shutdowner is a udp.Conn or overlay.Device whose readers can be woken without releasing their fds
 type shutdowner interface {
 	Shutdown() error

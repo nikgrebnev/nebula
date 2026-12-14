@@ -32,6 +32,10 @@ message NebulaMetaDetails {
   repeated uint32 OldRelayVpnAddrs = 5 [deprecated = true];
   repeated Addr RelayVpnAddrs = 7;
 
+  // Roster lists known lighthouses and their underlay endpoints, sent by a
+  // lighthouse in HostUpdateNotificationAck.
+  repeated LighthouseEntry Roster = 8;
+
   repeated V4AddrPort V4AddrPorts = 2;
   repeated V6AddrPort V6AddrPorts = 4;
   uint32 counter = 3;
@@ -118,4 +122,11 @@ message NebulaControl {
   Addr ChainNext = 8;
   // Number of transit relays already crossed by this CreateRelayRequest (max 1 accepted).
   uint32 Transits = 9;
+}
+
+// LighthouseEntry describes a lighthouse's VPN address and underlay endpoints.
+message LighthouseEntry {
+  Addr Vpn = 1;
+  repeated V4AddrPort V4AddrPorts = 2;
+  repeated V6AddrPort V6AddrPorts = 3;
 }
