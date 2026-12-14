@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `timers.rehandshake_interval` periodically re-handshakes active established tunnels so a faster or recovered direct path can replace a relayed or degraded one (disabled by default; reloadable).
 - `timers.path_probe_interval` and `timers.path_probe_margin` actively measure RTT and loss across direct and relayed paths for each active peer, pinning traffic onto the fastest responding path using rolling medians and exposing per-path stats in `ControlHostInfo` and metrics (`path.peers_measured`, `path.peers_lossy`). Disabled by default; reloadable.
+- Optional read-only HTTP status endpoint (`status.listen`) serving `GET /status` and `GET /status.json` with per-peer active path, RTT/loss stats, and accurate relay forwarding counts (`ControlHostInfo.ForwardingFor` / `RelayState.CopyForwardingPeers`). Disabled by default.
 
 ### Removed
 

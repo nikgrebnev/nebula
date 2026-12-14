@@ -461,6 +461,19 @@ tun:
   # '_' and '-', up to 63 characters.
   #identity: nebula
 
+# Optional read-only HTTP status endpoint showing active peers, the path in use
+# (direct vs relay vs measured relay pin), per-path RTT/loss stats, and peers
+# actively forwarded through this host.
+#
+#   GET /status        HTML diagnostic page
+#   GET /status.json   machine-readable JSON report
+#   GET /              redirects to /status
+#
+# Bind to loopback or this node's Nebula overlay IP so it is not exposed publicly.
+# Not reloadable.
+#status:
+  #listen: 127.0.0.1:4280
+
 # Configure logging level
 logging:
   # trace, debug, info, warn, or error. Default is info and is reloadable.

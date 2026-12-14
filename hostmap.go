@@ -152,6 +152,21 @@ func (rs *RelayState) CopyRelayIps() []netip.Addr {
 	return ret
 }
 
+// CopyForwardingPeers returns only peers whose traffic this host actively
+// forwards (ForwardingType). Unlike CopyRelayForIps, it excludes TerminalType
+// entries where this host is the relay destination rather than the forwarder.
+func (rs *RelayState) CopyForwardingPeers() []netip.Addr {
+	rs.RLock()
+	defer rs.RUnlock()
+	out := make([]netip.Addr, 0, len(rs.relayForByAddr))
+	for addr, r := range rs.relayForByAddr {
+		if r.Type == ForwardingType {
+			out = append(out, addr)
+		}
+	}
+	return out
+}
+
 func (rs *RelayState) CopyRelayForIps() []netip.Addr {
 	rs.RLock()
 	defer rs.RUnlock()
