@@ -319,3 +319,31 @@ func TestRelayManagerChainKeys(t *testing.T) {
 		assert.False(t, rm.GetUseChains())
 	})
 }
+
+func TestRelaysToTry_lighthouseFallback(t *testing.T) {
+	l := test.NewLogger()
+	lhAddr := netip.MustParseAddr("10.128.0.2")
+	peerAddr := netip.MustParseAddr("10.128.0.3")
+	myRelay := netip.MustParseAddr("10.128.0.128")
+	learnedRelay := netip.MustParseAddr("10.128.0.129")
+
+	c := config.NewC(l)
+	require.NoError(t, c.LoadString("static_host_map:\n  10.128.0.2: [192.0.2.2:4242]\nlighthouse:\n  hosts: [10.128.0.2]\nrelay:\n  relays: [10.128.0.128]\n"))
+	lh, err := NewLightHouseFromConfig(t.Context(), l, c, testCertState(netip.MustParsePrefix("10.128.0.1/24")), nil, nil)
+	require.NoError(t, err)
+	f := &Interface{lightHouse: lh}
+
+	// Lighthouse target with no learned relays falls back to relay.relays.
+	lhHI := &HostInfo{vpnAddrs: []netip.Addr{lhAddr}}
+	lhHI.SetRemotes(NewRemoteList([]netip.Addr{lhAddr}, nil))
+	assert.Equal(t, []netip.Addr{myRelay}, relaysToTry(f, lhAddr, lhHI))
+
+	// If relays were explicitly learned, prefer them over the fallback.
+	lhHI.GetRemotes().relays = []netip.Addr{learnedRelay}
+	assert.Equal(t, []netip.Addr{learnedRelay}, relaysToTry(f, lhAddr, lhHI))
+
+	// Non-lighthouse peer with no learned relays does not use the fallback.
+	peerHI := &HostInfo{vpnAddrs: []netip.Addr{peerAddr}}
+	peerHI.SetRemotes(NewRemoteList([]netip.Addr{peerAddr}, nil))
+	assert.Empty(t, relaysToTry(f, peerAddr, peerHI))
+}

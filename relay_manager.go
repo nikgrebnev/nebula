@@ -274,7 +274,7 @@ func (rm *relayManager) StartRelays(f *Interface, vpnIp netip.Addr, hh *Handshak
 	hostinfo := hh.hostinfo
 	var relays []netip.Addr
 	if rm.GetUseRelays() {
-		relays = rm.addMapRelays(f, vpnIp, hostinfo.GetRemotes().CopyRelays(), hh.counter, time.Now())
+		relays = rm.addMapRelays(f, vpnIp, relaysToTry(f, vpnIp, hostinfo), hh.counter, time.Now())
 	}
 	rm.startChains(f, vpnIp, hh, relays, now, later)
 	if len(relays) == 0 {
@@ -347,6 +347,24 @@ func (rm *relayManager) StartRelays(f *Interface, vpnIp netip.Addr, hh *Handshak
 
 		}
 	}
+}
+
+// relaysToTry returns the relays a handshake to vpnIp should try.
+//
+// Normally that list comes from a lighthouse's response for the target peer.
+// However, lighthouses are never queried about other lighthouses (QueryServer
+// skips lighthouse addresses) and a lighthouse does not run StartUpdateWorker
+// to advertise relays for itself, so hostinfo.remotes.CopyRelays() stays empty
+// for lighthouse targets. When no relays were learned for a lighthouse target,
+// fall back to this host's own configured relay.relays. A relay only forwards
+// to peers it holds a direct tunnel with (establishing that tunnel on demand),
+// so any relay unable to reach the lighthouse simply ignores the request.
+func relaysToTry(f *Interface, vpnIp netip.Addr, hostinfo *HostInfo) []netip.Addr {
+	relays := hostinfo.GetRemotes().CopyRelays()
+	if len(relays) > 0 || f.lightHouse == nil || !f.lightHouse.IsLighthouseAddr(vpnIp) {
+		return relays
+	}
+	return f.lightHouse.GetRelaysForMe()
 }
 
 // AddRelay finds an available relay index on the hostmap, and associates the relay info with it.
