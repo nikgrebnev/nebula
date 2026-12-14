@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `hostinfo.no_path.dropped` counts outbound packets dropped because a peer has no direct remote and no resolved relay.
+- `udp.tx.dropped` now also counts single-packet UDP send failures in `SendVia`, `sendNoMetrics`, and `sendRecvError` (not only batched writes in `flushSendBatch`).
 
 ### Removed
 
