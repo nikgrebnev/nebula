@@ -59,6 +59,8 @@ message LinkEntry {
   uint32 AgeS = 5;
   // True when this path is currently selected for traffic to Peer.
   bool Active = 6;
+  // Latest 32 KB bulk transfer probe result: 0 = unmeasured, 1 = ok, 2 = cut, 3 = fail.
+  uint32 BulkState = 7;
 }
 
 message Addr {

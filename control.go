@@ -322,6 +322,32 @@ func (c *Control) linkMapView(now time.Time) ([]linkRowView, bool) {
 	return rm.snapshot(now), true
 }
 
+// certNameFor returns the certificate name for vpnIp from local cert state or
+// hostMap, or "" when unknown. Safe on partial test Interfaces.
+func (c *Control) certNameFor(vpnIp netip.Addr) string {
+	if c == nil || c.f == nil || !vpnIp.IsValid() {
+		return ""
+	}
+	if len(c.f.myVpnAddrs) > 0 && c.f.myVpnAddrs[0] == vpnIp {
+		if c.f.pki != nil {
+			if cs := c.f.pki.getCertState(); cs != nil {
+				if dc := cs.GetDefaultCertificate(); dc != nil {
+					return trimOriginName(dc.Name())
+				}
+			}
+		}
+		return ""
+	}
+	if c.f.hostMap != nil {
+		if hi := c.f.hostMap.QueryVpnAddr(vpnIp); hi != nil {
+			if hc := hi.GetCert(); hc != nil && hc.Certificate != nil {
+				return trimOriginName(hc.Certificate.Name())
+			}
+		}
+	}
+	return ""
+}
+
 // ListHostmapHosts returns details about the actual or pending (handshaking) hostmap by vpn ip
 func (c *Control) ListHostmapHosts(pendingMap bool) []ControlHostInfo {
 	if pendingMap {

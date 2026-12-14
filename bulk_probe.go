@@ -204,6 +204,34 @@ func isBulkProbeRequest(h *header.H, out []byte) bool {
 	return h.Type == header.Test && h.Subtype == header.TestRequest && isBulkProbePayload(out)
 }
 
+// bulkStateCode encodes a bulk probe state string for LinkEntry.BulkState.
+func bulkStateCode(state string) uint32 {
+	switch state {
+	case "ok":
+		return 1
+	case "cut":
+		return 2
+	case "fail":
+		return 3
+	default:
+		return 0
+	}
+}
+
+// bulkStateName decodes LinkEntry.BulkState for /map.json.
+func bulkStateName(code uint32) string {
+	switch code {
+	case 1:
+		return "ok"
+	case 2:
+		return "cut"
+	case 3:
+		return "fail"
+	default:
+		return ""
+	}
+}
+
 // classifyBulkProbe classifies a finished burst into "ok", "cut" (head arrived,
 // tail dropped — mid-stream cutoff signature), or "fail" (MTU/dead leg).
 func classifyBulkProbe(recvPkts, totalPkts uint16) string {
@@ -544,7 +572,9 @@ func (cm *connectionManager) triggerAsyncBulkProbe(hostinfo *HostInfo, key pathK
 			cm.bulkBgBusy = false
 			cm.bulkBgMu.Unlock()
 		}()
-		cm.runBulkProbeLeg(ctx, hostinfo, key)
+		if _, ok := cm.runBulkProbeLeg(ctx, hostinfo, key); ok {
+			cm.linkReporter.Nudge()
+		}
 	}()
 	return true
 }
@@ -631,6 +661,13 @@ func (c *Control) RunBulkTest(ctx context.Context) (BulkTestReport, time.Duratio
 	}
 
 	targetSet := make(map[netip.Addr]struct{})
+	if rows, ok := c.linkMapView(started); ok {
+		for _, r := range rows {
+			if r.Origin.IsValid() && r.Origin != selfAddr {
+				targetSet[r.Origin] = struct{}{}
+			}
+		}
+	}
 	for _, h := range c.f.hostMap.uniqueHosts() {
 		if len(h.vpnAddrs) > 0 && h.vpnAddrs[0] != selfAddr {
 			targetSet[h.vpnAddrs[0]] = struct{}{}
@@ -734,5 +771,6 @@ func (c *Control) RunBulkTest(ctx context.Context) (BulkTestReport, time.Duratio
 	c.bulkMu.Lock()
 	c.bulkLastReport = rep
 	c.bulkMu.Unlock()
+	cm.linkReporter.Nudge()
 	return rep, 0, nil
 }

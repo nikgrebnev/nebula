@@ -73,6 +73,9 @@ func newStatusMux(s *statusServer) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/status.json", s.serveJSON)
 	mux.HandleFunc("/status", s.serveHTML)
+	mux.HandleFunc("/map.json", mapHandler(s.l, s.mapView))
+	mux.HandleFunc("/map", mapUIHandler())
+	mux.HandleFunc("/bulk-test", s.serveBulkTest)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/status", http.StatusFound)
 	})
@@ -123,6 +126,7 @@ func (s *statusServer) Stop() {
 // full certificate carried by ControlHostInfo).
 type statusPeer struct {
 	VpnAddrs      []netip.Addr `json:"vpnAddrs"`
+	Name          string       `json:"name,omitempty"`
 	Path          string       `json:"path"`
 	Remote        string       `json:"remote,omitempty"`
 	Remotes       []string     `json:"remotes,omitempty"`
@@ -132,23 +136,28 @@ type statusPeer struct {
 	Messages      uint64       `json:"messages"`
 	// RttMs and LossPct describe the current path; pointers distinguish
 	// unmeasured (omitted) from a measured 0.0.
-	RttMs   *float64     `json:"rttMs,omitempty"`
-	LossPct *float64     `json:"lossPct,omitempty"`
-	Paths   []statusPath `json:"paths,omitempty"`
+	RttMs   *float64         `json:"rttMs,omitempty"`
+	LossPct *float64         `json:"lossPct,omitempty"`
+	Paths   []statusPath     `json:"paths,omitempty"`
+	Bulk    *ControlBulkStat `json:"bulk,omitempty"`
 }
 
 type statusPath struct {
-	Via     string  `json:"via"` // "direct" or relay VPN address
-	RttMs   float64 `json:"rttMs,omitempty"`
-	LossPct float64 `json:"lossPct"`
-	AgeS    int     `json:"ageS"`
+	Via     string           `json:"via"` // "direct" or relay VPN address
+	RttMs   float64          `json:"rttMs,omitempty"`
+	LossPct float64          `json:"lossPct"`
+	AgeS    int              `json:"ageS"`
+	Bulk    *ControlBulkStat `json:"bulk,omitempty"`
 }
 
 type statusReport struct {
 	Version      string       `json:"version"`
+	Self         string       `json:"self,omitempty"`
+	SelfName     string       `json:"selfName,omitempty"`
 	Uptime       string       `json:"uptime"`
 	AmRelay      bool         `json:"amRelay"`
 	AmLighthouse bool         `json:"amLighthouse"`
+	BulkGate     bool         `json:"bulkGate"`
 	Peers        []statusPeer `json:"peers"`
 	Counts       statusCounts `json:"counts"`
 }
@@ -179,7 +188,7 @@ func describePeerPath(h ControlHostInfo) string {
 // statusPathsOf converts per-path stats and extracts the current path's RTT and loss.
 func statusPathsOf(h ControlHostInfo) (rtt, loss *float64, paths []statusPath) {
 	for _, ps := range h.Paths {
-		sp := statusPath{Via: "direct", LossPct: ps.LossPct, AgeS: ps.AgeS}
+		sp := statusPath{Via: "direct", LossPct: ps.LossPct, AgeS: ps.AgeS, Bulk: ps.Bulk}
 		if ps.Via.IsValid() {
 			sp.Via = ps.Via.String()
 		}
@@ -200,13 +209,23 @@ func statusPathsOf(h ControlHostInfo) (rtt, loss *float64, paths []statusPath) {
 }
 
 func (s *statusServer) report() statusReport {
-	return buildStatusReport(
+	rep := buildStatusReport(
 		s.ctrl.ListHostmapHosts(false),
 		s.buildVersion,
 		time.Since(s.started).Truncate(time.Second).String(),
 		s.c.GetBool("relay.am_relay", false),
 		s.c.GetBool("lighthouse.am_lighthouse", false),
 	)
+	if s.ctrl != nil && s.ctrl.f != nil {
+		if len(s.ctrl.f.myVpnAddrs) > 0 {
+			rep.Self = s.ctrl.f.myVpnAddrs[0].String()
+			rep.SelfName = s.ctrl.certNameFor(s.ctrl.f.myVpnAddrs[0])
+		}
+		if s.ctrl.f.connectionManager != nil {
+			rep.BulkGate = s.ctrl.f.connectionManager.bulkProbeGate.Load()
+		}
+	}
+	return rep
 }
 
 func buildStatusReport(hosts []ControlHostInfo, version, uptime string, amRelay, amLighthouse bool) statusReport {
@@ -224,6 +243,10 @@ func buildStatusReport(hosts []ControlHostInfo, version, uptime string, amRelay,
 			RelaysToMe:    h.CurrentRelaysToMe,
 			ForwardingFor: h.ForwardingFor,
 			Messages:      h.MessageCounter,
+			Bulk:          h.Bulk,
+		}
+		if h.Cert != nil {
+			p.Name = trimOriginName(h.Cert.Name())
 		}
 		if h.CurrentRemote.IsValid() {
 			p.Remote = h.CurrentRemote.String()
@@ -253,6 +276,48 @@ func buildStatusReport(hosts []ControlHostInfo, version, uptime string, amRelay,
 	return rep
 }
 
+func (s *statusServer) serveBulkTest(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		if r.Method == http.MethodHead {
+			return
+		}
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(s.ctrl.LastBulkTest()); err != nil {
+			s.l.Error("Failed to write bulk test json", "error", err)
+		}
+	case http.MethodPost:
+		rep, wait, err := s.ctrl.RunBulkTest(r.Context())
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		if err != nil {
+			switch err {
+			case errBulkTestInProgress:
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
+			case errBulkTestCooldown:
+				sec := int(wait.Seconds()) + 1
+				w.Header().Set("Retry-After", fmt.Sprintf("%d", sec))
+				w.WriteHeader(http.StatusTooManyRequests)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error(), "retryAfterS": sec})
+			default:
+				w.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
+			}
+			return
+		}
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(rep); err != nil {
+			s.l.Error("Failed to write bulk test json", "error", err)
+		}
+	default:
+		w.Header().Set("Allow", "GET, HEAD, POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
 func (s *statusServer) serveJSON(w http.ResponseWriter, r *http.Request) {
 	if err := writeStatusJSON(w, s.report()); err != nil {
 		s.l.Error("Failed to write status json", "error", err)
@@ -275,7 +340,7 @@ th{background:#f4f4f4}td.n{text-align:right;font-variant-numeric:tabular-nums}
 .d{color:#0a0}.r{color:#b60}
 </style>
 <h1>nebula {{.Version}}</h1>
-<p>uptime {{.Uptime}}{{if .AmLighthouse}} &middot; lighthouse{{end}}{{if .AmRelay}} &middot; relay{{end}}<br>
+<p>uptime {{.Uptime}}{{if .AmLighthouse}} &middot; lighthouse{{end}} &middot; <a href="/map">map</a> &middot; <a href="/map.json">map.json</a>{{if .AmRelay}} &middot; relay{{end}}<br>
 peers {{.Counts.Peers}} &middot; direct {{.Counts.Direct}} &middot; relayed {{.Counts.Relayed}} &middot;
 pinned {{.Counts.Pinned}} &middot; relaying for {{.Counts.RelaysThroughMe}}</p>
 <table><tr><th>peer<th>path<th>rtt ms<th>loss %<th>remote<th>relays to me<th>relaying through me<th>messages</tr>
