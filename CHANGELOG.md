@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added `udp.Settings.Mark` to apply a per-socket Linux `SO_MARK` before `bind(2)` and preserve it across config reloads when global `listen.so_mark` changes.
+
 ### Removed
 
 - Removed the deprecated boringcrypto builds (`make bin-boringcrypto`, `make release-boringcrypto`). Use the native

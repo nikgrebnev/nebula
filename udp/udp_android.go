@@ -12,6 +12,7 @@ import (
 )
 
 func NewListener(l *slog.Logger, s Settings) (Conn, error) {
+	warnMarkUnsupported(l, s.Mark)
 	return NewGenericListener(l, s)
 }
 
