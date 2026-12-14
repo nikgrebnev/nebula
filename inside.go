@@ -237,6 +237,7 @@ func (f *Interface) sendInsideMessage(hostinfo *HostInfo, pkt tio.Packet, nb []b
 	relayHostInfo, relay := f.relayForSending(hostinfo)
 	if relayHostInfo == nil && !remote.IsValid() {
 		// No direct remote and no usable relay.
+		f.metricNoPathDropped.Inc(1)
 		return
 	}
 
@@ -561,6 +562,7 @@ func (f *Interface) SendVia(via *HostInfo, relay *Relay, ad, nb, out []byte, noc
 
 	err = f.writers[q].WriteTo(toSend, via.GetRemote())
 	if err != nil {
+		f.metricTxDropped.Inc(1)
 		if l, ok := logging.RateLimited(f.l, f.udpRelayTxErrLimiter); ok {
 			via.logger(l).Info("Failed to WriteTo in sendVia", "error", err)
 		}
@@ -647,6 +649,7 @@ func (f *Interface) sendNoMetricsVia(t header.MessageType, st header.MessageSubT
 	if remote.IsValid() {
 		err = f.writers[q].WriteTo(out, remote)
 		if err != nil {
+			f.metricTxDropped.Inc(1)
 			if l, ok := logging.RateLimited(f.l, f.udpTxErrLimiter); ok {
 				hostinfo.logger(l).Error("Failed to write outgoing packet",
 					"error", err,
@@ -657,6 +660,7 @@ func (f *Interface) sendNoMetricsVia(t header.MessageType, st header.MessageSubT
 	} else if hr := hostinfo.GetRemote(); hr.IsValid() && !forceRelay.IsValid() {
 		err = f.writers[q].WriteTo(out, hr)
 		if err != nil {
+			f.metricTxDropped.Inc(1)
 			if l, ok := logging.RateLimited(f.l, f.udpTxErrLimiter); ok {
 				hostinfo.logger(l).Error("Failed to write outgoing packet",
 					"error", err,
@@ -668,6 +672,10 @@ func (f *Interface) sendNoMetricsVia(t header.MessageType, st header.MessageSubT
 		// Try to send via a relay
 		if relayHostInfo, relay := f.resolveRelay(hostinfo, forceRelay); relayHostInfo != nil {
 			f.SendVia(relayHostInfo, relay, out, nb, fullOut[:header.Len+len(out)], true, q)
+		} else {
+			// No direct remote and no relay resolved. The message counter was already
+			// consumed above, so record the drop on the sending side.
+			f.metricNoPathDropped.Inc(1)
 		}
 	}
 }

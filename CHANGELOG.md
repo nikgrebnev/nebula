@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `hostinfo.no_path.dropped` counts outbound packets dropped because a peer has no direct remote and no resolved relay.
+- `udp.tx.dropped` now also counts single-packet UDP send failures in `SendVia`, `sendNoMetrics`, and `sendRecvError` (not only batched writes in `flushSendBatch`).
 - `timers.rehandshake_interval` periodically re-handshakes active established tunnels so a faster or recovered direct path can replace a relayed or degraded one (disabled by default; reloadable).
 - `timers.path_probe_interval` and `timers.path_probe_margin` actively measure RTT and loss across direct and relayed paths for each active peer, pinning traffic onto the fastest responding path using rolling medians and exposing per-path stats in `ControlHostInfo` and metrics (`path.peers_measured`, `path.peers_lossy`). Disabled by default; reloadable.
 - Added lighthouse link-map telemetry (`lighthouse.link_report_interval`, `lighthouse.sync_with`, `relay.low_mtu`): nodes periodically and on notable path degradations report MTU-chunked `LinkReport` measurements (`Peer`, `Via`, RTT, loss, age, active path, capability flags, certificate name) to lighthouses, which store them in a TTL-bounded `linkMap` and replicate them once across `sync_with` lighthouses via `LinkReportForward`. Disabled by default; reloadable.
@@ -17,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Hosts with `relay.am_relay: true` may now also use and advertise `relay.relays` when `relay.use_relays` is enabled. Relay chains remain prevented because `CreateRelayRequest` only forwards to peers with a direct tunnel.
+- Hosts with `relay.am_relay: true` may now also use and advertise `relay.relays` when `relay.use_relays` is enabled.
 
 ### Fixed
 
