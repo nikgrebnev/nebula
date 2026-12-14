@@ -398,6 +398,21 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 
 	networkChanges := udp.NewNetworkChangeMonitor(ctx, l, c)
 
+	linkReporter := newLinkReporterFromConfig(l, c, hostMap, lightHouse, ifce,
+		ifce.myVpnAddrs[0], ifce.relayManager.GetAmRelay, connManager.probeInterval)
+	linkReporter.lowMTU = ifce.relayManager.GetLowMTU
+	linkReporter.selfName = func() string {
+		if cs := ifce.pki.getCertState(); cs != nil {
+			if crt := cs.GetDefaultCertificate(); crt != nil {
+				return crt.Name()
+			}
+		}
+		return ""
+	}
+	ifce.relayManager.onFlagChange = linkReporter.Nudge
+	// Set before ctrl.Start(), so judgePathProbe never races with this write.
+	connManager.linkReporter = linkReporter
+
 	return &Control{
 		state:                  StateReady,
 		f:                      ifce,
@@ -411,6 +426,7 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		lighthouseStart:        lightHouse.StartUpdateWorker,
 		networkChangeStart:     networkChanges.Start,
 		connectionManagerStart: connManager.Start,
+		linkReportStart:        linkReporter.Start,
 		hostDNSStart:           hd.Start,
 		hostDNSRestore:         hd.Restore,
 	}, nil

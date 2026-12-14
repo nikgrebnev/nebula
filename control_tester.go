@@ -4,6 +4,7 @@ package nebula
 
 import (
 	"net/netip"
+	"time"
 
 	"github.com/slackhq/nebula/header"
 	"github.com/slackhq/nebula/overlay"
@@ -176,4 +177,35 @@ func (c *Control) GetCertState() *CertState {
 
 func (c *Control) ReHandshake(vpnIp netip.Addr) {
 	c.f.handshakeManager.StartHandshake(vpnIp, nil)
+}
+
+// LinkMapOrigins returns the origins for which this lighthouse holds fresh link-map rows.
+func (c *Control) LinkMapOrigins() []netip.Addr {
+	var out []netip.Addr
+	for _, row := range c.f.lightHouse.linkMap.snapshot(time.Now()) {
+		out = append(out, row.Origin)
+	}
+	return out
+}
+
+// LinkMapEntries returns the number of fresh entries in origin's row, or -1 if absent.
+func (c *Control) LinkMapEntries(origin netip.Addr) int {
+	for _, row := range c.f.lightHouse.linkMap.snapshot(time.Now()) {
+		if row.Origin == origin {
+			return len(row.Entries)
+		}
+	}
+	return -1
+}
+
+// InjectLinkMapRow applies a synthetic row into this lighthouse's linkMap for e2e tests.
+func (c *Control) InjectLinkMapRow(origin netip.Addr, seq uint64, peers []netip.Addr) {
+	entries := make([]*LinkEntry, 0, len(peers))
+	for i, p := range peers {
+		entries = append(entries, &LinkEntry{
+			Peer:  netAddrToProtoAddr(p),
+			RttUs: uint32(1000 + i),
+		})
+	}
+	c.f.lightHouse.linkMap.apply(origin, seq, linkFlagAmRelay, entries, time.Now())
 }

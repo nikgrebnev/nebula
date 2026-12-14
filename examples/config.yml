@@ -47,6 +47,14 @@ lighthouse:
   # am_lighthouse is used to enable lighthouse functionality for a node. This should ONLY be true on nodes
   # you have configured to be lighthouses in your network. Not reloadable.
   am_lighthouse: false
+  # link_report_interval controls how often a node reports its measured path-probe RTT/loss statistics to
+  # lighthouses (0 disables reporting, default 0). Notable path degradations also trigger rate-limited reports.
+  # Reloadable.
+  #link_report_interval: 0s
+  # sync_with lists peer lighthouse VPN IPs to exchange received LinkReport rows with (used on lighthouses only).
+  # Reloadable.
+  #sync_with:
+  #  - "192.168.100.2"
   # serve_dns optionally starts a dns listener that responds to various queries and can even be
   # delegated to for resolution
   #serve_dns: false
@@ -301,6 +309,8 @@ relay:
     #- <other Nebula VPN IPs of hosts used as relays to access me>
   # Set am_relay to true to permit other hosts to list my IP in their relays config. Default false.
   am_relay: false
+  # Mark this relay as having a narrow underlay MTU so automatic map-based detours skip it. Default false. Reloadable.
+  #low_mtu: false
   # Set use_relays to false to prevent this instance from attempting to establish connections through relays.
   # default true
   use_relays: true

@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `timers.rehandshake_interval` periodically re-handshakes active established tunnels so a faster or recovered direct path can replace a relayed or degraded one (disabled by default; reloadable).
 - `timers.path_probe_interval` and `timers.path_probe_margin` actively measure RTT and loss across direct and relayed paths for each active peer, pinning traffic onto the fastest responding path using rolling medians and exposing per-path stats in `ControlHostInfo` and metrics (`path.peers_measured`, `path.peers_lossy`). Disabled by default; reloadable.
+- Added lighthouse link-map telemetry (`lighthouse.link_report_interval`, `lighthouse.sync_with`, `relay.low_mtu`): nodes periodically and on notable path degradations report MTU-chunked `LinkReport` measurements (`Peer`, `Via`, RTT, loss, age, active path, capability flags, certificate name) to lighthouses, which store them in a TTL-bounded `linkMap` and replicate them once across `sync_with` lighthouses via `LinkReportForward`. Disabled by default; reloadable.
 
 ### Removed
 

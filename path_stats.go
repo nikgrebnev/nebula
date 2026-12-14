@@ -77,25 +77,47 @@ func (l probeLeg) key() pathKey {
 
 // notePathRound records a finished round under each path measured and prunes
 // paths that were no longer offered so removed relays do not retain stale stats.
-func (i *HostInfo) notePathRound(p *pathProbeState) {
+// Returns true when any path changed notably (see pathChangedNotably) so the
+// caller can nudge an unscheduled LinkReport.
+func (i *HostInfo) notePathRound(p *pathProbeState) bool {
 	i.probeMu.Lock()
 	defer i.probeMu.Unlock()
 	if i.pathStats == nil {
 		i.pathStats = map[pathKey]pathStat{}
 	}
 	offered := make(map[pathKey]struct{}, len(p.legs))
+	notable := false
 	for _, l := range p.legs {
 		k := l.key()
 		offered[k] = struct{}{}
 		s := i.pathStats[k]
+		before := s
 		s.record(l.rtt, l.got, p.started)
 		i.pathStats[k] = s
+		if pathChangedNotably(before, s) {
+			notable = true
+		}
 	}
 	for k := range i.pathStats {
 		if _, ok := offered[k]; !ok {
 			delete(i.pathStats, k)
 		}
 	}
+	return notable
+}
+
+// pathChangedNotably reports a degradation worth reporting ahead of the next
+// periodic LinkReport: a path stopped answering or its median RTT doubled.
+func pathChangedNotably(before, after pathStat) bool {
+	if before.rounds == 0 {
+		return false
+	}
+	if before.outcomes&1 == 0 && after.outcomes&1 == 1 {
+		return true
+	}
+	b, okB := before.typical()
+	a, okA := after.typical()
+	return okB && okA && a >= 2*b
 }
 
 // copyPathStats returns a snapshot copy of this HostInfo's path statistics.

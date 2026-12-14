@@ -38,6 +38,9 @@ type connectionManager struct {
 	intf         *Interface
 	punchy       *Punchy
 
+	// linkReporter may be nil (tests, configTest); Nudge is nil-safe.
+	linkReporter *linkReporter
+
 	// Configuration settings
 	checkInterval           time.Duration
 	pendingDeletionInterval time.Duration
@@ -731,6 +734,11 @@ func (cm *connectionManager) askForRelay(hostinfo *HostInfo, relay netip.Addr) {
 		relayHostInfo, hostinfo.vpnAddrs[0])
 }
 
+// probeInterval returns the configured path probe interval (0 when disabled).
+func (cm *connectionManager) probeInterval() time.Duration {
+	return time.Duration(cm.pathProbeInterval.Load())
+}
+
 // judgePathProbe records a completed round into rolling statistics and updates
 // the peer's relay pin when another responding path beats the current path by
 // more than pathProbeMargin (or when the current path stopped answering).
@@ -738,7 +746,9 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 	margin := time.Duration(cm.pathProbeMargin.Load())
 	pinned := hostinfo.PinnedRelay()
 
-	hostinfo.notePathRound(p)
+	if hostinfo.notePathRound(p) {
+		cm.linkReporter.Nudge()
+	}
 
 	if p.measureOnly {
 		if cm.l.Enabled(context.Background(), slog.LevelDebug) {

@@ -20,6 +20,12 @@ type relayManager struct {
 	hostmap   *HostMap
 	amRelay   atomic.Bool
 	useRelays atomic.Bool
+	// lowMTU marks this relay as having a narrow underlay MTU so automatic
+	// map-based detours can skip it.
+	lowMTU atomic.Bool
+	// onFlagChange is an optional hook (wired to linkReporter.Nudge) invoked
+	// when a config reload changes flags advertised in LinkReport.
+	onFlagChange func()
 }
 
 func NewRelayManager(ctx context.Context, l *slog.Logger, hostmap *HostMap, c *config.C) *relayManager {
@@ -39,10 +45,18 @@ func NewRelayManager(ctx context.Context, l *slog.Logger, hostmap *HostMap, c *c
 }
 
 func (rm *relayManager) reload(c *config.C, initial bool) error {
-	if initial || c.HasChanged("relay.am_relay") || c.HasChanged("relay.use_relays") {
+	if initial || c.HasChanged("relay.am_relay") || c.HasChanged("relay.use_relays") || c.HasChanged("relay.low_mtu") {
+		oldAmRelay := rm.amRelay.Load()
+		oldLowMTU := rm.lowMTU.Load()
+
 		amRelay := c.GetBool("relay.am_relay", false)
 		rm.amRelay.Store(amRelay)
 		rm.useRelays.Store(c.GetBool("relay.use_relays", true) && !amRelay)
+		rm.lowMTU.Store(c.GetBool("relay.low_mtu", false))
+
+		if !initial && rm.onFlagChange != nil && (oldAmRelay != amRelay || oldLowMTU != rm.lowMTU.Load()) {
+			rm.onFlagChange()
+		}
 	}
 	return nil
 }
@@ -53,6 +67,10 @@ func (rm *relayManager) GetAmRelay() bool {
 
 func (rm *relayManager) GetUseRelays() bool {
 	return rm.useRelays.Load()
+}
+
+func (rm *relayManager) GetLowMTU() bool {
+	return rm.lowMTU.Load()
 }
 
 // requestRelay sends (or retransmits) a CreateRelayRequest to relayHostInfo

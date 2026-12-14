@@ -91,6 +91,11 @@ type LightHouse struct {
 
 	calculatedRemotes atomic.Pointer[bart.Table[[]*calculatedRemote]] // Maps VpnAddr to []*calculatedRemote
 
+	// linkMap holds the latest LinkReport rows received on a lighthouse (nil on non-lighthouses).
+	linkMap *linkMap
+	// syncWith lists peer lighthouses to exchange LinkReportForward messages with.
+	syncWith atomic.Pointer[[]netip.Addr]
+
 	metrics *MessageMetrics
 	l       *slog.Logger
 }
@@ -146,6 +151,9 @@ func newLightHouseFromConfig(ctx context.Context, l *slog.Logger, c *config.C, c
 
 	if c.GetBool("stats.lighthouse_metrics", false) {
 		h.metrics = newLighthouseMetrics()
+	}
+	if amLighthouse {
+		h.linkMap = newLinkMap()
 	}
 
 	err := h.reload(c, true, nil)
@@ -417,7 +425,22 @@ func (lh *LightHouse) reload(c *config.C, initial bool, r *config.Reload) error 
 		}
 	}
 
+	if initial || c.HasChanged("lighthouse.sync_with") {
+		if err := lh.reloadSyncWith(c, initial, r); err != nil {
+			return err
+		}
+	}
+
 	return nil
+}
+
+func (lh *LightHouse) isMyVpnAddr(a netip.Addr) bool {
+	for _, n := range lh.myVpnNetworks {
+		if n.Addr() == a {
+			return true
+		}
+	}
+	return false
 }
 
 func (lh *LightHouse) parseLighthouses(c *config.C) ([]netip.Addr, error) {
@@ -1154,8 +1177,15 @@ func (lhh *LightHouseHandler) resetMeta() *NebulaMeta {
 	details.V6AddrPorts = details.V6AddrPorts[:0]
 	details.RelayVpnAddrs = details.RelayVpnAddrs[:0]
 	details.OldRelayVpnAddrs = details.OldRelayVpnAddrs[:0]
+	details.Links = details.Links[:0]
 	details.OldVpnAddr = 0
 	details.VpnAddr = nil
+	details.Seq = 0
+	// Nil Origin so the next Unmarshal allocates a fresh *Addr instead of
+	// overwriting an address a previous handler may still reference.
+	details.Origin = nil
+	details.Flags = 0
+	details.OriginName = ""
 	lhh.meta.Details = details
 
 	return lhh.meta
@@ -1199,6 +1229,15 @@ func (lhh *LightHouseHandler) HandleRequest(rAddr netip.AddrPort, fromVpnAddrs [
 
 	case NebulaMeta_HostUpdateNotificationAck:
 		// noop
+
+	case NebulaMeta_LinkReport:
+		now := time.Now()
+		if lhh.handleLinkReport(n, fromVpnAddrs, now) {
+			lhh.lh.forwardLinkReport(w, n, fromVpnAddrs[0], fromVpnAddrs[0], lhh.pb, lhh.nb, lhh.out)
+		}
+
+	case NebulaMeta_LinkReportForward:
+		lhh.handleLinkReportForward(n, fromVpnAddrs, time.Now())
 	}
 }
 
