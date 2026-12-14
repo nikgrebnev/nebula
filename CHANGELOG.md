@@ -14,6 +14,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added lighthouse link-map telemetry (`lighthouse.link_report_interval`, `lighthouse.sync_with`, `relay.low_mtu`): nodes periodically and on notable path degradations report MTU-chunked `LinkReport` measurements (`Peer`, `Via`, RTT, loss, age, active path, capability flags, certificate name) to lighthouses, which store them in a TTL-bounded `linkMap` and replicate them once across `sync_with` lighthouses via `LinkReportForward`. Disabled by default; reloadable.
 - Added lighthouse map distribution and automatic single-relay mesh detours (`lighthouse.map_push_interval`, `relay.use_map`): lighthouses push direct link-map rows to reporting nodes via `MapPush`, nodes compute lowest-cost single-relay detours (skipping `relay.low_mtu` relays and honoring 100%-loss dead tombstones), try map detours incrementally on handshake retries and path probes, and wake path probing early when a pinned relay degrades or disappears from the map. Disabled by default; reloadable.
 
+### Changed
+
+- Hosts with `relay.am_relay: true` may now also use and advertise `relay.relays` when `relay.use_relays` is enabled. Relay chains remain prevented because `CreateRelayRequest` only forwards to peers with a direct tunnel.
+
+### Fixed
+
+- Separate terminal and forwarding relay address maps in `RelayState` so mutual relay hosts do not collide or drop forwarded traffic when a peer appears in both roles on the same `HostInfo`.
+
 ### Removed
 
 - Removed the deprecated boringcrypto builds (`make bin-boringcrypto`, `make release-boringcrypto`). Use the native
