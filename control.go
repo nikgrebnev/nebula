@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/commands"
@@ -231,6 +232,11 @@ func (c *Control) RebindUDPServer() {
 
 	// Let the main interface know that we rebound so that underlying tunnels know to trigger punches from their remotes
 	c.f.rebindEpoch.Add(1)
+}
+
+// Lighthouses returns all known lighthouses (configured and roster-learned).
+func (c *Control) Lighthouses() []ControlLighthouse {
+	return c.f.lightHouse.rosterView(time.Now())
 }
 
 // ListHostmapHosts returns details about the actual or pending (handshaking) hostmap by vpn ip

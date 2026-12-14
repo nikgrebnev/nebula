@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Dynamic lighthouse discovery via `lighthouse.roster`, `lighthouse.roster_group`, and `lighthouse.roster_cache`: lighthouses can advertise the active lighthouse roster in `HostUpdateNotificationAck`, and nodes promote candidates only after verifying their CA-signed certificate carries `roster_group` (with persistent atomic disk cache, 24h expiry, and reload support). Disabled by default.
+
 ### Removed
 
 - Removed the deprecated boringcrypto builds (`make bin-boringcrypto`, `make release-boringcrypto`). Use the native
