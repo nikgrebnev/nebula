@@ -308,8 +308,8 @@ func TestAnswerRepeat(t *testing.T) {
 		vpnAddrs:        []netip.Addr{netip.MustParseAddr("10.0.0.2")},
 		HandshakePacket: map[uint8][]byte{handshakePacketStage0: msg1, handshakePacketStage2: msg2},
 		ConnectionState: &ConnectionState{},
-		remotes:         NewRemoteList([]netip.Addr{netip.MustParseAddr("10.0.0.2")}, nil),
 	}
+	hostinfo.SetRemotes(NewRemoteList([]netip.Addr{netip.MustParseAddr("10.0.0.2")}, nil))
 	hm.mainHostMap.unlockedAddHostInfo(hostinfo, hm.f)
 
 	s, err := fragment.NewSender(testMsg1(msg1), initiator)
@@ -386,8 +386,8 @@ func TestAnswerRepeatChecksPeer(t *testing.T) {
 		vpnAddrs:        []netip.Addr{netip.MustParseAddr("10.0.0.2")},
 		HandshakePacket: map[uint8][]byte{handshakePacketStage0: msg1, handshakePacketStage2: testMsg2(500, 4)},
 		ConnectionState: &ConnectionState{},
-		remotes:         NewRemoteList([]netip.Addr{netip.MustParseAddr("10.0.0.2")}, nil),
 	}
+	hostinfo.SetRemotes(NewRemoteList([]netip.Addr{netip.MustParseAddr("10.0.0.2")}, nil))
 	hostinfo.SetRemote(public.UdpAddr)
 	hm.mainHostMap.unlockedAddHostInfo(hostinfo, hm.f)
 

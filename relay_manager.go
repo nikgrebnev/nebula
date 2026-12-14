@@ -64,7 +64,9 @@ func (rm *relayManager) StartRelays(f *Interface, vpnIp netip.Addr, hh *Handshak
 	hostinfo := hh.hostinfo
 	var relays []netip.Addr
 	if rm.GetUseRelays() {
-		relays = hostinfo.remotes.CopyRelays()
+		if r := hostinfo.GetRemotes(); r != nil {
+			relays = r.CopyRelays()
+		}
 	}
 	if len(relays) == 0 {
 		hh.lastRelays = nil

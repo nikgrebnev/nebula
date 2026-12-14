@@ -22,15 +22,16 @@ func outboundTestHandshake(t *testing.T, hm *HandshakeManager, target netip.Addr
 	msg = append(msg, make([]byte, 100)...)
 
 	var sent [][]byte
+	hostinfo := &HostInfo{
+		vpnAddrs:     []netip.Addr{target},
+		localIndexId: 99,
+	}
+	hostinfo.SetRemotes(hm.lightHouse.QueryCache([]netip.Addr{target}))
 	hh := &HandshakeHostInfo{
-		attempt: 1,
-		counter: 1,
-		machine: testMachine(t, true),
-		hostinfo: &HostInfo{
-			vpnAddrs:     []netip.Addr{target},
-			localIndexId: 99,
-			remotes:      hm.lightHouse.QueryCache([]netip.Addr{target}),
-		},
+		attempt:  1,
+		counter:  1,
+		machine:  testMachine(t, true),
+		hostinfo: hostinfo,
 		outbound: &outboundMessage{msg: msg, sendOnReturnPath: func(p []byte) error {
 			sent = append(sent, p)
 			return nil
@@ -193,9 +194,9 @@ func TestConfirming(t *testing.T) {
 			vpnAddrs:        []netip.Addr{target},
 			localIndexId:    100,
 			remoteIndexId:   200,
-			remotes:         hm.lightHouse.QueryCache([]netip.Addr{target}),
 			ConnectionState: &ConnectionState{window: NewBits(ReplayWindow)},
 		}
+		newer.SetRemotes(hm.lightHouse.QueryCache([]netip.Addr{target}))
 		hm.mainHostMap.Lock()
 		hm.mainHostMap.unlockedAddHostInfo(newer, hm.f)
 		hm.mainHostMap.Unlock()
@@ -225,9 +226,11 @@ func TestBuildInitialPacketFailure(t *testing.T) {
 		hm, _ := newFragTestManager(t)
 		hm.f.pki.cs.Store(&CertState{initiatingVersion: cert.Version2})
 
+		hi := &HostInfo{vpnAddrs: []netip.Addr{target}}
+		hi.SetRemotes(hm.lightHouse.QueryCache([]netip.Addr{target}))
 		hh := &HandshakeHostInfo{
 			attempt:  1,
-			hostinfo: &HostInfo{vpnAddrs: []netip.Addr{target}, remotes: hm.lightHouse.QueryCache([]netip.Addr{target})},
+			hostinfo: hi,
 		}
 		hm.vpnIps[target] = hh
 		retry := outboundRetry{vpnAddr: target, attempt: 1}
@@ -247,9 +250,11 @@ func TestBuildInitialPacketFailure(t *testing.T) {
 		badCred.Bytes = make([]byte, 70000)
 		hm.f.pki.cs.Store(&CertState{initiatingVersion: cert.Version2, v2Credential: &badCred})
 
+		hi := &HostInfo{vpnAddrs: []netip.Addr{target}}
+		hi.SetRemotes(hm.lightHouse.QueryCache([]netip.Addr{target}))
 		hh := &HandshakeHostInfo{
 			attempt:  1,
-			hostinfo: &HostInfo{vpnAddrs: []netip.Addr{target}, remotes: hm.lightHouse.QueryCache([]netip.Addr{target})},
+			hostinfo: hi,
 		}
 		hm.vpnIps[target] = hh
 		retry := outboundRetry{vpnAddr: target, attempt: 1}
