@@ -1,6 +1,7 @@
 package udp
 
 import (
+	"log/slog"
 	"net/netip"
 
 	"github.com/slackhq/nebula/config"
@@ -24,6 +25,19 @@ type Settings struct {
 	Multi    bool
 	Batch    int
 	Offloads bool
+	// Mark is the SO_MARK applied to this socket before bind (Linux only).
+	// Zero leaves the socket governed by the global listen.so_mark setting;
+	// a nonzero value pins the socket to its own routing mark and is preserved
+	// across config reloads.
+	Mark int
+}
+
+// warnMarkUnsupported logs a warning when a per-socket mark is requested on a
+// platform without SO_MARK support. The socket still opens unpinned.
+func warnMarkUnsupported(l *slog.Logger, mark int) {
+	if mark != 0 {
+		l.Warn("socket mark is only supported on linux", "mark", mark)
+	}
 }
 
 type Conn interface {
