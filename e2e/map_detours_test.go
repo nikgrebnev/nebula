@@ -45,7 +45,7 @@ func mapNet(t *testing.T, useMap bool) *mapNetT {
 				"local_allow_list": m{"10.0.0.0/24": true, "::/0": false},
 			},
 			"relay":  relay,
-			"timers": m{"path_probe_interval": "1s", "connection_alive_interval": 1},
+			"timers": m{"path_probe_interval": "1s", "bulk_probe_interval": "0s", "connection_alive_interval": 1},
 		}
 	}
 

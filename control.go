@@ -80,21 +80,21 @@ type ControlHostInfo struct {
 	Cert                   cert.Certificate `json:"cert"`
 	MessageCounter         uint64           `json:"messageCounter"`
 	CurrentRemote          netip.AddrPort   `json:"currentRemote"`
-	CurrentUplink          uint8            `json:"currentUplink"` // listen.uplinks socket CurrentRemote is reached through, 0 when unset
+	CurrentUplink          uint8            `json:"currentUplink,omitempty"` // listen.uplinks socket CurrentRemote is reached through, 0 when unset
 	CurrentRelaysToMe      []netip.Addr     `json:"currentRelaysToMe"`
 	CurrentRelaysThroughMe []netip.Addr     `json:"currentRelaysThroughMe"`
 	// ForwardingFor lists peers whose relayed traffic this host actually forwards
 	// (ForwardingType only), excluding relays where this host is the endpoint.
-	ForwardingFor []netip.Addr `json:"forwardingFor"`
+	ForwardingFor []netip.Addr `json:"forwardingFor,omitempty"`
 	// PinnedRelay is the relay selected by timers.path_probe_interval, or invalid
 	// when traffic follows the normal direct-first routing rules.
-	PinnedRelay netip.Addr `json:"pinnedRelay"`
+	PinnedRelay netip.Addr `json:"pinnedRelay,omitzero"`
 	// PinnedChainNext is the second relay when PinnedRelay is a 2-hop chain; zero otherwise.
 	PinnedChainNext netip.Addr `json:"pinnedChainNext,omitzero"`
 	// ChainsThroughMe counts live 2-hop chain links carried on this peer's tunnel.
-	ChainsThroughMe int `json:"chainsThroughMe"`
+	ChainsThroughMe int `json:"chainsThroughMe,omitempty"`
 	// Paths holds rolling per-path RTT and loss statistics learned by path probing.
-	Paths []ControlPathStat `json:"paths"`
+	Paths []ControlPathStat `json:"paths,omitempty"`
 	// Bulk holds the latest 32KB bulk transfer probe result for the active path.
 	Bulk *ControlBulkStat `json:"bulk,omitempty"`
 }
