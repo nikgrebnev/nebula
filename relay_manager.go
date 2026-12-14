@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync/atomic"
+	"time"
 
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/config"
@@ -20,6 +21,9 @@ type relayManager struct {
 	hostmap   *HostMap
 	amRelay   atomic.Bool
 	useRelays atomic.Bool
+	// useMap allows handshakes and path probes to try relays discovered in the
+	// local link map (relay.use_map).
+	useMap atomic.Bool
 	// lowMTU marks this relay as having a narrow underlay MTU so automatic
 	// map-based detours can skip it.
 	lowMTU atomic.Bool
@@ -45,7 +49,7 @@ func NewRelayManager(ctx context.Context, l *slog.Logger, hostmap *HostMap, c *c
 }
 
 func (rm *relayManager) reload(c *config.C, initial bool) error {
-	if initial || c.HasChanged("relay.am_relay") || c.HasChanged("relay.use_relays") || c.HasChanged("relay.low_mtu") {
+	if initial || c.HasChanged("relay.am_relay") || c.HasChanged("relay.use_relays") || c.HasChanged("relay.low_mtu") || c.HasChanged("relay.use_map") {
 		oldAmRelay := rm.amRelay.Load()
 		oldLowMTU := rm.lowMTU.Load()
 
@@ -53,6 +57,12 @@ func (rm *relayManager) reload(c *config.C, initial bool) error {
 		rm.amRelay.Store(amRelay)
 		rm.useRelays.Store(c.GetBool("relay.use_relays", true) && !amRelay)
 		rm.lowMTU.Store(c.GetBool("relay.low_mtu", false))
+
+		useMap := c.GetBool("relay.use_map", false)
+		if initial || rm.useMap.Load() != useMap {
+			rm.l.Info("relay.use_map", "enabled", useMap)
+		}
+		rm.useMap.Store(useMap)
 
 		if !initial && rm.onFlagChange != nil && (oldAmRelay != amRelay || oldLowMTU != rm.lowMTU.Load()) {
 			rm.onFlagChange()
@@ -67,6 +77,10 @@ func (rm *relayManager) GetAmRelay() bool {
 
 func (rm *relayManager) GetUseRelays() bool {
 	return rm.useRelays.Load()
+}
+
+func (rm *relayManager) GetUseMap() bool {
+	return rm.useMap.Load()
 }
 
 func (rm *relayManager) GetLowMTU() bool {
@@ -154,7 +168,7 @@ func (rm *relayManager) StartRelays(f *Interface, vpnIp netip.Addr, hh *Handshak
 	hostinfo := hh.hostinfo
 	var relays []netip.Addr
 	if rm.GetUseRelays() {
-		relays = hostinfo.remotes.CopyRelays()
+		relays = rm.addMapRelays(f, vpnIp, hostinfo.remotes.CopyRelays(), hh.counter, time.Now())
 	}
 	if len(relays) == 0 {
 		hh.lastRelays = nil

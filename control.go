@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -62,6 +63,7 @@ type Control struct {
 	networkChangeStart     func(rebind func())
 	connectionManagerStart func(context.Context)
 	linkReportStart        func(context.Context)
+	mapPushStart           func(context.Context)
 }
 
 type ControlHostInfo struct {
@@ -138,6 +140,9 @@ func (c *Control) Start() error {
 	}
 	if c.linkReportStart != nil {
 		go c.linkReportStart(c.ctx)
+	}
+	if c.mapPushStart != nil {
+		go c.mapPushStart(c.ctx)
 	}
 	if c.lighthouseStart != nil {
 		c.lighthouseStart()
@@ -252,6 +257,54 @@ func (c *Control) RebindUDPServer() {
 
 	// Let the main interface know that we rebound so that underlying tunnels know to trigger punches from their remotes
 	c.f.rebindEpoch.Add(1)
+}
+
+// ControlDetour describes one single-relay detour computed from this host's
+// local link map: reach Target through Relay at estimated CostUs.
+type ControlDetour struct {
+	Target netip.Addr `json:"target"`
+	Relay  netip.Addr `json:"relay"`
+	CostUs uint32     `json:"costUs"`
+}
+
+// Detours returns the cached detour snapshot flattened, ordered by target and
+// then cheapest relay first.
+func (c *Control) Detours() []ControlDetour {
+	if c.f == nil || c.f.lightHouse == nil {
+		return nil
+	}
+	return flattenDetours(c.f.lightHouse.detourSnapshot(time.Now()))
+}
+
+func flattenDetours(snap *detourSnap) []ControlDetour {
+	if snap == nil || len(snap.by) == 0 {
+		return nil
+	}
+	targets := make([]netip.Addr, 0, len(snap.by))
+	for t := range snap.by {
+		targets = append(targets, t)
+	}
+	slices.SortFunc(targets, netip.Addr.Compare)
+	var out []ControlDetour
+	for _, t := range targets {
+		for _, d := range snap.by[t] {
+			out = append(out, ControlDetour{Target: d.Target, Relay: d.Relay, CostUs: d.CostUs})
+		}
+	}
+	return out
+}
+
+// linkMapView returns a snapshot of the local route map (the lighthouse's
+// linkMap on a lighthouse, or the pushed nodeMap on a regular node).
+func (c *Control) linkMapView(now time.Time) ([]linkRowView, bool) {
+	if c.f == nil || c.f.lightHouse == nil {
+		return nil, false
+	}
+	rm := c.f.lightHouse.routeMap()
+	if rm == nil {
+		return nil, false
+	}
+	return rm.snapshot(now), true
 }
 
 // ListHostmapHosts returns details about the actual or pending (handshaking) hostmap by vpn ip

@@ -183,6 +183,15 @@ func (r *linkReporter) deliver(meta *NebulaMeta, now time.Time) {
 		r.deliverOwn(meta, now)
 		return
 	}
+	// Lighthouses do not push a node its own row back; record our own
+	// observations directly in nodeMap so local detour calculation uses them.
+	d := meta.Details
+	if r.lh.nodeMap != nil {
+		r.lh.nodeMap.apply(r.self, d.Seq, d.Flags, d.Links, now)
+		if d.OriginName != "" {
+			r.lh.nodeMap.setOriginName(r.self, d.OriginName)
+		}
+	}
 	n, err := meta.MarshalTo(r.pb)
 	if err != nil {
 		r.l.Error("Failed to marshal link report", "error", err)

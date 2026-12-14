@@ -255,6 +255,14 @@ func carryPathPreference(prev, next *HostInfo) {
 	if pin := prev.PinnedRelay(); pin.IsValid() {
 		next.pinRelay(pin)
 	}
+	prev.probeMu.Lock()
+	seenRelay, seenCost := prev.mapSeenRelay, prev.mapSeenCost
+	prev.probeMu.Unlock()
+	if seenRelay.IsValid() {
+		next.probeMu.Lock()
+		next.mapSeenRelay, next.mapSeenCost = seenRelay, seenCost
+		next.probeMu.Unlock()
+	}
 	next.adoptPathStats(prev.copyPathStats())
 }
 
@@ -300,4 +308,65 @@ func (p *pathProbeState) describe() string {
 		s += name + "=" + l.rtt.Round(time.Millisecond/10).String()
 	}
 	return s
+}
+
+// mapWarnEvery limits early probes per peer so a flapping link map cannot
+// trigger a probe storm; the scheduled probe continues to run normally.
+const mapWarnEvery = 30 * time.Second
+
+// mapObs summarizes what local detours currently say about a peer's pinned relay.
+type mapObs struct {
+	pinned      netip.Addr
+	cost        uint32
+	listed, any bool
+}
+
+// mapWarrants reports whether a detour transition warrants waking the path probe
+// early: either the pinned relay disappeared from our detours (while other
+// detours still exist) or its estimated cost at least doubled.
+func mapWarrants(seenRelay netip.Addr, seenCost uint32, o mapObs) bool {
+	if !o.pinned.IsValid() || !o.any || seenRelay != o.pinned {
+		return false
+	}
+	if !o.listed {
+		return true
+	}
+	return seenCost > 0 && uint64(o.cost) >= 2*uint64(seenCost)
+}
+
+// noteMap updates the early-warning baseline and, when mapWarrants holds and
+// the rate limit allows, clears lastProbeAt so the next probeDue returns true.
+// The baseline anchors to the lowest cost observed while pinned to a relay so
+// gradual degradation still trips the 2x threshold, and spikes held back by
+// cooldown fire once cooldown expires.
+func (i *HostInfo) noteMap(o mapObs, now time.Time) bool {
+	i.probeMu.Lock()
+	defer i.probeMu.Unlock()
+
+	if !o.pinned.IsValid() {
+		i.mapSeenRelay = netip.Addr{}
+		i.mapSeenCost = 0
+		return false
+	}
+
+	warn := mapWarrants(i.mapSeenRelay, i.mapSeenCost, o)
+	if !warn {
+		if o.listed && (i.mapSeenRelay != o.pinned || o.cost < i.mapSeenCost) {
+			i.mapSeenRelay, i.mapSeenCost = o.pinned, o.cost
+		}
+		return false
+	}
+	if now.Sub(i.mapWarnAt) < mapWarnEvery {
+		return false
+	}
+	if o.listed {
+		i.mapSeenRelay, i.mapSeenCost = o.pinned, o.cost
+	} else {
+		// Emit one early warning per disappearance rather than repeating every 30s.
+		i.mapSeenRelay = netip.Addr{}
+		i.mapSeenCost = 0
+	}
+	i.mapWarnAt = now
+	i.lastProbeAt = time.Time{}
+	return true
 }

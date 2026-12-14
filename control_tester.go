@@ -209,3 +209,14 @@ func (c *Control) InjectLinkMapRow(origin netip.Addr, seq uint64, peers []netip.
 	}
 	c.f.lightHouse.linkMap.apply(origin, seq, linkFlagAmRelay, entries, time.Now())
 }
+
+// NodeMapRow reports the number of entries and seq in origin's row on a node's
+// pushed nodeMap, or (-1, 0) if absent.
+func (c *Control) NodeMapRow(origin netip.Addr) (int, uint64) {
+	for _, row := range c.f.lightHouse.nodeMap.snapshot(time.Now()) {
+		if row.Origin == origin {
+			return len(row.Entries), row.Seq
+		}
+	}
+	return -1, 0
+}

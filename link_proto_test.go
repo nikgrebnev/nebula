@@ -44,7 +44,11 @@ func Test_LinkProto_RoundTrip(t *testing.T) {
 		name  string
 		typ   NebulaMeta_MessageType
 		flags uint32
-	}{{"report", NebulaMeta_LinkReport, linkFlagAmRelay | linkFlagLowMTU}, {"forward", NebulaMeta_LinkReportForward, linkFlagAmRelay}} {
+	}{
+		{"report", NebulaMeta_LinkReport, linkFlagAmRelay | linkFlagLowMTU},
+		{"forward", NebulaMeta_LinkReportForward, linkFlagAmRelay},
+		{"map_push", NebulaMeta_MapPush, linkFlagAmRelay},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			in := &NebulaMeta{Type: tc.typ, Details: &NebulaMetaDetails{Links: links, Seq: 77, Origin: origin, Flags: tc.flags, OriginName: "node-a"}}
 			out := roundTrip(t, in)

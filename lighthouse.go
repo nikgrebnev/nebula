@@ -93,8 +93,17 @@ type LightHouse struct {
 
 	// linkMap holds the latest LinkReport rows received on a lighthouse (nil on non-lighthouses).
 	linkMap *linkMap
+	// nodeMap holds a non-lighthouse node's local copy of the link map pushed by
+	// lighthouses (nil on lighthouses). Set once in newLightHouseFromConfig.
+	nodeMap *linkMap
+	// detours caches the latest locally computed detour snapshot; replaced atomically.
+	detours atomic.Pointer[detourSnap]
+	// lastMapPushWarn rate-limits debug logs for MapPush messages from non-lighthouses.
+	lastMapPushWarn atomic.Int64
 	// syncWith lists peer lighthouses to exchange LinkReportForward messages with.
 	syncWith atomic.Pointer[[]netip.Addr]
+	// mapPushInterval is lighthouse.map_push_interval in nanoseconds (0 = disabled).
+	mapPushInterval atomic.Int64
 
 	metrics *MessageMetrics
 	l       *slog.Logger
@@ -154,6 +163,8 @@ func newLightHouseFromConfig(ctx context.Context, l *slog.Logger, c *config.C, c
 	}
 	if amLighthouse {
 		h.linkMap = newLinkMap()
+	} else {
+		h.nodeMap = newNodeLinkMap()
 	}
 
 	err := h.reload(c, true, nil)
@@ -429,6 +440,10 @@ func (lh *LightHouse) reload(c *config.C, initial bool, r *config.Reload) error 
 		if err := lh.reloadSyncWith(c, initial, r); err != nil {
 			return err
 		}
+	}
+
+	if initial || c.HasChanged("lighthouse.map_push_interval") {
+		lh.reloadMapPushInterval(c.GetDuration("lighthouse.map_push_interval", 0))
 	}
 
 	return nil
@@ -1238,6 +1253,9 @@ func (lhh *LightHouseHandler) HandleRequest(rAddr netip.AddrPort, fromVpnAddrs [
 
 	case NebulaMeta_LinkReportForward:
 		lhh.handleLinkReportForward(n, fromVpnAddrs, time.Now())
+
+	case NebulaMeta_MapPush:
+		lhh.handleMapPush(n, fromVpnAddrs, time.Now())
 	}
 }
 

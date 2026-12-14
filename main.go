@@ -427,6 +427,7 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		networkChangeStart:     networkChanges.Start,
 		connectionManagerStart: connManager.Start,
 		linkReportStart:        linkReporter.Start,
+		mapPushStart:           lightHouse.StartMapPushWorker,
 		hostDNSStart:           hd.Start,
 		hostDNSRestore:         hd.Restore,
 	}, nil

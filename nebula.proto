@@ -18,6 +18,7 @@ message NebulaMeta {
     HostUpdateNotificationAck = 10;
     LinkReport = 11;
     LinkReportForward = 12;
+    MapPush = 13;
   }
 
   MessageType Type = 1;
@@ -35,12 +36,12 @@ message NebulaMetaDetails {
   repeated V6AddrPort V6AddrPorts = 4;
   uint32 counter = 3;
 
-  // Measured path links reported by a node (LinkReport) or forwarded between
-  // lighthouses (LinkReportForward).
+  // Measured path links reported by a node (LinkReport), forwarded between
+  // lighthouses (LinkReportForward), or pushed to nodes (MapPush).
   repeated LinkEntry Links = 8;
   // Monotonic report sequence number shared across chunks of one report.
   uint64 Seq = 9;
-  // Origin VPN address in LinkReportForward messages.
+  // Origin VPN address in LinkReportForward and MapPush messages.
   Addr Origin = 10;
   // Origin capability flags: bit 0 = am_relay, bit 1 = chain_ready, bit 2 = low_mtu.
   uint32 Flags = 11;

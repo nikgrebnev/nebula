@@ -629,14 +629,16 @@ func (cm *connectionManager) maybePathProbe(hostinfo *HostInfo, nb, out []byte, 
 		return
 	}
 
+	cm.mapEarlyWarning(hostinfo, now)
+
 	var relays []netip.Addr
 	if hostinfo.probeDue(now, interval) {
-		relays = cm.probeCandidates(hostinfo)
+		relays = cm.probeCandidates(hostinfo, now)
 	} else {
 		if !silent || !hostinfo.emergencyProbeCanStart(now, emergencyProbeCooldown) {
 			return
 		}
-		relays = cm.probeCandidates(hostinfo)
+		relays = cm.probeCandidates(hostinfo, now)
 		if !hasAlternatePath(hostinfo, relays) || !hostinfo.emergencyProbeDue(now, emergencyProbeCooldown) {
 			return
 		}
@@ -683,9 +685,11 @@ func (cm *connectionManager) judgeInFlightProbe(hostinfo *HostInfo, now time.Tim
 }
 
 // probeCandidates returns the established relays that can currently carry
-// traffic to hostinfo: relays already attached to the tunnel plus any locally
-// configured relays. Missing relays are requested so lost paths can recover.
-func (cm *connectionManager) probeCandidates(hostinfo *HostInfo) []netip.Addr {
+// traffic to hostinfo: relays already attached to the tunnel, any locally
+// configured relays, and (when relay.use_map is enabled) detours from the
+// local link map. Missing relays are requested so lost or newly discovered
+// paths can be established and measured.
+func (cm *connectionManager) probeCandidates(hostinfo *HostInfo, now time.Time) []netip.Addr {
 	var out []netip.Addr
 	seen := make(map[netip.Addr]struct{})
 
@@ -713,7 +717,56 @@ func (cm *connectionManager) probeCandidates(hostinfo *HostInfo) []netip.Addr {
 			add(r)
 		}
 	}
+	for _, r := range cm.mapCandidates(hostinfo, now) {
+		add(r)
+	}
 	return out
+}
+
+// maxMapRelays caps how many map-discovered relays are added per probe round.
+const maxMapRelays = 3
+
+// mapCandidates lists relays proposed by our local link map when relay.use_map
+// is enabled. The map only proposes candidates; path probing measures and decides.
+func (cm *connectionManager) mapCandidates(hostinfo *HostInfo, now time.Time) []netip.Addr {
+	rm := cm.intf.relayManager
+	if rm == nil || !rm.GetUseRelays() || !rm.GetUseMap() || cm.intf.lightHouse == nil {
+		return nil
+	}
+	out := cm.intf.lightHouse.detourRelays(hostinfo.vpnAddrs[0], now, maxMapRelays)
+	for _, r := range out {
+		cm.reachMapRelay(r)
+	}
+	return out
+}
+
+// mapEarlyWarning checks local detours against this peer's currently pinned
+// relay and schedules an immediate probe when the relay disappears or its
+// estimated cost doubles.
+func (cm *connectionManager) mapEarlyWarning(hostinfo *HostInfo, now time.Time) {
+	rm, lh := cm.intf.relayManager, cm.intf.lightHouse
+	if rm == nil || !rm.GetUseMap() || lh == nil {
+		return
+	}
+	pinned := hostinfo.PinnedRelay()
+	if !pinned.IsValid() {
+		return
+	}
+	cost, listed, any := lh.detourCost(hostinfo.vpnAddrs[0], pinned, now)
+	o := mapObs{pinned: pinned, cost: cost, listed: listed, any: any}
+	if hostinfo.noteMap(o, now) {
+		cm.l.Info("Map detours changed for the pinned relay, probing early",
+			"vpnAddrs", hostinfo.vpnAddrs, "relay", pinned, "listed", listed, "costUs", cost)
+	}
+}
+
+// reachMapRelay initiates a tunnel handshake to a map-proposed relay we do not
+// yet have a tunnel with so subsequent probe rounds can request forwarding.
+func (cm *connectionManager) reachMapRelay(relay netip.Addr) {
+	if cm.intf.hostMap.QueryVpnAddr(relay) != nil {
+		return
+	}
+	cm.intf.Handshake(relay)
 }
 
 // askForRelay requests or re-requests a relay for hostinfo through relay so

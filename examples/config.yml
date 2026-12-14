@@ -55,6 +55,9 @@ lighthouse:
   # Reloadable.
   #sync_with:
   #  - "192.168.100.2"
+  # map_push_interval controls how often a lighthouse re-pushes unchanged link-map rows to reporting nodes
+  # (changed rows are pushed within 1s; 0 disables pushing, default 0). Used on lighthouses only. Reloadable.
+  #map_push_interval: 0s
   # serve_dns optionally starts a dns listener that responds to various queries and can even be
   # delegated to for resolution
   #serve_dns: false
@@ -314,6 +317,9 @@ relay:
   # Set use_relays to false to prevent this instance from attempting to establish connections through relays.
   # default true
   use_relays: true
+  # Set use_map to true to allow handshakes and path probes to try single-relay detours computed from
+  # the lighthouse-pushed link map (requires lighthouse.map_push_interval on lighthouses). Default false. Reloadable.
+  #use_map: false
 
 # Configure the private interface. Note: addr is baked into the nebula certificate
 tun:
