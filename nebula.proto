@@ -17,8 +17,9 @@ message NebulaMeta {
     PathCheckReply = 9;
     HostUpdateNotificationAck = 10;
     LinkReport = 11;
-    LinkReportForward = 12;
-    MapPush = 13;
+    // MapPush delivers one origin's link-map row from a lighthouse to a node.
+    MapPush = 12;
+    LinkReportForward = 13;
   }
 
   MessageType Type = 1;
@@ -32,14 +33,6 @@ message NebulaMetaDetails {
   repeated uint32 OldRelayVpnAddrs = 5 [deprecated = true];
   repeated Addr RelayVpnAddrs = 7;
 
-  // Roster lists known lighthouses and their underlay endpoints, sent by a
-  // lighthouse in HostUpdateNotificationAck.
-  repeated LighthouseEntry Roster = 8;
-
-  repeated V4AddrPort V4AddrPorts = 2;
-  repeated V6AddrPort V6AddrPorts = 4;
-  uint32 counter = 3;
-
   // Measured path links reported by a node (LinkReport), forwarded between
   // lighthouses (LinkReportForward), or pushed to nodes (MapPush).
   repeated LinkEntry Links = 8;
@@ -47,10 +40,22 @@ message NebulaMetaDetails {
   uint64 Seq = 9;
   // Origin VPN address in LinkReportForward and MapPush messages.
   Addr Origin = 10;
+  // Field 11 is reserved; nodes compute their own detours from the pushed map.
+  // Observed is the underlay address a lighthouse saw a HostWhoami come
+  // from. Only HostWhoamiReply carries it.
+  V4AddrPort ObservedV4 = 12;
+  V6AddrPort ObservedV6 = 13;
   // Origin capability flags: bit 0 = am_relay, bit 1 = chain_ready, bit 2 = low_mtu.
-  uint32 Flags = 11;
+  uint32 Flags = 14;
+  // Roster lists known lighthouses and their underlay endpoints, sent by a
+  // lighthouse in HostUpdateNotificationAck.
+  repeated LighthouseEntry Roster = 15;
   // Origin certificate name (<= 64 bytes) for display/diagnostics.
-  string OriginName = 12;
+  string OriginName = 16;
+
+  repeated V4AddrPort V4AddrPorts = 2;
+  repeated V6AddrPort V6AddrPorts = 4;
+  uint32 counter = 3;
 }
 
 // LinkEntry holds one measured path from the report's origin to Peer.

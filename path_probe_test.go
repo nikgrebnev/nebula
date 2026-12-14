@@ -20,7 +20,7 @@ func probePeer(t *testing.T, addr string, relays ...string) *HostInfo {
 	t.Helper()
 	hi := &HostInfo{vpnAddrs: []netip.Addr{netip.MustParseAddr(addr)}}
 	r := netip.MustParseAddrPort("10.1.1.5:4242")
-	hi.remote.Store(&r)
+	hi.remote.Store(&remoteVia{addr: r})
 	for _, relay := range relays {
 		hi.relayState.InsertRelayTo(netip.MustParseAddr(relay))
 	}
@@ -33,26 +33,26 @@ func Test_PathProbe_LegsCoverEveryPath(t *testing.T) {
 	hi := probePeer(t, "172.1.1.9", "172.1.1.2", "172.1.1.3")
 	now := time.Now()
 
-	legs := hi.startPathProbe(7, now, two)
+	legs := hi.startPathProbe(7, now, two, 0)
 	assert.Len(t, legs, 3, "one leg for the direct remote and one per relay")
 	assert.False(t, legs[0].relay.IsValid(), "leg 0 is always the direct remote")
 	assert.Equal(t, two[0], legs[1].relay)
 	assert.Equal(t, two[1], legs[2].relay)
 
 	// Single-path peers are measured in measureOnly mode for observability.
-	single := probePeer(t, "172.1.1.9").startPathProbe(8, now, nil)
+	single := probePeer(t, "172.1.1.9").startPathProbe(8, now, nil, 0)
 	assert.Len(t, single, 1)
 	assert.False(t, single[0].relay.IsValid())
 
 	relayOnly := &HostInfo{vpnAddrs: []netip.Addr{netip.MustParseAddr("172.1.1.9")}}
-	oneRelayLeg := relayOnly.startPathProbe(9, now, one)
+	oneRelayLeg := relayOnly.startPathProbe(9, now, one, 0)
 	assert.Len(t, oneRelayLeg, 1)
 	assert.Equal(t, one[0], oneRelayLeg[0].relay)
 	assert.True(t, relayOnly.probe.measureOnly)
 
-	assert.Nil(t, relayOnly.startPathProbe(11, now, nil), "no remote and no relay means no round")
+	assert.Nil(t, relayOnly.startPathProbe(11, now, nil, 0), "no remote and no relay means no round")
 
-	legs = relayOnly.startPathProbe(10, now, two)
+	legs = relayOnly.startPathProbe(10, now, two, 0)
 	assert.Len(t, legs, 2, "relay against relay is a valid comparison")
 	assert.Equal(t, two[0], legs[0].relay)
 }
@@ -60,7 +60,7 @@ func Test_PathProbe_LegsCoverEveryPath(t *testing.T) {
 func Test_PathProbe_MatchesReplyToLeg(t *testing.T) {
 	hi := probePeer(t, "172.1.1.9", "172.1.1.2")
 	now := time.Now()
-	hi.startPathProbe(7, now, oneRelay)
+	hi.startPathProbe(7, now, oneRelay, 0)
 
 	hi.notePathProbeReply(pathProbePayload(7, 1), now.Add(5*time.Millisecond))
 	hi.notePathProbeReply(pathProbePayload(7, 0), now.Add(80*time.Millisecond))
@@ -72,7 +72,7 @@ func Test_PathProbe_MatchesReplyToLeg(t *testing.T) {
 
 	p := hi.takePathProbe(now.Add(100 * time.Millisecond))
 	if assert.NotNil(t, p) {
-		direct, ok := p.leg(netip.Addr{})
+		direct, ok := p.leg(pathKey{})
 		assert.True(t, ok)
 		assert.Equal(t, 80*time.Millisecond, direct.rtt)
 
@@ -88,7 +88,7 @@ func Test_PathProbe_MatchesReplyToLeg(t *testing.T) {
 func Test_PathProbe_FirstReplyIsTheMeasurement(t *testing.T) {
 	hi := probePeer(t, "172.1.1.9", "172.1.1.2")
 	now := time.Now()
-	hi.startPathProbe(7, now, oneRelay)
+	hi.startPathProbe(7, now, oneRelay, 0)
 
 	hi.notePathProbeReply(pathProbePayload(7, 1), now.Add(5*time.Millisecond))
 	hi.notePathProbeReply(pathProbePayload(7, 1), now.Add(500*time.Millisecond))
@@ -102,7 +102,7 @@ func Test_PathProbe_FirstReplyIsTheMeasurement(t *testing.T) {
 func Test_PathProbe_RoundStaysOpenUntilAnsweredOrTimedOut(t *testing.T) {
 	hi := probePeer(t, "172.1.1.9", "172.1.1.2")
 	now := time.Now()
-	hi.startPathProbe(7, now, oneRelay)
+	hi.startPathProbe(7, now, oneRelay, 0)
 
 	hi.notePathProbeReply(pathProbePayload(7, 0), now.Add(time.Millisecond))
 	assert.Nil(t, hi.takePathProbe(now.Add(time.Second)))
@@ -117,7 +117,7 @@ func Test_PathProbe_RoundStaysOpenUntilAnsweredOrTimedOut(t *testing.T) {
 func Test_PathProbe_SilentRoundJudgedEarly(t *testing.T) {
 	hi := probePeer(t, "172.1.1.9", "172.1.1.2")
 	now := time.Now()
-	hi.startPathProbe(7, now, oneRelay)
+	hi.startPathProbe(7, now, oneRelay, 0)
 
 	// No leg answered yet -> stays open.
 	assert.Nil(t, hi.takeSilentPathProbe())
@@ -143,7 +143,7 @@ func Test_PathProbe_DueAndEmergencyGating(t *testing.T) {
 	assert.False(t, hi.emergencyProbeCanStart(now.Add(2*time.Second), emergencyProbeCooldown))
 	assert.True(t, hi.emergencyProbeCanStart(now.Add(time.Second+emergencyProbeCooldown), emergencyProbeCooldown))
 
-	hi.startPathProbe(1, now, oneRelay)
+	hi.startPathProbe(1, now, oneRelay, 0)
 	assert.False(t, hi.probeDue(now.Add(time.Hour), time.Minute))
 	assert.False(t, hi.emergencyProbeCanStart(now.Add(time.Hour), emergencyProbeCooldown))
 
@@ -203,7 +203,7 @@ func Test_PathProbe_DataPathHonoursThePin(t *testing.T) {
 
 	peer := &HostInfo{vpnAddrs: []netip.Addr{peerAddr}}
 	direct := netip.MustParseAddrPort("192.0.2.30:4242")
-	peer.remote.Store(&direct)
+	peer.remote.Store(&remoteVia{addr: direct})
 	peer.relayState.InsertRelayTo(relayAddr)
 
 	hi, r := f.relayForSending(peer)
@@ -306,7 +306,7 @@ func Test_PathProbe_AsksForARelayItLost(t *testing.T) {
 		},
 	}
 	remote := netip.MustParseAddrPort("198.51.100.138:4242")
-	relayHI.remote.Store(&remote)
+	relayHI.remote.Store(&remoteVia{addr: remote})
 	hm.unlockedAddHostInfo(relayHI, f)
 
 	cm.askForRelay(peer, relayAddr)
@@ -560,9 +560,9 @@ func Test_ConnectionManager_MeasureOnlyNeverPins(t *testing.T) {
 			var legs []probeLeg
 			if tc.leg.relay.IsValid() {
 				hi.remote.Store(nil)
-				legs = hi.startPathProbe(1, now, []netip.Addr{tc.leg.relay})
+				legs = hi.startPathProbe(1, now, []netip.Addr{tc.leg.relay}, 0)
 			} else {
-				legs = hi.startPathProbe(1, now, nil)
+				legs = hi.startPathProbe(1, now, nil, 0)
 			}
 			require.Len(t, legs, 1)
 			p := hi.probe

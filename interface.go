@@ -5,6 +5,7 @@ import (
 	"crypto/fips140"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/netip"
 	"runtime"
@@ -66,6 +67,9 @@ type InterfaceConfig struct {
 	// packets stay ordered on the wire.
 	PinThreads bool
 
+	// Uplinks are the sockets opened for listen.uplinks, empty when unset.
+	Uplinks []UplinkConn
+
 	l *slog.Logger
 }
 
@@ -116,6 +120,9 @@ type Interface struct {
 
 	ctx     context.Context
 	writers []udp.Conn
+	// uplinks are opened once at startup and never recreated on reload;
+	// uplinks[0].Conn is writers[0].
+	uplinks []UplinkConn
 	queues  []tio.Queue
 	// batchers is one per tun queue, wrapping queues[i]. readOutsidePackets
 	// commits plaintext into the batcher; the plaintext is decrypted
@@ -123,7 +130,11 @@ type Interface struct {
 	// at the end of each UDP recvmmsg batch, before those buffers are
 	// reused (every udp.Conn ListenOut guarantees that ordering).
 	batchers []*batch.MultiCoalescer
-	wg       sync.WaitGroup
+	// uplinkBatchers[k] serves the reader of uplinks[k] for k >= 1; index 0
+	// stays nil because listenOut(0) uses batchers[0]. Each reader needs its
+	// own coalescer even though all write into tun queue 0.
+	uplinkBatchers []*batch.MultiCoalescer
+	wg             sync.WaitGroup
 	// readers covers just the listenIn and listenOut goroutines, wg also holds the construction token Close releases
 	readers sync.WaitGroup
 
@@ -157,6 +168,12 @@ type EncWriter interface {
 	Handshake(vpnAddr netip.Addr)
 	GetHostInfo(vpnAddr netip.Addr) *HostInfo
 	GetCertState() *CertState
+	// SendMessageToRemote encrypts for hostinfo and sends to an explicit
+	// underlay address through an explicit uplink, bypassing the tunnel's
+	// active remote. Used by HostWhoami and per-uplink path probes.
+	SendMessageToRemote(t header.MessageType, st header.MessageSubType,
+		hostinfo *HostInfo, remote netip.AddrPort, uplink uint8,
+		p, nb, out []byte)
 }
 
 type recvErrorConfig uint8
@@ -244,6 +261,7 @@ func NewInterface(ctx context.Context, c *InterfaceConfig) (*Interface, error) {
 		routines:              c.routines,
 		version:               c.version,
 		writers:               make([]udp.Conn, c.routines),
+		uplinks:               c.Uplinks,
 		batchers:              make([]*batch.MultiCoalescer, c.routines),
 		myVpnNetworks:         cs.myVpnNetworks,
 		myVpnNetworksTable:    cs.myVpnNetworksTable,
@@ -332,9 +350,7 @@ func (f *Interface) activate() error {
 
 	metrics.GetOrRegisterGauge("routines", nil).Update(int64(f.routines))
 
-	for i := range f.queues {
-		f.batchers[i] = batch.NewMultiCoalescer(f.queues[i], f.l)
-	}
+	f.makeBatchers()
 
 	// On error the caller owns the cleanup, Control.Start cancels the service context
 	// before releasing our resources so a waiter never observes a live context
@@ -345,6 +361,28 @@ func (f *Interface) activate() error {
 	return nil
 }
 
+// makeBatchers wires a tun write coalescer to every underlay reader. Without
+// uplinks each queue has one reader writing directly to it. With uplinks the
+// readers of uplinks 1.. also write into queue 0, so queue 0 is shared by
+// multiple coalescers and its WriteGSO calls go through serialGSOQueue.
+func (f *Interface) makeBatchers() {
+	for i := range f.queues {
+		f.batchers[i] = batch.NewMultiCoalescer(f.queues[i], f.l)
+	}
+	if len(f.uplinks) < 2 {
+		return
+	}
+	var w0 io.Writer = f.queues[0]
+	if gw, ok := f.queues[0].(tio.GSOWriter); ok {
+		w0 = &serialGSOQueue{q: gw}
+	}
+	f.batchers[0] = batch.NewMultiCoalescer(w0, f.l)
+	f.uplinkBatchers = make([]*batch.MultiCoalescer, len(f.uplinks))
+	for k := 1; k < len(f.uplinks); k++ {
+		f.uplinkBatchers[k] = batch.NewMultiCoalescer(w0, f.l)
+	}
+}
+
 func (f *Interface) run() {
 	// Launch n queues to read packets from udp
 	for i := 0; i < f.routines; i++ {
@@ -352,6 +390,15 @@ func (f *Interface) run() {
 		f.wg.Go(func() {
 			defer f.readers.Done()
 			f.listenOut(i)
+		})
+	}
+	// Every uplink past the first is an additional UDP socket to read;
+	// uplink 0 is writers[0] and listenOut(0) already reads it.
+	for k := 1; k < len(f.uplinks); k++ {
+		f.readers.Add(1)
+		f.wg.Go(func() {
+			defer f.readers.Done()
+			f.listenOutUplink(k)
 		})
 	}
 
@@ -393,10 +440,13 @@ type rxContext struct {
 	h            *header.H
 	fwPacket     *firewall.ParsedPacket
 	hostmapCache map[uint32]*HostInfo
-	lhh          *LightHouseHandler
-	ctCache      *firewall.ConntrackCacheTicker
-	// relayBatch holds forwarded relay packets, which borrow their receive buffers until flushed
-	relayBatch *batch.SendBatch
+	// batcher takes decrypted packets for this reader; it is f.batchers[q]
+	// unless this reader serves an additional uplink (see uplinkBatchers).
+	batcher *batch.MultiCoalescer
+	lhh     *LightHouseHandler
+	ctCache *firewall.ConntrackCacheTicker
+	// relayBatch holds forwarded relay packets per uplink, borrowing receive buffers until flushed
+	relayBatch *sendBatches
 }
 
 func newRxContext(f *Interface, q int) *rxContext {
@@ -407,9 +457,10 @@ func newRxContext(f *Interface, q int) *rxContext {
 		h:            &header.H{},
 		fwPacket:     &firewall.ParsedPacket{},
 		hostmapCache: map[uint32]*HostInfo{},
+		batcher:      f.batchers[q],
 		lhh:          f.lightHouse.NewRequestHandler(),
 		ctCache:      firewall.NewConntrackCacheTicker(f.ctx, f.l, f.conntrackCacheTimeout),
-		relayBatch:   batch.NewSendBatch(f.writers[q], batch.SendBatchCap, 0),
+		relayBatch:   f.newSendBatches(q, 0),
 	}
 }
 
@@ -421,15 +472,29 @@ func (f *Interface) listenOut(i int) {
 		li = f.outside
 	}
 
-	rxc := newRxContext(f, i)
+	f.listenOn(li, newRxContext(f, i), 0)
+	f.l.Debug("underlay reader is done", "reader", i)
+}
 
+// listenOutUplink reads uplinks[k] for k >= 1. Its packets deliver into tun
+// queue 0 (the sole queue when listen.uplinks is active) through its own coalescer.
+func (f *Interface) listenOutUplink(k int) {
+	rxc := newRxContext(f, 0)
+	rxc.batcher = f.uplinkBatchers[k]
+	f.listenOn(f.uplinks[k].Conn, rxc, uint8(k))
+	f.l.Debug("underlay reader is done", "uplink", k)
+}
+
+// listenOn runs one underlay reader until its socket closes, tagging each
+// received packet with the uplink it arrived on.
+func (f *Interface) listenOn(li udp.Conn, rxc *rxContext, uplink uint8) {
 	listener := func(fromUdpAddr netip.AddrPort, payload []byte) {
-		f.readOutsidePackets(ViaSender{UdpAddr: fromUdpAddr}, payload, rxc)
+		f.readOutsidePackets(ViaSender{UdpAddr: fromUdpAddr, Uplink: uplink}, payload, rxc)
 	}
 
 	flusher := func() {
-		f.flushSendBatch(rxc.relayBatch, i)
-		if err := f.batchers[i].Flush(); err != nil {
+		rxc.relayBatch.Flush(f, rxc.q)
+		if err := rxc.batcher.Flush(); err != nil {
 			f.l.Error("Failed to flush tun coalescer", "error", err)
 		}
 		clear(rxc.hostmapCache)
@@ -444,8 +509,6 @@ func (f *Interface) listenOut(i int) {
 		f.l.Error("Error while reading inbound packet, closing", "error", err)
 		f.onFatal(err)
 	}
-
-	f.l.Debug("underlay reader is done", "reader", i)
 }
 
 func (f *Interface) pinThisThread(i int) {
@@ -476,7 +539,7 @@ func (f *Interface) listenIn(queue tio.Queue, i int) {
 
 	rejectBuf := make([]byte, mtu)
 	arenaSize := batch.SendBatchCap * (udp.MTU + 32)
-	sb := batch.NewSendBatch(f.writers[i], batch.SendBatchCap, arenaSize)
+	sb := f.newSendBatches(i, arenaSize)
 	fwPacket := &firewall.ParsedPacket{}
 	nb := make([]byte, 12, 12)
 
@@ -498,11 +561,11 @@ func (f *Interface) listenIn(queue tio.Queue, i int) {
 			// Flush incrementally once a full sendmmsg batch has
 			// accumulated so the first packets of a deep read drain
 			// hit the wire while the rest are still being encrypted.
-			if sb.Len() >= batch.SendBatchCap {
-				f.flushSendBatch(sb, i)
+			if sb.Full() {
+				sb.Flush(f, i)
 			}
 		}
-		f.flushSendBatch(sb, i)
+		sb.Flush(f, i)
 	}
 
 	f.l.Debug("overlay reader is done", "reader", i)
@@ -531,6 +594,9 @@ func (f *Interface) RegisterConfigChangeCallbacks(c *config.C) {
 	}
 
 	for _, udpConn := range f.writers {
+		c.RegisterReloadCallback(udpConn.ReloadConfig)
+	}
+	for _, udpConn := range f.extraUplinkConns() {
 		c.RegisterReloadCallback(udpConn.ReloadConfig)
 	}
 }
@@ -665,7 +731,7 @@ func (f *Interface) reloadMisc(c *config.C) {
 
 // statsEmitter updates the interface's gauges, the stats server runs it on its capture loop.
 func (f *Interface) statsEmitter() func() {
-	udpStats := udp.NewUDPStatsEmitter(f.writers)
+	udpStats := udp.NewUDPStatsEmitter(slices.Concat(f.writers, f.extraUplinkConns()))
 
 	certExpirationGauge := metrics.GetOrRegisterGauge("certificate.ttl_seconds", nil)
 	certInitiatingVersion := metrics.GetOrRegisterGauge("certificate.initiating_version", nil)
@@ -749,6 +815,24 @@ func (f *Interface) Close() error {
 			deferred = append(deferred, func() { closeUdp(i, u) })
 		} else {
 			closeUdp(i, u)
+		}
+	}
+	for i, u := range f.extraUplinkConns() {
+		uplinkIdx := i + 1
+		closeUplink := func() {
+			if err := u.Close(); err != nil {
+				f.l.Error("Error while closing uplink socket", "error", err, "uplink", uplinkIdx)
+				errs = append(errs, err)
+			}
+		}
+		if s, ok := u.(shutdowner); ok {
+			if err := s.Shutdown(); err != nil {
+				f.l.Error("Error while shutting down uplink socket", "error", err, "uplink", uplinkIdx)
+				errs = append(errs, err)
+			}
+			deferred = append(deferred, closeUplink)
+		} else {
+			closeUplink()
 		}
 	}
 	if s, ok := f.inside.(shutdowner); ok {

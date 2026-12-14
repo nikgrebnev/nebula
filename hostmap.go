@@ -356,7 +356,7 @@ const (
 )
 
 type HostInfo struct {
-	remote          atomic.Pointer[netip.AddrPort]
+	remote          atomic.Pointer[remoteVia]
 	ConnectionState *ConnectionState
 
 	// Traffic bits, pendingDeletion, and the rebind epoch we last sent under
@@ -393,6 +393,7 @@ type HostInfo struct {
 	// This is used to avoid an attack where a handshake packet is replayed after some time
 	lastHandshakeTime uint64
 
+	roamMu         sync.Mutex
 	lastRoam       time.Time
 	lastRoamRemote netip.AddrPort
 
@@ -433,8 +434,19 @@ type HostInfo struct {
 	lastUsed time.Time
 }
 
+// remoteVia pairs a peer's underlay address with the local uplink socket
+// used to reach it. Both update together behind one atomic pointer so readers
+// never pair one uplink's address with another uplink's socket.
+type remoteVia struct {
+	addr   netip.AddrPort
+	uplink uint8
+}
+
 type ViaSender struct {
-	UdpAddr   netip.AddrPort
+	UdpAddr netip.AddrPort
+	// Uplink is the index of the listen.uplinks socket the packet arrived on,
+	// 0 when listen.uplinks is not configured.
+	Uplink    uint8
 	relayHI   *HostInfo // relayHI is the host info object of the relay
 	relay     *Relay    // relay contains the rest of the relay information, including the PeerIP of the host trying to communicate with us.
 	IsRelayed bool      // IsRelayed is true if the packet was sent through a relay
@@ -1008,7 +1020,7 @@ func (i *HostInfo) GetCert() *cert.CachedCertificate {
 
 func (i *HostInfo) GetRemote() netip.AddrPort {
 	if p := i.remote.Load(); p != nil {
-		return *p
+		return p.addr
 	}
 	return netip.AddrPort{}
 }
@@ -1023,11 +1035,30 @@ func (i *HostInfo) SetRemotes(r *RemoteList) {
 	i.remotes.Store(r)
 }
 
-// TODO: Maybe use ViaSender here?
+// GetRemoteVia returns the peer's underlay address together with the local
+// uplink socket used to reach it from a single atomic snapshot.
+func (i *HostInfo) GetRemoteVia() (netip.AddrPort, uint8) {
+	if p := i.remote.Load(); p != nil {
+		return p.addr, p.uplink
+	}
+	return netip.AddrPort{}, 0
+}
+
+// SetRemote sets the peer's underlay address on uplink 0.
 func (i *HostInfo) SetRemote(remote netip.AddrPort) {
-	// We copy here because we likely got this remote from a source that reuses the object
-	if i.GetRemote() != remote {
-		i.remote.Store(&remote)
+	i.SetRemoteVia(remote, 0)
+}
+
+// SetRemoteVia atomically updates the peer's underlay address and local uplink.
+// Only a changed address is learned into the remote list since the uplink index
+// is local to this host.
+func (i *HostInfo) SetRemoteVia(remote netip.AddrPort, uplink uint8) {
+	cur, curUplink := i.GetRemoteVia()
+	if cur == remote && curUplink == uplink {
+		return
+	}
+	i.remote.Store(&remoteVia{addr: remote, uplink: uplink})
+	if cur != remote {
 		if r := i.GetRemotes(); r != nil {
 			r.LearnRemote(i.vpnAddrs[0], remote)
 		}
@@ -1043,7 +1074,7 @@ func (i *HostInfo) SetRemoteIfPreferred(hm *HostMap, via ViaSender) bool {
 
 	currentRemote := i.GetRemote()
 	if !currentRemote.IsValid() {
-		i.SetRemote(via.UdpAddr)
+		i.SetRemoteVia(via.UdpAddr, via.Uplink)
 		return true
 	}
 
@@ -1063,10 +1094,12 @@ func (i *HostInfo) SetRemoteIfPreferred(hm *HostMap, via ViaSender) bool {
 
 	if newIsPreferred {
 		// Consider this a roaming event
+		i.roamMu.Lock()
+		currentRemote = i.GetRemote()
 		i.lastRoam = time.Now()
 		i.lastRoamRemote = currentRemote
-
-		i.SetRemote(via.UdpAddr)
+		i.SetRemoteVia(via.UdpAddr, via.Uplink)
+		i.roamMu.Unlock()
 
 		return true
 	}

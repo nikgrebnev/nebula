@@ -201,7 +201,7 @@ func TestSendNoMetricsViaRelay(t *testing.T) {
 					relayForByIdx:  map[uint32]*Relay{relay.LocalIndex: relay},
 				},
 			}
-			relayHI.remote.Store(&relayRemote)
+			relayHI.remote.Store(&remoteVia{addr: relayRemote})
 
 			// No remote of its own, so the send has to go via the relay
 			hostinfo := &HostInfo{

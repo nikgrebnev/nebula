@@ -95,7 +95,7 @@ func newRelayBatchPath(t *testing.T, cipher noise.CipherFunc) *relayBatchPath {
 			relayState: RelayState{relayForByAddr: map[netip.Addr]*Relay{}, relayForByIdx: map[uint32]*Relay{}},
 		}
 		u := netip.MustParseAddrPort(remote)
-		h.remote.Store(&u)
+		h.remote.Store(&remoteVia{addr: u})
 		f.hostMap.Hosts[h.vpnAddrs[0]] = h
 		return h
 	}
@@ -125,7 +125,7 @@ func (p *relayBatchPath) reference(payloads [][]byte) [][]byte {
 	f := &Interface{writers: []udp.Conn{conn}, connectionManager: p.f.connectionManager, l: p.f.l}
 	h := &HostInfo{ConnectionState: &ConnectionState{eKey: relayBatchKey(p.cipher, 2)}}
 	u := p.target.GetRemote()
-	h.remote.Store(&u)
+	h.remote.Store(&remoteVia{addr: u})
 	for _, payload := range payloads {
 		f.SendVia(h, p.outgoing, payload, make([]byte, 12), make([]byte, 0, len(payload)+header.MaxOverhead), false, 0)
 	}
@@ -189,7 +189,7 @@ func TestRelayBatchMixedDestinations(t *testing.T) {
 	want := p.reference(payloads)
 	p.conn.read = func(r udp.EncReader, flush func()) {
 		for i, remote := range remotes {
-			p.target.remote.Store(&remote)
+			p.target.remote.Store(&remoteVia{addr: remote})
 			r(p.source.GetRemote(), wire[i])
 		}
 		flush()

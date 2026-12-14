@@ -729,13 +729,13 @@ func (cm *connectionManager) maybePathProbe(hostinfo *HostInfo, nb, out []byte, 
 			return
 		}
 		relays = cm.probeCandidates(hostinfo, now)
-		if !hasAlternatePath(hostinfo, relays) || !hostinfo.emergencyProbeDue(now, emergencyProbeCooldown) {
+		if !hasAlternatePath(hostinfo, len(cm.intf.uplinks), relays) || !hostinfo.emergencyProbeDue(now, emergencyProbeCooldown) {
 			return
 		}
 	}
 
 	round := cm.probeRound.Add(1)
-	legs := hostinfo.startPathProbeChains(round, now, relays, cm.chainLegs(hostinfo, relays))
+	legs := hostinfo.startPathProbeChains(round, now, relays, cm.chainLegs(hostinfo, relays), len(cm.intf.uplinks))
 	if len(legs) == 0 {
 		hostinfo.wantChain.Store(true)
 		cm.l.Debug("Path probe skipped",
@@ -751,12 +751,18 @@ func (cm *connectionManager) maybePathProbe(hostinfo *HostInfo, nb, out []byte, 
 		"round", round,
 		"legs", len(legs),
 	)
+	cm.sendPathProbeLegs(hostinfo, round, legs, nb, out)
+}
+
+// sendPathProbeLegs transmits one TestRequest per leg of a probe round.
+func (cm *connectionManager) sendPathProbeLegs(hostinfo *HostInfo, round uint64, legs []probeLeg, nb, out []byte) {
 	for i, l := range legs {
 		payload := pathProbePayload(round, i)
-		remote, via := netip.AddrPort{}, l.relay
+		remote, via := remoteVia{}, l.relay
 		if !l.relay.IsValid() {
-			// Naming the direct remote explicitly bypasses any active relay pin.
-			remote, via = hostinfo.GetRemote(), netip.Addr{}
+			// Naming remote and uplink explicitly bypasses any active relay pin
+			// and forces this leg out through its own uplink socket.
+			remote = remoteVia{addr: hostinfo.GetRemote(), uplink: l.uplink}
 		}
 		cm.intf.sendNoMetricsVia(header.Test, header.TestRequest, hostinfo.ConnectionState,
 			hostinfo, remote, via, payload, nb, out, 0)
@@ -981,17 +987,7 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 	// Only paths that answered in the current round are eligible to be selected,
 	// so historical medians can never resurrect a path that just went silent.
 	now := time.Now()
-	var live []probeLeg
-	for _, l := range p.legs {
-		if !l.got {
-			continue
-		}
-		typ, ok := hostinfo.pathTypical(l.key())
-		if !ok {
-			continue
-		}
-		live = append(live, probeLeg{relay: l.relay, chainNext: l.chainNext, rtt: typ, got: true})
-	}
+	live := liveLegs(hostinfo, p)
 	if cm.bulkProbeGate.Load() {
 		live = filterBulkBlocked(hostinfo, live, now)
 	}
@@ -1009,8 +1005,8 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 		return
 	}
 
-	cur := pathKey{relay: pinned, chainNext: hostinfo.PinnedChainNext()}
-	current, haveCurrent := p.leg(pinned)
+	cur := judgedPathKey(hostinfo)
+	current, haveCurrent := p.leg(cur)
 	if haveCurrent {
 		if typ, ok := hostinfo.pathTypical(current.key()); ok {
 			current.rtt = typ
@@ -1028,7 +1024,7 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 	if margin/2 < spreadCap {
 		spreadCap = margin / 2
 	}
-	directReturn := haveCurrent && pinned.IsValid() && !best.relay.IsValid() &&
+	directReturn := haveCurrent && cur.relay.IsValid() && !best.relay.IsValid() &&
 		best.rtt <= current.rtt+spreadCap &&
 		hostinfo.pathCleanForReturn(best.key()) &&
 		(!cm.bulkProbeGate.Load() || !hostinfo.bulkBlocked(best.key(), now))
@@ -1042,8 +1038,6 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 		)
 		return
 	}
-
-	want := best.relay
 
 	// When bulk_probe_gate is enabled, do not promote a direct leg over a working
 	// relay until that direct leg has passed a 32KB bulk check within TTL.
@@ -1059,44 +1053,114 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 		}
 	}
 
-	reason := "faster by more than the margin"
-	if curBulkBlocked {
-		reason = "path in use failed 32KB bulk check"
-	} else if chainToSingle {
-		reason = "a chain gives way to a direct or one-hop path"
-	} else if !haveCurrent {
-		switch {
-		case !pinned.IsValid():
-			reason = "no path was in use"
-		case p.carries(pinned):
-			reason = "path in use stopped answering"
-		default:
-			reason = "path in use is gone"
-		}
-	} else if directReturn && best.rtt+margin >= current.rtt {
-		reason = "direct path recovered and matches or beats pinned relay"
-	}
+	reason := pathChoiceReason(p, cur, haveCurrent, curBulkBlocked, chainToSingle, directReturn && best.rtt+margin >= current.rtt)
+	cm.applyPathChoice(hostinfo, best, reason, p.describe(), margin)
+}
 
-	hostinfo.pinPath(want, best.chainNext)
-	if want.IsValid() {
+// liveLegs returns the legs that answered this round at their rolling median RTT.
+func liveLegs(hostinfo *HostInfo, p *pathProbeState) []probeLeg {
+	var live []probeLeg
+	for _, l := range p.legs {
+		if !l.got {
+			continue
+		}
+		typ, ok := hostinfo.pathTypical(l.key())
+		if !ok {
+			continue
+		}
+		live = append(live, probeLeg{relay: l.relay, chainNext: l.chainNext, uplink: l.uplink, rtt: typ, got: true})
+	}
+	return live
+}
+
+// judgedPathKey returns the path currently in use as the judge compares it:
+// the pinned relay (and chain next) if set, otherwise the direct path on the
+// tunnel's active uplink.
+func judgedPathKey(hostinfo *HostInfo) pathKey {
+	if pin := hostinfo.PinnedRelay(); pin.IsValid() {
+		return pathKey{relay: pin, chainNext: hostinfo.PinnedChainNext()}
+	}
+	_, up := hostinfo.GetRemoteVia()
+	return pathKey{uplink: up}
+}
+
+// pathChoiceReason explains why path selection moved the tunnel.
+func pathChoiceReason(p *pathProbeState, cur pathKey, haveCurrent, curBulkBlocked, chainToSingle, directReturn bool) string {
+	switch {
+	case curBulkBlocked:
+		return "path in use failed 32KB bulk check"
+	case chainToSingle:
+		return "a chain gives way to a direct or one-hop path"
+	case !haveCurrent:
+		switch {
+		case !cur.relay.IsValid() && p.directLegs() <= 1:
+			return "no path was in use"
+		case p.carries(cur):
+			return "path in use stopped answering"
+		default:
+			return "path in use is gone"
+		}
+	case directReturn:
+		return "direct path recovered and matches or beats pinned relay"
+	default:
+		return "faster by more than the margin"
+	}
+}
+
+// applyPathChoice moves the peer onto best and logs the transition.
+// For direct paths, moveToUplink runs before releasing the relay pin so no
+// packet escapes through the old uplink in between.
+func (cm *connectionManager) applyPathChoice(hostinfo *HostInfo, best probeLeg, reason, paths string, margin time.Duration) {
+	pinned := hostinfo.PinnedRelay()
+	if best.relay.IsValid() {
+		hostinfo.pinPath(best.relay, best.chainNext)
 		cm.l.Info("Path probe pinned a faster relay",
 			"vpnAddrs", hostinfo.vpnAddrs,
-			"relay", want,
+			"relay", best.relay,
 			"chainNext", best.chainNext,
 			"wasPinned", pinned,
 			"reason", reason,
-			"paths", p.describe(),
+			"paths", paths,
 			"margin", margin,
 		)
-	} else {
+		return
+	}
+	from, moved := hostinfo.moveToUplink(best.uplink)
+	hostinfo.pinRelay(netip.Addr{})
+	if pinned.IsValid() {
 		cm.l.Info("Path probe released the pinned relay",
 			"vpnAddrs", hostinfo.vpnAddrs,
 			"wasPinned", pinned,
 			"reason", reason,
-			"paths", p.describe(),
+			"paths", paths,
 			"margin", margin,
 		)
 	}
+	if moved {
+		cm.notifyUplinkMove(hostinfo)
+		cm.l.Info("Path probe moved the peer to another uplink",
+			"vpnAddrs", hostinfo.vpnAddrs,
+			"fromUplink", from,
+			"toUplink", best.uplink,
+			"reason", reason,
+			"paths", paths,
+			"margin", margin,
+		)
+	}
+}
+
+// notifyUplinkMove sends an empty TestRequest over the tunnel's new uplink so
+// the peer sees our new source address/port and roams to it in 1 RTT even when
+// data traffic is unidirectional. An empty payload (not pathProbePayloadLen)
+// lets the peer roam on it instead of hitting skipRoam.
+func (cm *connectionManager) notifyUplinkMove(hostinfo *HostInfo) {
+	if cm.intf == nil || hostinfo.ConnectionState == nil {
+		return
+	}
+	if len(cm.intf.writers) == 0 && len(cm.intf.uplinks) == 0 {
+		return
+	}
+	cm.intf.SendMessageToHostInfo(header.Test, header.TestRequest, hostinfo, []byte{}, make([]byte, 12), make([]byte, mtu))
 }
 
 func (cm *connectionManager) tryRehandshake(hostinfo *HostInfo) {
@@ -1179,7 +1243,7 @@ func (cm *connectionManager) tryRehandshake(hostinfo *HostInfo) {
 			var from string
 			if pin := hostinfo.PinnedRelay(); pin.IsValid() && hostinfo.relayState.hasRelay(pin) {
 				from = "relay via " + pin.String()
-			} else if r := hostinfo.remote.Load(); r != nil && r.IsValid() {
+			} else if r := hostinfo.GetRemote(); r.IsValid() {
 				from = "direct " + r.String()
 			} else if relays := hostinfo.relayState.CopyRelayIps(); len(relays) > 0 {
 				from = "relay via " + relays[0].String()

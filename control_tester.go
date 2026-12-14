@@ -95,9 +95,52 @@ func (c *Control) GetTunTxChan() <-chan []byte {
 }
 
 // InjectUDPPacket injects a packet into the udp side. We copy internally so the caller keeps ownership of p.
-// The copy comes from the freelist so steady-state alloc is zero.
+// The copy comes from the freelist so steady-state alloc is zero. With listen.uplinks the packet lands on the
+// socket whose address matches p.To so the node observes which uplink received it; an unknown p.To (e.g. NAT)
+// falls back to the primary socket.
 func (c *Control) InjectUDPPacket(p *udp.Packet) {
-	c.f.outside.(*udp.TesterConn).Send(p.Copy())
+	c.connFor(p.To).Send(p.Copy())
+}
+
+// connFor returns the socket listening on addr, or the primary socket if none matches.
+func (c *Control) connFor(addr netip.AddrPort) *udp.TesterConn {
+	for _, u := range c.f.uplinks {
+		if tc := u.Conn.(*udp.TesterConn); tc.GetAddr() == addr {
+			return tc
+		}
+	}
+	return c.f.outside.(*udp.TesterConn)
+}
+
+// GetUDPAddrs returns every listen address of this node (one per uplink when
+// listen.uplinks is configured, otherwise the single listen address).
+func (c *Control) GetUDPAddrs() []netip.AddrPort {
+	if len(c.f.uplinks) == 0 {
+		return []netip.AddrPort{c.GetUDPAddr()}
+	}
+	out := make([]netip.AddrPort, 0, len(c.f.uplinks))
+	for _, u := range c.f.uplinks {
+		out = append(out, u.Conn.(*udp.TesterConn).GetAddr())
+	}
+	return out
+}
+
+// ShareUplinkTx routes transmissions from all uplink sockets into uplink 0's
+// TxPackets channel so e2e routers can read a single TX channel per node while
+// preserving each packet's source From address. Call before Start.
+func (c *Control) ShareUplinkTx() {
+	if len(c.f.uplinks) < 2 {
+		return
+	}
+	tx := c.f.uplinks[0].Conn.(*udp.TesterConn).TxPackets
+	for _, u := range c.f.uplinks[1:] {
+		u.Conn.(*udp.TesterConn).TxPackets = tx
+	}
+}
+
+// SetUplinkAddr moves uplink i to a new underlay address.
+func (c *Control) SetUplinkAddr(i int, addr netip.AddrPort) {
+	c.f.uplinks[i].Conn.(*udp.TesterConn).SetAddr(addr)
 }
 
 // InjectTunPacket pushes an IP packet onto the tun interface.
@@ -153,6 +196,16 @@ func (c *Control) KillPendingTunnel(vpnIp netip.Addr) bool {
 	}
 
 	c.f.handshakeManager.DeleteHostInfo(hostinfo)
+	return true
+}
+
+// SetRemoteVia moves the tunnel to vpnIp onto remote through uplink.
+func (c *Control) SetRemoteVia(vpnIp netip.Addr, remote netip.AddrPort, uplink uint8) bool {
+	hostinfo := c.f.hostMap.QueryVpnAddr(vpnIp)
+	if hostinfo == nil {
+		return false
+	}
+	hostinfo.SetRemoteVia(remote, uplink)
 	return true
 }
 

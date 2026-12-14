@@ -37,8 +37,9 @@ const (
 	NebulaMeta_PathCheckReply            NebulaMeta_MessageType = 9
 	NebulaMeta_HostUpdateNotificationAck NebulaMeta_MessageType = 10
 	NebulaMeta_LinkReport                NebulaMeta_MessageType = 11
-	NebulaMeta_LinkReportForward         NebulaMeta_MessageType = 12
-	NebulaMeta_MapPush                   NebulaMeta_MessageType = 13
+	// MapPush delivers one origin's link-map row from a lighthouse to a node.
+	NebulaMeta_MapPush           NebulaMeta_MessageType = 12
+	NebulaMeta_LinkReportForward NebulaMeta_MessageType = 13
 )
 
 var NebulaMeta_MessageType_name = map[int32]string{
@@ -54,8 +55,8 @@ var NebulaMeta_MessageType_name = map[int32]string{
 	9:  "PathCheckReply",
 	10: "HostUpdateNotificationAck",
 	11: "LinkReport",
-	12: "LinkReportForward",
-	13: "MapPush",
+	12: "MapPush",
+	13: "LinkReportForward",
 }
 
 var NebulaMeta_MessageType_value = map[string]int32{
@@ -71,8 +72,8 @@ var NebulaMeta_MessageType_value = map[string]int32{
 	"PathCheckReply":            9,
 	"HostUpdateNotificationAck": 10,
 	"LinkReport":                11,
-	"LinkReportForward":         12,
-	"MapPush":                   13,
+	"MapPush":                   12,
+	"LinkReportForward":         13,
 }
 
 func (x NebulaMeta_MessageType) String() string {
@@ -189,13 +190,10 @@ func (m *NebulaMeta) GetDetails() *NebulaMetaDetails {
 }
 
 type NebulaMetaDetails struct {
-	OldVpnAddr       uint32        `protobuf:"varint,1,opt,name=OldVpnAddr,proto3" json:"OldVpnAddr,omitempty"` // Deprecated: Do not use.
-	VpnAddr          *Addr         `protobuf:"bytes,6,opt,name=VpnAddr,proto3" json:"VpnAddr,omitempty"`
-	OldRelayVpnAddrs []uint32      `protobuf:"varint,5,rep,packed,name=OldRelayVpnAddrs,proto3" json:"OldRelayVpnAddrs,omitempty"` // Deprecated: Do not use.
-	RelayVpnAddrs    []*Addr       `protobuf:"bytes,7,rep,name=RelayVpnAddrs,proto3" json:"RelayVpnAddrs,omitempty"`
-	V4AddrPorts      []*V4AddrPort `protobuf:"bytes,2,rep,name=V4AddrPorts,proto3" json:"V4AddrPorts,omitempty"`
-	V6AddrPorts      []*V6AddrPort `protobuf:"bytes,4,rep,name=V6AddrPorts,proto3" json:"V6AddrPorts,omitempty"`
-	Counter          uint32        `protobuf:"varint,3,opt,name=counter,proto3" json:"counter,omitempty"`
+	OldVpnAddr       uint32   `protobuf:"varint,1,opt,name=OldVpnAddr,proto3" json:"OldVpnAddr,omitempty"` // Deprecated: Do not use.
+	VpnAddr          *Addr    `protobuf:"bytes,6,opt,name=VpnAddr,proto3" json:"VpnAddr,omitempty"`
+	OldRelayVpnAddrs []uint32 `protobuf:"varint,5,rep,packed,name=OldRelayVpnAddrs,proto3" json:"OldRelayVpnAddrs,omitempty"` // Deprecated: Do not use.
+	RelayVpnAddrs    []*Addr  `protobuf:"bytes,7,rep,name=RelayVpnAddrs,proto3" json:"RelayVpnAddrs,omitempty"`
 	// Measured path links reported by a node (LinkReport), forwarded between
 	// lighthouses (LinkReportForward), or pushed to nodes (MapPush).
 	Links []*LinkEntry `protobuf:"bytes,8,rep,name=Links,proto3" json:"Links,omitempty"`
@@ -203,10 +201,21 @@ type NebulaMetaDetails struct {
 	Seq uint64 `protobuf:"varint,9,opt,name=Seq,proto3" json:"Seq,omitempty"`
 	// Origin VPN address in LinkReportForward and MapPush messages.
 	Origin *Addr `protobuf:"bytes,10,opt,name=Origin,proto3" json:"Origin,omitempty"`
+	// Field 11 is reserved; nodes compute their own detours from the pushed map.
+	// Observed is the underlay address a lighthouse saw a HostWhoami come
+	// from. Only HostWhoamiReply carries it.
+	ObservedV4 *V4AddrPort `protobuf:"bytes,12,opt,name=ObservedV4,proto3" json:"ObservedV4,omitempty"`
+	ObservedV6 *V6AddrPort `protobuf:"bytes,13,opt,name=ObservedV6,proto3" json:"ObservedV6,omitempty"`
 	// Origin capability flags: bit 0 = am_relay, bit 1 = chain_ready, bit 2 = low_mtu.
-	Flags uint32 `protobuf:"varint,11,opt,name=Flags,proto3" json:"Flags,omitempty"`
+	Flags uint32 `protobuf:"varint,14,opt,name=Flags,proto3" json:"Flags,omitempty"`
+	// Roster lists known lighthouses and their underlay endpoints, sent by a
+	// lighthouse in HostUpdateNotificationAck.
+	Roster []*LighthouseEntry `protobuf:"bytes,15,rep,name=Roster,proto3" json:"Roster,omitempty"`
 	// Origin certificate name (<= 64 bytes) for display/diagnostics.
-	OriginName string `protobuf:"bytes,12,opt,name=OriginName,proto3" json:"OriginName,omitempty"`
+	OriginName  string        `protobuf:"bytes,16,opt,name=OriginName,proto3" json:"OriginName,omitempty"`
+	V4AddrPorts []*V4AddrPort `protobuf:"bytes,2,rep,name=V4AddrPorts,proto3" json:"V4AddrPorts,omitempty"`
+	V6AddrPorts []*V6AddrPort `protobuf:"bytes,4,rep,name=V6AddrPorts,proto3" json:"V6AddrPorts,omitempty"`
+	Counter     uint32        `protobuf:"varint,3,opt,name=counter,proto3" json:"counter,omitempty"`
 }
 
 func (m *NebulaMetaDetails) Reset()         { *m = NebulaMetaDetails{} }
@@ -272,27 +281,6 @@ func (m *NebulaMetaDetails) GetRelayVpnAddrs() []*Addr {
 	return nil
 }
 
-func (m *NebulaMetaDetails) GetV4AddrPorts() []*V4AddrPort {
-	if m != nil {
-		return m.V4AddrPorts
-	}
-	return nil
-}
-
-func (m *NebulaMetaDetails) GetV6AddrPorts() []*V6AddrPort {
-	if m != nil {
-		return m.V6AddrPorts
-	}
-	return nil
-}
-
-func (m *NebulaMetaDetails) GetCounter() uint32 {
-	if m != nil {
-		return m.Counter
-	}
-	return 0
-}
-
 func (m *NebulaMetaDetails) GetLinks() []*LinkEntry {
 	if m != nil {
 		return m.Links
@@ -314,11 +302,32 @@ func (m *NebulaMetaDetails) GetOrigin() *Addr {
 	return nil
 }
 
+func (m *NebulaMetaDetails) GetObservedV4() *V4AddrPort {
+	if m != nil {
+		return m.ObservedV4
+	}
+	return nil
+}
+
+func (m *NebulaMetaDetails) GetObservedV6() *V6AddrPort {
+	if m != nil {
+		return m.ObservedV6
+	}
+	return nil
+}
+
 func (m *NebulaMetaDetails) GetFlags() uint32 {
 	if m != nil {
 		return m.Flags
 	}
 	return 0
+}
+
+func (m *NebulaMetaDetails) GetRoster() []*LighthouseEntry {
+	if m != nil {
+		return m.Roster
+	}
+	return nil
 }
 
 func (m *NebulaMetaDetails) GetOriginName() string {
@@ -328,18 +337,43 @@ func (m *NebulaMetaDetails) GetOriginName() string {
 	return ""
 }
 
+func (m *NebulaMetaDetails) GetV4AddrPorts() []*V4AddrPort {
+	if m != nil {
+		return m.V4AddrPorts
+	}
+	return nil
+}
+
+func (m *NebulaMetaDetails) GetV6AddrPorts() []*V6AddrPort {
+	if m != nil {
+		return m.V6AddrPorts
+	}
+	return nil
+}
+
+func (m *NebulaMetaDetails) GetCounter() uint32 {
+	if m != nil {
+		return m.Counter
+	}
+	return 0
+}
+
 // LinkEntry holds one measured path from the report's origin to Peer.
 type LinkEntry struct {
 	Peer *Addr `protobuf:"bytes,1,opt,name=Peer,proto3" json:"Peer,omitempty"`
 	// Relay VPN address for a relayed path; omitted for a direct path.
-	Via          *Addr  `protobuf:"bytes,2,opt,name=Via,proto3" json:"Via,omitempty"`
-	RttUs        uint32 `protobuf:"varint,3,opt,name=RttUs,proto3" json:"RttUs,omitempty"`
-	LossPermille uint32 `protobuf:"varint,4,opt,name=LossPermille,proto3" json:"LossPermille,omitempty"`
-	AgeS         uint32 `protobuf:"varint,5,opt,name=AgeS,proto3" json:"AgeS,omitempty"`
-	// True when this path is currently selected for traffic to Peer.
-	Active bool `protobuf:"varint,6,opt,name=Active,proto3" json:"Active,omitempty"`
+	Via *Addr `protobuf:"bytes,2,opt,name=Via,proto3" json:"Via,omitempty"`
 	// Second relay VPN address for a 2-hop relay chain; omitted for direct and 1-hop paths.
-	ChainNext *Addr `protobuf:"bytes,7,opt,name=ChainNext,proto3" json:"ChainNext,omitempty"`
+	ChainNext    *Addr  `protobuf:"bytes,3,opt,name=ChainNext,proto3" json:"ChainNext,omitempty"`
+	RttUs        uint32 `protobuf:"varint,4,opt,name=RttUs,proto3" json:"RttUs,omitempty"`
+	LossPermille uint32 `protobuf:"varint,5,opt,name=LossPermille,proto3" json:"LossPermille,omitempty"`
+	AgeS         uint32 `protobuf:"varint,6,opt,name=AgeS,proto3" json:"AgeS,omitempty"`
+	// Local uplink index for direct paths; 0 = default uplink.
+	Uplink uint32 `protobuf:"varint,7,opt,name=Uplink,proto3" json:"Uplink,omitempty"`
+	// True when this path is currently selected for traffic to Peer.
+	Active bool `protobuf:"varint,8,opt,name=Active,proto3" json:"Active,omitempty"`
+	// Latest 32 KB bulk transfer probe result: 0 = unmeasured, 1 = ok, 2 = cut, 3 = fail.
+	BulkState uint32 `protobuf:"varint,9,opt,name=BulkState,proto3" json:"BulkState,omitempty"`
 }
 
 func (m *LinkEntry) Reset()         { *m = LinkEntry{} }
@@ -389,6 +423,13 @@ func (m *LinkEntry) GetVia() *Addr {
 	return nil
 }
 
+func (m *LinkEntry) GetChainNext() *Addr {
+	if m != nil {
+		return m.ChainNext
+	}
+	return nil
+}
+
 func (m *LinkEntry) GetRttUs() uint32 {
 	if m != nil {
 		return m.RttUs
@@ -410,6 +451,13 @@ func (m *LinkEntry) GetAgeS() uint32 {
 	return 0
 }
 
+func (m *LinkEntry) GetUplink() uint32 {
+	if m != nil {
+		return m.Uplink
+	}
+	return 0
+}
+
 func (m *LinkEntry) GetActive() bool {
 	if m != nil {
 		return m.Active
@@ -417,11 +465,11 @@ func (m *LinkEntry) GetActive() bool {
 	return false
 }
 
-func (m *LinkEntry) GetChainNext() *Addr {
+func (m *LinkEntry) GetBulkState() uint32 {
 	if m != nil {
-		return m.ChainNext
+		return m.BulkState
 	}
-	return nil
+	return 0
 }
 
 type Addr struct {
@@ -752,6 +800,67 @@ func (m *NebulaControl) GetTransits() uint32 {
 	return 0
 }
 
+// LighthouseEntry describes a lighthouse's VPN address and underlay endpoints.
+type LighthouseEntry struct {
+	Vpn         *Addr         `protobuf:"bytes,1,opt,name=Vpn,proto3" json:"Vpn,omitempty"`
+	V4AddrPorts []*V4AddrPort `protobuf:"bytes,2,rep,name=V4AddrPorts,proto3" json:"V4AddrPorts,omitempty"`
+	V6AddrPorts []*V6AddrPort `protobuf:"bytes,3,rep,name=V6AddrPorts,proto3" json:"V6AddrPorts,omitempty"`
+}
+
+func (m *LighthouseEntry) Reset()         { *m = LighthouseEntry{} }
+func (m *LighthouseEntry) String() string { return proto.CompactTextString(m) }
+func (*LighthouseEntry) ProtoMessage()    {}
+func (*LighthouseEntry) Descriptor() ([]byte, []int) {
+	return fileDescriptor_2d65afa7693df5ef, []int{8}
+}
+func (m *LighthouseEntry) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *LighthouseEntry) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_LighthouseEntry.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *LighthouseEntry) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_LighthouseEntry.Merge(m, src)
+}
+func (m *LighthouseEntry) XXX_Size() int {
+	return m.Size()
+}
+func (m *LighthouseEntry) XXX_DiscardUnknown() {
+	xxx_messageInfo_LighthouseEntry.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_LighthouseEntry proto.InternalMessageInfo
+
+func (m *LighthouseEntry) GetVpn() *Addr {
+	if m != nil {
+		return m.Vpn
+	}
+	return nil
+}
+
+func (m *LighthouseEntry) GetV4AddrPorts() []*V4AddrPort {
+	if m != nil {
+		return m.V4AddrPorts
+	}
+	return nil
+}
+
+func (m *LighthouseEntry) GetV6AddrPorts() []*V6AddrPort {
+	if m != nil {
+		return m.V6AddrPorts
+	}
+	return nil
+}
+
 func init() {
 	proto.RegisterEnum("nebula.NebulaMeta_MessageType", NebulaMeta_MessageType_name, NebulaMeta_MessageType_value)
 	proto.RegisterEnum("nebula.NebulaPing_MessageType", NebulaPing_MessageType_name, NebulaPing_MessageType_value)
@@ -764,68 +873,76 @@ func init() {
 	proto.RegisterType((*V6AddrPort)(nil), "nebula.V6AddrPort")
 	proto.RegisterType((*NebulaPing)(nil), "nebula.NebulaPing")
 	proto.RegisterType((*NebulaControl)(nil), "nebula.NebulaControl")
+	proto.RegisterType((*LighthouseEntry)(nil), "nebula.LighthouseEntry")
 }
 
 func init() { proto.RegisterFile("nebula.proto", fileDescriptor_2d65afa7693df5ef) }
 
 var fileDescriptor_2d65afa7693df5ef = []byte{
-	// 884 bytes of a gzipped FileDescriptorProto
-	0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0x84, 0x55, 0xcd, 0x6e, 0xdb, 0x46,
-	0x10, 0x16, 0x45, 0xea, 0x6f, 0xf4, 0x53, 0x7a, 0xdc, 0xb8, 0x74, 0x80, 0x0a, 0x2a, 0x51, 0xa4,
-	0x46, 0x0e, 0x4a, 0x61, 0xbb, 0x39, 0xd7, 0x71, 0x6b, 0x38, 0x80, 0x2d, 0xab, 0x1b, 0xc7, 0x05,
-	0x7a, 0x5b, 0x4b, 0x5b, 0x69, 0x61, 0x8a, 0x2b, 0x93, 0xab, 0xd4, 0x7a, 0x8b, 0xbe, 0x41, 0x8f,
-	0x7d, 0x95, 0x1e, 0x73, 0xec, 0xad, 0x81, 0xfd, 0x1a, 0x3d, 0x14, 0xbb, 0xfc, 0xb7, 0xd8, 0xe4,
-	0xb6, 0x33, 0xdf, 0xf7, 0xcd, 0x0c, 0x67, 0x46, 0x23, 0xe8, 0xf8, 0xec, 0x7a, 0xe5, 0xd1, 0xe1,
-	0x32, 0x10, 0x52, 0x60, 0x3d, 0xb2, 0xdc, 0x3f, 0x4c, 0x80, 0x91, 0x7e, 0x9e, 0x33, 0x49, 0x71,
-	0x1f, 0xac, 0xcb, 0xf5, 0x92, 0x39, 0xc6, 0xc0, 0xd8, 0xeb, 0xed, 0xf7, 0x87, 0xb1, 0x26, 0x63,
-	0x0c, 0xcf, 0x59, 0x18, 0xd2, 0x19, 0x53, 0x2c, 0xa2, 0xb9, 0x78, 0x00, 0x8d, 0x1f, 0x98, 0xa4,
-	0xdc, 0x0b, 0x9d, 0xea, 0xc0, 0xd8, 0x6b, 0xef, 0xef, 0x6e, 0xca, 0x62, 0x02, 0x49, 0x98, 0xee,
-	0x9f, 0x55, 0x68, 0xe7, 0x42, 0x61, 0x13, 0xac, 0x91, 0xf0, 0x99, 0x5d, 0xc1, 0x2e, 0xb4, 0x4e,
-	0x45, 0x28, 0x7f, 0x5a, 0xb1, 0x60, 0x6d, 0x1b, 0x88, 0xd0, 0x4b, 0x4d, 0xc2, 0x96, 0xde, 0xda,
-	0xae, 0xe2, 0x53, 0xd8, 0x51, 0xbe, 0xb7, 0xcb, 0x29, 0x95, 0x6c, 0x24, 0x24, 0xff, 0x95, 0x4f,
-	0xa8, 0xe4, 0xc2, 0xb7, 0x4d, 0xdc, 0x85, 0x27, 0x0a, 0x3b, 0x17, 0xef, 0xd8, 0xb4, 0x00, 0x59,
-	0x09, 0x34, 0x5e, 0xf9, 0x93, 0x79, 0x01, 0xaa, 0x61, 0x0f, 0x40, 0x41, 0x3f, 0xcf, 0x05, 0x5d,
-	0x70, 0xbb, 0x8e, 0xdb, 0xf0, 0x59, 0x66, 0x47, 0x69, 0x1b, 0xaa, 0xb2, 0x31, 0x95, 0xf3, 0xe3,
-	0x39, 0x9b, 0xdc, 0xd8, 0x4d, 0x55, 0x59, 0x6a, 0x46, 0x94, 0x16, 0x7e, 0x09, 0xbb, 0xe5, 0x95,
-	0x1d, 0x4d, 0x6e, 0x6c, 0x50, 0x69, 0xce, 0xb8, 0xaf, 0xd8, 0x22, 0x90, 0x76, 0x1b, 0x9f, 0xc0,
-	0x56, 0x66, 0x9f, 0x88, 0xe0, 0x37, 0x1a, 0x4c, 0xed, 0x0e, 0xb6, 0xa1, 0x71, 0x4e, 0x97, 0xe3,
-	0x55, 0x38, 0xb7, 0xbb, 0xee, 0x07, 0x13, 0xb6, 0x36, 0x1a, 0x89, 0x2e, 0xc0, 0x85, 0x37, 0xbd,
-	0x5a, 0xfa, 0x47, 0xd3, 0x69, 0xa0, 0xc7, 0xd5, 0x7d, 0x55, 0x75, 0x0c, 0x92, 0xf3, 0xe2, 0x33,
-	0x68, 0x24, 0x84, 0xba, 0x1e, 0x4c, 0x27, 0x19, 0x8c, 0xf2, 0x91, 0x04, 0xc4, 0x21, 0xd8, 0x17,
-	0xde, 0x94, 0x30, 0x8f, 0xae, 0x63, 0x57, 0xe8, 0xd4, 0x06, 0x66, 0x1c, 0x71, 0x03, 0xc3, 0x7d,
-	0xe8, 0x16, 0xc9, 0x8d, 0x81, 0xb9, 0x11, 0xbd, 0x48, 0xc1, 0x43, 0x68, 0x5f, 0x1d, 0xaa, 0xe7,
-	0x58, 0x04, 0x52, 0x2d, 0x8a, 0x52, 0x60, 0xa2, 0xc8, 0x20, 0x92, 0xa7, 0x69, 0xd5, 0xcb, 0x4c,
-	0x65, 0x3d, 0x52, 0xbd, 0xcc, 0xa9, 0x32, 0x1a, 0x3a, 0xd0, 0x98, 0x88, 0x95, 0x2f, 0x59, 0xe0,
-	0x98, 0xaa, 0x31, 0x24, 0x31, 0xf1, 0x1b, 0xa8, 0xa9, 0x7e, 0x87, 0x4e, 0x53, 0x47, 0xda, 0x4a,
-	0x22, 0x29, 0xe7, 0x8f, 0xbe, 0x0c, 0xd6, 0x24, 0xc2, 0xd1, 0x06, 0xf3, 0x0d, 0xbb, 0x75, 0x5a,
-	0x03, 0x63, 0xcf, 0x22, 0xea, 0x89, 0x5f, 0x43, 0xfd, 0x22, 0xe0, 0x33, 0xee, 0x3b, 0x50, 0xd2,
-	0xcb, 0x18, 0xc3, 0xcf, 0xa1, 0x76, 0xe2, 0xd1, 0x59, 0xe8, 0xb4, 0x75, 0xe2, 0xc8, 0xc0, 0x3e,
-	0x40, 0x84, 0x8f, 0xe8, 0x82, 0x39, 0x9d, 0x81, 0xb1, 0xd7, 0x22, 0x39, 0x8f, 0xfb, 0x8f, 0x01,
-	0xad, 0xb4, 0x04, 0x1c, 0x80, 0x35, 0x66, 0x2c, 0x1a, 0xea, 0xe3, 0x3c, 0x1a, 0xc1, 0x3e, 0x98,
-	0x57, 0x9c, 0x3a, 0xd5, 0x12, 0x82, 0x02, 0x54, 0x15, 0x44, 0xca, 0xb7, 0x61, 0xfc, 0xf9, 0x91,
-	0x81, 0x2e, 0x74, 0xce, 0x44, 0x18, 0x8e, 0x59, 0xb0, 0xe0, 0x9e, 0xc7, 0x1c, 0x4b, 0x83, 0x05,
-	0x1f, 0x22, 0x58, 0x47, 0x33, 0xf6, 0xc6, 0xa9, 0x69, 0x4c, 0xbf, 0x71, 0x07, 0xea, 0x47, 0x13,
-	0xc9, 0xdf, 0x31, 0xbd, 0x45, 0x4d, 0x12, 0x5b, 0xf8, 0x1c, 0x5a, 0xc7, 0x73, 0xca, 0xfd, 0x11,
-	0xbb, 0x93, 0x4e, 0xa3, 0xa4, 0x96, 0x0c, 0x76, 0x9f, 0x81, 0xa5, 0x5c, 0xd8, 0x83, 0xea, 0x29,
-	0xd7, 0x5f, 0x66, 0x91, 0xea, 0x29, 0x57, 0xf6, 0x99, 0xd0, 0x1f, 0x62, 0x91, 0xea, 0x99, 0x70,
-	0x0f, 0x01, 0xb2, 0xf9, 0xeb, 0x6a, 0xd2, 0xf5, 0x26, 0x51, 0x04, 0x04, 0x4b, 0x61, 0x5a, 0xd3,
-	0x25, 0xfa, 0xed, 0x7e, 0x0f, 0x90, 0xcd, 0xff, 0x53, 0x39, 0xd2, 0x08, 0x66, 0x2e, 0xc2, 0x5d,
-	0x72, 0x05, 0xc7, 0xdc, 0x9f, 0x7d, 0xfc, 0x0a, 0x2a, 0x46, 0xc9, 0x15, 0x44, 0xb0, 0x2e, 0xf9,
-	0x82, 0xc5, 0x79, 0xf4, 0xdb, 0x75, 0x37, 0x6e, 0x9c, 0x12, 0xdb, 0x15, 0x6c, 0x41, 0x2d, 0xba,
-	0x18, 0x86, 0xfb, 0xaf, 0x09, 0xdd, 0x28, 0xf0, 0xb1, 0xf0, 0x65, 0x20, 0x3c, 0xfc, 0xae, 0x90,
-	0xfd, 0xab, 0x62, 0xf6, 0x98, 0x54, 0x52, 0xc0, 0xb7, 0xb0, 0xfd, 0xda, 0xe7, 0x92, 0x53, 0x29,
-	0x02, 0xfd, 0xdb, 0x7b, 0xed, 0x4f, 0xd9, 0x5d, 0xdc, 0xa7, 0x32, 0x48, 0x29, 0x08, 0x0b, 0x97,
-	0xc2, 0x9f, 0xb2, 0xbc, 0x22, 0xea, 0x4b, 0x19, 0x84, 0xcf, 0xa1, 0x97, 0x5c, 0x83, 0x4b, 0xa1,
-	0x47, 0x63, 0xa5, 0x97, 0xe7, 0x11, 0x92, 0xbf, 0x2a, 0x27, 0x81, 0x58, 0x68, 0x76, 0x2d, 0x65,
-	0x6f, 0x60, 0x38, 0x84, 0x76, 0x3e, 0x70, 0xd9, 0xc5, 0xca, 0x13, 0xd2, 0x2b, 0x94, 0x06, 0x2f,
-	0x5b, 0xc1, 0x22, 0xa5, 0xb8, 0xb2, 0xcd, 0x8f, 0xae, 0x2c, 0x3e, 0x85, 0xe6, 0x65, 0x40, 0xfd,
-	0x90, 0xcb, 0x50, 0xdf, 0x81, 0x2e, 0x49, 0x6d, 0xf7, 0xf4, 0xff, 0xfe, 0xbc, 0x76, 0x00, 0x8f,
-	0x03, 0x46, 0x25, 0xd3, 0x79, 0x09, 0xbb, 0x5d, 0xb1, 0x50, 0xda, 0x06, 0x7e, 0x01, 0xdb, 0x05,
-	0xbf, 0x6a, 0x6d, 0xc8, 0xec, 0xea, 0xab, 0x83, 0xbf, 0xee, 0xfb, 0xc6, 0xfb, 0xfb, 0xbe, 0xf1,
-	0xe1, 0xbe, 0x6f, 0xfc, 0xfe, 0xd0, 0xaf, 0xbc, 0x7f, 0xe8, 0x57, 0xfe, 0x7e, 0xe8, 0x57, 0x7e,
-	0xd9, 0x9d, 0x71, 0x39, 0x5f, 0x5d, 0x0f, 0x27, 0x62, 0xf1, 0x22, 0xf4, 0xe8, 0xe4, 0x66, 0x7e,
-	0xfb, 0x22, 0x2a, 0xf5, 0xba, 0xae, 0xff, 0xc3, 0x0f, 0xfe, 0x1b, 0x00, 0x48, 0x5b, 0xab, 0x67,
-	0xd3, 0x07, 0x00, 0x00,
+	// 993 bytes of a gzipped FileDescriptorProto
+	0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xac, 0x56, 0x4b, 0x6f, 0x23, 0x45,
+	0x10, 0xce, 0x78, 0xc6, 0xaf, 0x72, 0xec, 0x4c, 0x2a, 0x6c, 0x76, 0xb2, 0x02, 0xcb, 0x8c, 0xd0,
+	0x12, 0xed, 0xc1, 0x41, 0x49, 0xc8, 0x99, 0x24, 0x10, 0x65, 0xa5, 0x3c, 0x4c, 0xe7, 0x81, 0xc4,
+	0xad, 0x63, 0x37, 0x76, 0x2b, 0xe3, 0x69, 0x67, 0xa6, 0x1d, 0x92, 0x7f, 0xc1, 0x85, 0x23, 0xe2,
+	0xc8, 0x5f, 0xe1, 0xb8, 0x47, 0x8e, 0x28, 0xf9, 0x15, 0x48, 0x1c, 0x50, 0xf7, 0x8c, 0xe7, 0x61,
+	0xcf, 0x2e, 0x1c, 0xb8, 0x75, 0xd5, 0xf7, 0x55, 0x75, 0x3d, 0xa6, 0x3f, 0x1b, 0x96, 0x7d, 0x76,
+	0x33, 0xf5, 0x68, 0x77, 0x12, 0x08, 0x29, 0xb0, 0x12, 0x59, 0xee, 0xaf, 0x26, 0xc0, 0x99, 0x3e,
+	0x9e, 0x32, 0x49, 0x71, 0x1b, 0xac, 0xcb, 0xc7, 0x09, 0x73, 0x8c, 0x8e, 0xb1, 0xd9, 0xda, 0x6e,
+	0x77, 0xe3, 0x98, 0x94, 0xd1, 0x3d, 0x65, 0x61, 0x48, 0x87, 0x4c, 0xb1, 0x88, 0xe6, 0xe2, 0x0e,
+	0x54, 0xbf, 0x66, 0x92, 0x72, 0x2f, 0x74, 0x4a, 0x1d, 0x63, 0xb3, 0xb1, 0xbd, 0xb1, 0x18, 0x16,
+	0x13, 0xc8, 0x8c, 0xe9, 0xfe, 0x56, 0x82, 0x46, 0x26, 0x15, 0xd6, 0xc0, 0x3a, 0x13, 0x3e, 0xb3,
+	0x97, 0xb0, 0x09, 0xf5, 0x63, 0x11, 0xca, 0x6f, 0xa7, 0x2c, 0x78, 0xb4, 0x0d, 0x44, 0x68, 0x25,
+	0x26, 0x61, 0x13, 0xef, 0xd1, 0x2e, 0xe1, 0x2b, 0x58, 0x57, 0xbe, 0xab, 0xc9, 0x80, 0x4a, 0x76,
+	0x26, 0x24, 0xff, 0x81, 0xf7, 0xa9, 0xe4, 0xc2, 0xb7, 0x4d, 0xdc, 0x80, 0x17, 0x0a, 0x3b, 0x15,
+	0xf7, 0x6c, 0x90, 0x83, 0xac, 0x19, 0xd4, 0x9b, 0xfa, 0xfd, 0x51, 0x0e, 0x2a, 0x63, 0x0b, 0x40,
+	0x41, 0xdf, 0x8d, 0x04, 0x1d, 0x73, 0xbb, 0x82, 0x6b, 0xb0, 0x92, 0xda, 0xd1, 0xb5, 0x55, 0x55,
+	0x59, 0x8f, 0xca, 0xd1, 0xe1, 0x88, 0xf5, 0x6f, 0xed, 0x9a, 0xaa, 0x2c, 0x31, 0x23, 0x4a, 0x1d,
+	0x3f, 0x81, 0x8d, 0xe2, 0xca, 0xf6, 0xfb, 0xb7, 0x36, 0xa8, 0x6b, 0x4e, 0xb8, 0xaf, 0xd8, 0x22,
+	0x90, 0x76, 0x03, 0x1b, 0x50, 0x3d, 0xa5, 0x93, 0xde, 0x34, 0x1c, 0xd9, 0xcb, 0xf8, 0x02, 0x56,
+	0x53, 0xf0, 0x48, 0x04, 0x3f, 0xd2, 0x60, 0x60, 0x37, 0xdd, 0xbf, 0x2c, 0x58, 0x5d, 0x18, 0x24,
+	0xba, 0x00, 0xe7, 0xde, 0xe0, 0x7a, 0xe2, 0xef, 0x0f, 0x06, 0x81, 0x5e, 0x57, 0xf3, 0xa0, 0xe4,
+	0x18, 0x24, 0xe3, 0xc5, 0xd7, 0x50, 0x9d, 0x11, 0x2a, 0x7a, 0x31, 0xcb, 0xb3, 0xc5, 0x28, 0x1f,
+	0x99, 0x81, 0xd8, 0x05, 0xfb, 0xdc, 0x1b, 0x10, 0xe6, 0xd1, 0xc7, 0xd8, 0x15, 0x3a, 0xe5, 0x8e,
+	0x19, 0x67, 0x5c, 0xc0, 0x70, 0x1b, 0x9a, 0x79, 0x72, 0xb5, 0x63, 0x2e, 0x64, 0xcf, 0x53, 0xf0,
+	0x73, 0x28, 0xab, 0xe6, 0x42, 0xa7, 0xa6, 0xb9, 0xab, 0x33, 0xae, 0x72, 0x7e, 0xe3, 0xcb, 0xe0,
+	0x91, 0x44, 0x38, 0xda, 0x60, 0x5e, 0xb0, 0x3b, 0xa7, 0xde, 0x31, 0x36, 0x2d, 0xa2, 0x8e, 0xf8,
+	0x19, 0x54, 0xce, 0x03, 0x3e, 0xe4, 0xbe, 0x03, 0x05, 0x5d, 0xc4, 0x18, 0x6e, 0x03, 0x9c, 0xdf,
+	0x84, 0x2c, 0xb8, 0x67, 0x83, 0xeb, 0x5d, 0x67, 0x59, 0x33, 0x71, 0xc6, 0xbc, 0xde, 0x55, 0xdc,
+	0x9e, 0x08, 0x24, 0xc9, 0xb0, 0x72, 0x31, 0x7b, 0x4e, 0x73, 0x2e, 0x66, 0xaf, 0x20, 0x66, 0x0f,
+	0x3f, 0x82, 0xf2, 0x91, 0x47, 0x87, 0xa1, 0xd3, 0x52, 0x33, 0x27, 0x91, 0x81, 0x5b, 0x50, 0x21,
+	0x22, 0x94, 0x2c, 0x70, 0x56, 0x74, 0x7f, 0x2f, 0xd3, 0xfe, 0x86, 0x23, 0x39, 0x12, 0xd3, 0x90,
+	0x45, 0x5d, 0xc6, 0x34, 0x6c, 0x03, 0x44, 0x85, 0x9f, 0xd1, 0x31, 0x73, 0xec, 0x8e, 0xb1, 0x59,
+	0x27, 0x19, 0x0f, 0xee, 0x42, 0x23, 0x2d, 0x5a, 0x3d, 0x2c, 0xf3, 0x3d, 0xfd, 0x64, 0x69, 0x3a,
+	0x6a, 0x2f, 0x8d, 0xb2, 0xe6, 0xa2, 0xf6, 0x32, 0x51, 0x29, 0x0d, 0x1d, 0xa8, 0xf6, 0xc5, 0xd4,
+	0x57, 0xd5, 0x9b, 0xba, 0xa9, 0x99, 0xe9, 0xfe, 0x5c, 0x82, 0x7a, 0xb2, 0x21, 0xec, 0x80, 0xd5,
+	0x63, 0x2c, 0xfa, 0xda, 0xe6, 0xd7, 0xa0, 0x11, 0x6c, 0x83, 0x79, 0xcd, 0xa9, 0x53, 0x2a, 0x20,
+	0x28, 0x00, 0xdf, 0x40, 0xfd, 0x70, 0x44, 0xb9, 0x7f, 0xc6, 0x1e, 0xa4, 0x63, 0x16, 0xb0, 0x52,
+	0x58, 0x0d, 0x9a, 0x48, 0x79, 0xa5, 0xba, 0xd0, 0x83, 0xd6, 0x06, 0xba, 0xb0, 0x7c, 0x22, 0xc2,
+	0xb0, 0xc7, 0x82, 0x31, 0xf7, 0x3c, 0xe6, 0x94, 0x35, 0x98, 0xf3, 0x21, 0x82, 0xb5, 0x3f, 0x64,
+	0x17, 0xfa, 0xa3, 0x6f, 0x12, 0x7d, 0xc6, 0x75, 0xa8, 0x5c, 0x4d, 0x3c, 0xee, 0xdf, 0x3a, 0x55,
+	0xed, 0x8d, 0x2d, 0xe5, 0xdf, 0xef, 0x4b, 0x7e, 0xcf, 0x9c, 0x5a, 0xc7, 0xd8, 0xac, 0x91, 0xd8,
+	0xc2, 0x8f, 0xa1, 0x7e, 0x30, 0xf5, 0x6e, 0x2f, 0x24, 0x95, 0x4c, 0x7f, 0x8c, 0x4d, 0x92, 0x3a,
+	0xdc, 0xd7, 0x60, 0xe9, 0x97, 0xd3, 0x82, 0xd2, 0x31, 0xd7, 0xf3, 0xb0, 0x48, 0xe9, 0x98, 0x2b,
+	0xfb, 0x44, 0xe8, 0xf6, 0x2d, 0x52, 0x3a, 0x11, 0xee, 0x2e, 0x40, 0xba, 0x1e, 0x5d, 0x57, 0xf2,
+	0x5a, 0x49, 0x94, 0x01, 0xc1, 0x52, 0x98, 0x8e, 0x69, 0x12, 0x7d, 0x76, 0xbf, 0x02, 0x48, 0xd7,
+	0xf3, 0x6f, 0x77, 0x24, 0x19, 0xcc, 0x4c, 0x86, 0x87, 0x99, 0xa8, 0xf7, 0xb8, 0x3f, 0xfc, 0xb0,
+	0xa8, 0x2b, 0x46, 0x81, 0xa8, 0x23, 0x58, 0x97, 0x7c, 0xcc, 0xe2, 0x7b, 0xf4, 0xd9, 0x75, 0x17,
+	0x24, 0x5b, 0x05, 0xdb, 0x4b, 0x58, 0x87, 0x72, 0x24, 0x80, 0x86, 0xfb, 0xb7, 0x09, 0xcd, 0x28,
+	0xf1, 0xa1, 0xf0, 0x65, 0x20, 0x3c, 0xfc, 0x32, 0x77, 0xfb, 0xa7, 0xf9, 0xdb, 0x63, 0x52, 0x41,
+	0x01, 0x5f, 0xc0, 0xda, 0x5b, 0x9f, 0x4b, 0x4e, 0xa5, 0x08, 0xb4, 0x94, 0xbc, 0xf5, 0x07, 0xec,
+	0x21, 0x9e, 0x53, 0x11, 0xa4, 0x22, 0x08, 0x0b, 0x27, 0xc2, 0x1f, 0xb0, 0x6c, 0x44, 0x34, 0x97,
+	0x22, 0x08, 0xdf, 0x40, 0x6b, 0x26, 0x6e, 0x97, 0x42, 0xaf, 0xc6, 0x4a, 0x84, 0x74, 0x0e, 0xc9,
+	0x8a, 0xe4, 0x51, 0x20, 0xc6, 0x9a, 0x5d, 0x4e, 0xd8, 0x0b, 0x18, 0x76, 0xa1, 0x91, 0x4d, 0x5c,
+	0x24, 0xc0, 0x59, 0x42, 0x22, 0xaa, 0x49, 0xf2, 0x6a, 0x41, 0x44, 0x9e, 0x92, 0x7f, 0x4e, 0xb5,
+	0x0f, 0x3f, 0xa7, 0x57, 0x50, 0xbb, 0x0c, 0xa8, 0x1f, 0x72, 0x19, 0xc6, 0xdf, 0x73, 0x62, 0xbb,
+	0xc7, 0xef, 0xfb, 0x2d, 0x5e, 0x07, 0x3c, 0x0c, 0x18, 0x95, 0x4c, 0xdf, 0x4b, 0xd8, 0xdd, 0x94,
+	0x85, 0xd2, 0x36, 0xf0, 0x25, 0xac, 0xe5, 0xfc, 0x6a, 0xb4, 0x21, 0xb3, 0x4b, 0xee, 0x2f, 0x06,
+	0xac, 0xcc, 0x49, 0x9e, 0x16, 0x85, 0x89, 0x5f, 0xa8, 0x1a, 0x0a, 0xf8, 0x7f, 0xa4, 0xce, 0xfc,
+	0x4f, 0x52, 0x77, 0xb0, 0xf3, 0xfb, 0x53, 0xdb, 0x78, 0xf7, 0xd4, 0x36, 0xfe, 0x7c, 0x6a, 0x1b,
+	0x3f, 0x3d, 0xb7, 0x97, 0xde, 0x3d, 0xb7, 0x97, 0xfe, 0x78, 0x6e, 0x2f, 0x7d, 0xbf, 0x31, 0xe4,
+	0x72, 0x34, 0xbd, 0xe9, 0xf6, 0xc5, 0x78, 0x2b, 0xf4, 0x68, 0xff, 0x76, 0x74, 0xb7, 0x15, 0x25,
+	0xbb, 0xa9, 0xe8, 0xbf, 0x4c, 0x3b, 0xff, 0x0c, 0x00, 0x46, 0x4b, 0xa8, 0x96, 0x42, 0x09, 0x00,
+	0x00,
 }
 
 func (m *NebulaMeta) Marshal() (dAtA []byte, err error) {
@@ -893,12 +1010,52 @@ func (m *NebulaMetaDetails) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 		copy(dAtA[i:], m.OriginName)
 		i = encodeVarintNebula(dAtA, i, uint64(len(m.OriginName)))
 		i--
-		dAtA[i] = 0x62
+		dAtA[i] = 0x1
+		i--
+		dAtA[i] = 0x82
+	}
+	if len(m.Roster) > 0 {
+		for iNdEx := len(m.Roster) - 1; iNdEx >= 0; iNdEx-- {
+			{
+				size, err := m.Roster[iNdEx].MarshalToSizedBuffer(dAtA[:i])
+				if err != nil {
+					return 0, err
+				}
+				i -= size
+				i = encodeVarintNebula(dAtA, i, uint64(size))
+			}
+			i--
+			dAtA[i] = 0x7a
+		}
 	}
 	if m.Flags != 0 {
 		i = encodeVarintNebula(dAtA, i, uint64(m.Flags))
 		i--
-		dAtA[i] = 0x58
+		dAtA[i] = 0x70
+	}
+	if m.ObservedV6 != nil {
+		{
+			size, err := m.ObservedV6.MarshalToSizedBuffer(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = encodeVarintNebula(dAtA, i, uint64(size))
+		}
+		i--
+		dAtA[i] = 0x6a
+	}
+	if m.ObservedV4 != nil {
+		{
+			size, err := m.ObservedV4.MarshalToSizedBuffer(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = encodeVarintNebula(dAtA, i, uint64(size))
+		}
+		i--
+		dAtA[i] = 0x62
 	}
 	if m.Origin != nil {
 		{
@@ -958,20 +1115,20 @@ func (m *NebulaMetaDetails) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 		dAtA[i] = 0x32
 	}
 	if len(m.OldRelayVpnAddrs) > 0 {
-		dAtA5 := make([]byte, len(m.OldRelayVpnAddrs)*10)
-		var j4 int
+		dAtA7 := make([]byte, len(m.OldRelayVpnAddrs)*10)
+		var j6 int
 		for _, num := range m.OldRelayVpnAddrs {
 			for num >= 1<<7 {
-				dAtA5[j4] = uint8(uint64(num)&0x7f | 0x80)
+				dAtA7[j6] = uint8(uint64(num)&0x7f | 0x80)
 				num >>= 7
-				j4++
+				j6++
 			}
-			dAtA5[j4] = uint8(num)
-			j4++
+			dAtA7[j6] = uint8(num)
+			j6++
 		}
-		i -= j4
-		copy(dAtA[i:], dAtA5[:j4])
-		i = encodeVarintNebula(dAtA, i, uint64(j4))
+		i -= j6
+		copy(dAtA[i:], dAtA7[:j6])
+		i = encodeVarintNebula(dAtA, i, uint64(j6))
 		i--
 		dAtA[i] = 0x2a
 	}
@@ -1036,6 +1193,41 @@ func (m *LinkEntry) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 	_ = i
 	var l int
 	_ = l
+	if m.BulkState != 0 {
+		i = encodeVarintNebula(dAtA, i, uint64(m.BulkState))
+		i--
+		dAtA[i] = 0x48
+	}
+	if m.Active {
+		i--
+		if m.Active {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x40
+	}
+	if m.Uplink != 0 {
+		i = encodeVarintNebula(dAtA, i, uint64(m.Uplink))
+		i--
+		dAtA[i] = 0x38
+	}
+	if m.AgeS != 0 {
+		i = encodeVarintNebula(dAtA, i, uint64(m.AgeS))
+		i--
+		dAtA[i] = 0x30
+	}
+	if m.LossPermille != 0 {
+		i = encodeVarintNebula(dAtA, i, uint64(m.LossPermille))
+		i--
+		dAtA[i] = 0x28
+	}
+	if m.RttUs != 0 {
+		i = encodeVarintNebula(dAtA, i, uint64(m.RttUs))
+		i--
+		dAtA[i] = 0x20
+	}
 	if m.ChainNext != nil {
 		{
 			size, err := m.ChainNext.MarshalToSizedBuffer(dAtA[:i])
@@ -1046,32 +1238,7 @@ func (m *LinkEntry) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 			i = encodeVarintNebula(dAtA, i, uint64(size))
 		}
 		i--
-		dAtA[i] = 0x3a
-	}
-	if m.Active {
-		i--
-		if m.Active {
-			dAtA[i] = 1
-		} else {
-			dAtA[i] = 0
-		}
-		i--
-		dAtA[i] = 0x30
-	}
-	if m.AgeS != 0 {
-		i = encodeVarintNebula(dAtA, i, uint64(m.AgeS))
-		i--
-		dAtA[i] = 0x28
-	}
-	if m.LossPermille != 0 {
-		i = encodeVarintNebula(dAtA, i, uint64(m.LossPermille))
-		i--
-		dAtA[i] = 0x20
-	}
-	if m.RttUs != 0 {
-		i = encodeVarintNebula(dAtA, i, uint64(m.RttUs))
-		i--
-		dAtA[i] = 0x18
+		dAtA[i] = 0x1a
 	}
 	if m.Via != nil {
 		{
@@ -1326,6 +1493,69 @@ func (m *NebulaControl) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 	return len(dAtA) - i, nil
 }
 
+func (m *LighthouseEntry) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *LighthouseEntry) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *LighthouseEntry) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if len(m.V6AddrPorts) > 0 {
+		for iNdEx := len(m.V6AddrPorts) - 1; iNdEx >= 0; iNdEx-- {
+			{
+				size, err := m.V6AddrPorts[iNdEx].MarshalToSizedBuffer(dAtA[:i])
+				if err != nil {
+					return 0, err
+				}
+				i -= size
+				i = encodeVarintNebula(dAtA, i, uint64(size))
+			}
+			i--
+			dAtA[i] = 0x1a
+		}
+	}
+	if len(m.V4AddrPorts) > 0 {
+		for iNdEx := len(m.V4AddrPorts) - 1; iNdEx >= 0; iNdEx-- {
+			{
+				size, err := m.V4AddrPorts[iNdEx].MarshalToSizedBuffer(dAtA[:i])
+				if err != nil {
+					return 0, err
+				}
+				i -= size
+				i = encodeVarintNebula(dAtA, i, uint64(size))
+			}
+			i--
+			dAtA[i] = 0x12
+		}
+	}
+	if m.Vpn != nil {
+		{
+			size, err := m.Vpn.MarshalToSizedBuffer(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = encodeVarintNebula(dAtA, i, uint64(size))
+		}
+		i--
+		dAtA[i] = 0xa
+	}
+	return len(dAtA) - i, nil
+}
+
 func encodeVarintNebula(dAtA []byte, offset int, v uint64) int {
 	offset -= sovNebula(v)
 	base := offset
@@ -1407,12 +1637,26 @@ func (m *NebulaMetaDetails) Size() (n int) {
 		l = m.Origin.Size()
 		n += 1 + l + sovNebula(uint64(l))
 	}
+	if m.ObservedV4 != nil {
+		l = m.ObservedV4.Size()
+		n += 1 + l + sovNebula(uint64(l))
+	}
+	if m.ObservedV6 != nil {
+		l = m.ObservedV6.Size()
+		n += 1 + l + sovNebula(uint64(l))
+	}
 	if m.Flags != 0 {
 		n += 1 + sovNebula(uint64(m.Flags))
 	}
+	if len(m.Roster) > 0 {
+		for _, e := range m.Roster {
+			l = e.Size()
+			n += 1 + l + sovNebula(uint64(l))
+		}
+	}
 	l = len(m.OriginName)
 	if l > 0 {
-		n += 1 + l + sovNebula(uint64(l))
+		n += 2 + l + sovNebula(uint64(l))
 	}
 	return n
 }
@@ -1431,6 +1675,10 @@ func (m *LinkEntry) Size() (n int) {
 		l = m.Via.Size()
 		n += 1 + l + sovNebula(uint64(l))
 	}
+	if m.ChainNext != nil {
+		l = m.ChainNext.Size()
+		n += 1 + l + sovNebula(uint64(l))
+	}
 	if m.RttUs != 0 {
 		n += 1 + sovNebula(uint64(m.RttUs))
 	}
@@ -1440,12 +1688,14 @@ func (m *LinkEntry) Size() (n int) {
 	if m.AgeS != 0 {
 		n += 1 + sovNebula(uint64(m.AgeS))
 	}
+	if m.Uplink != 0 {
+		n += 1 + sovNebula(uint64(m.Uplink))
+	}
 	if m.Active {
 		n += 2
 	}
-	if m.ChainNext != nil {
-		l = m.ChainNext.Size()
-		n += 1 + l + sovNebula(uint64(l))
+	if m.BulkState != 0 {
+		n += 1 + sovNebula(uint64(m.BulkState))
 	}
 	return n
 }
@@ -1548,6 +1798,31 @@ func (m *NebulaControl) Size() (n int) {
 	}
 	if m.Transits != 0 {
 		n += 1 + sovNebula(uint64(m.Transits))
+	}
+	return n
+}
+
+func (m *LighthouseEntry) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	if m.Vpn != nil {
+		l = m.Vpn.Size()
+		n += 1 + l + sovNebula(uint64(l))
+	}
+	if len(m.V4AddrPorts) > 0 {
+		for _, e := range m.V4AddrPorts {
+			l = e.Size()
+			n += 1 + l + sovNebula(uint64(l))
+		}
+	}
+	if len(m.V6AddrPorts) > 0 {
+		for _, e := range m.V6AddrPorts {
+			l = e.Size()
+			n += 1 + l + sovNebula(uint64(l))
+		}
 	}
 	return n
 }
@@ -2033,7 +2308,79 @@ func (m *NebulaMetaDetails) Unmarshal(dAtA []byte) error {
 				return err
 			}
 			iNdEx = postIndex
-		case 11:
+		case 12:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field ObservedV4", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowNebula
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthNebula
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthNebula
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			if m.ObservedV4 == nil {
+				m.ObservedV4 = &V4AddrPort{}
+			}
+			if err := m.ObservedV4.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
+		case 13:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field ObservedV6", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowNebula
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthNebula
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthNebula
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			if m.ObservedV6 == nil {
+				m.ObservedV6 = &V6AddrPort{}
+			}
+			if err := m.ObservedV6.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
+		case 14:
 			if wireType != 0 {
 				return fmt.Errorf("proto: wrong wireType = %d for field Flags", wireType)
 			}
@@ -2052,7 +2399,41 @@ func (m *NebulaMetaDetails) Unmarshal(dAtA []byte) error {
 					break
 				}
 			}
-		case 12:
+		case 15:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Roster", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowNebula
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthNebula
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthNebula
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Roster = append(m.Roster, &LighthouseEntry{})
+			if err := m.Roster[len(m.Roster)-1].Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
+		case 16:
 			if wireType != 2 {
 				return fmt.Errorf("proto: wrong wireType = %d for field OriginName", wireType)
 			}
@@ -2207,83 +2588,6 @@ func (m *LinkEntry) Unmarshal(dAtA []byte) error {
 			}
 			iNdEx = postIndex
 		case 3:
-			if wireType != 0 {
-				return fmt.Errorf("proto: wrong wireType = %d for field RttUs", wireType)
-			}
-			m.RttUs = 0
-			for shift := uint(0); ; shift += 7 {
-				if shift >= 64 {
-					return ErrIntOverflowNebula
-				}
-				if iNdEx >= l {
-					return io.ErrUnexpectedEOF
-				}
-				b := dAtA[iNdEx]
-				iNdEx++
-				m.RttUs |= uint32(b&0x7F) << shift
-				if b < 0x80 {
-					break
-				}
-			}
-		case 4:
-			if wireType != 0 {
-				return fmt.Errorf("proto: wrong wireType = %d for field LossPermille", wireType)
-			}
-			m.LossPermille = 0
-			for shift := uint(0); ; shift += 7 {
-				if shift >= 64 {
-					return ErrIntOverflowNebula
-				}
-				if iNdEx >= l {
-					return io.ErrUnexpectedEOF
-				}
-				b := dAtA[iNdEx]
-				iNdEx++
-				m.LossPermille |= uint32(b&0x7F) << shift
-				if b < 0x80 {
-					break
-				}
-			}
-		case 5:
-			if wireType != 0 {
-				return fmt.Errorf("proto: wrong wireType = %d for field AgeS", wireType)
-			}
-			m.AgeS = 0
-			for shift := uint(0); ; shift += 7 {
-				if shift >= 64 {
-					return ErrIntOverflowNebula
-				}
-				if iNdEx >= l {
-					return io.ErrUnexpectedEOF
-				}
-				b := dAtA[iNdEx]
-				iNdEx++
-				m.AgeS |= uint32(b&0x7F) << shift
-				if b < 0x80 {
-					break
-				}
-			}
-		case 6:
-			if wireType != 0 {
-				return fmt.Errorf("proto: wrong wireType = %d for field Active", wireType)
-			}
-			var v int
-			for shift := uint(0); ; shift += 7 {
-				if shift >= 64 {
-					return ErrIntOverflowNebula
-				}
-				if iNdEx >= l {
-					return io.ErrUnexpectedEOF
-				}
-				b := dAtA[iNdEx]
-				iNdEx++
-				v |= int(b&0x7F) << shift
-				if b < 0x80 {
-					break
-				}
-			}
-			m.Active = bool(v != 0)
-		case 7:
 			if wireType != 2 {
 				return fmt.Errorf("proto: wrong wireType = %d for field ChainNext", wireType)
 			}
@@ -2319,6 +2623,121 @@ func (m *LinkEntry) Unmarshal(dAtA []byte) error {
 				return err
 			}
 			iNdEx = postIndex
+		case 4:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field RttUs", wireType)
+			}
+			m.RttUs = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowNebula
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.RttUs |= uint32(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 5:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field LossPermille", wireType)
+			}
+			m.LossPermille = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowNebula
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.LossPermille |= uint32(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 6:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field AgeS", wireType)
+			}
+			m.AgeS = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowNebula
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.AgeS |= uint32(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 7:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Uplink", wireType)
+			}
+			m.Uplink = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowNebula
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.Uplink |= uint32(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 8:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Active", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowNebula
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.Active = bool(v != 0)
+		case 9:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field BulkState", wireType)
+			}
+			m.BulkState = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowNebula
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.BulkState |= uint32(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
 		default:
 			iNdEx = preIndex
 			skippy, err := skipNebula(dAtA[iNdEx:])
@@ -2962,6 +3381,160 @@ func (m *NebulaControl) Unmarshal(dAtA []byte) error {
 					break
 				}
 			}
+		default:
+			iNdEx = preIndex
+			skippy, err := skipNebula(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthNebula
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *LighthouseEntry) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowNebula
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: LighthouseEntry: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: LighthouseEntry: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Vpn", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowNebula
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthNebula
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthNebula
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			if m.Vpn == nil {
+				m.Vpn = &Addr{}
+			}
+			if err := m.Vpn.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
+		case 2:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field V4AddrPorts", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowNebula
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthNebula
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthNebula
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.V4AddrPorts = append(m.V4AddrPorts, &V4AddrPort{})
+			if err := m.V4AddrPorts[len(m.V4AddrPorts)-1].Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
+		case 3:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field V6AddrPorts", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowNebula
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthNebula
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthNebula
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.V6AddrPorts = append(m.V6AddrPorts, &V6AddrPort{})
+			if err := m.V6AddrPorts[len(m.V6AddrPorts)-1].Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
 		default:
 			iNdEx = preIndex
 			skippy, err := skipNebula(dAtA[iNdEx:])

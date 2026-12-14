@@ -1,6 +1,7 @@
 package nebula
 
 import (
+	"cmp"
 	"math/bits"
 	"net/netip"
 	"slices"
@@ -9,10 +10,15 @@ import (
 	"github.com/rcrowley/go-metrics"
 )
 
-// pathKey identifies one candidate path to a peer. The zero value is the direct path.
+// pathKey identifies one candidate path to a peer. An invalid relay represents
+// a direct path over the named local uplink.
 type pathKey struct {
 	relay     netip.Addr
 	chainNext netip.Addr // second relay when the path is a 2-hop chain through relay
+	// uplink is the listen.uplinks socket for direct paths only. Relayed paths
+	// ride the tunnel to the relay (whose own probe picks its uplink), so
+	// relay keys always carry uplink 0.
+	uplink uint8
 }
 
 // pathOutcomeRounds is the sliding window length used for loss ratio calculations.
@@ -72,8 +78,12 @@ func (s pathStat) lossRatio() float64 {
 }
 
 // key returns the pathKey represented by this probe leg.
+// Uplink is part of the key only for direct legs.
 func (l probeLeg) key() pathKey {
-	return pathKey{relay: l.relay, chainNext: l.chainNext}
+	if l.relay.IsValid() {
+		return pathKey{relay: l.relay, chainNext: l.chainNext}
+	}
+	return pathKey{uplink: l.uplink}
 }
 
 // notePathRound records a finished round under each path measured and prunes
@@ -197,7 +207,10 @@ func (i *HostInfo) pathSnapshots(now time.Time) []pathSnapshot {
 		if c := a.key.relay.Compare(b.key.relay); c != 0 {
 			return c
 		}
-		return a.key.chainNext.Compare(b.key.chainNext)
+		if c := a.key.chainNext.Compare(b.key.chainNext); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.key.uplink, b.key.uplink)
 	})
 	return out
 }
@@ -207,8 +220,8 @@ func (i *HostInfo) currentPathKey() (pathKey, bool) {
 	if pin := i.PinnedRelay(); pin.IsValid() {
 		return pathKey{relay: pin, chainNext: i.PinnedChainNext()}, true
 	}
-	if i.GetRemote().IsValid() {
-		return pathKey{}, true
+	if remote, uplink := i.GetRemoteVia(); remote.IsValid() {
+		return pathKey{uplink: uplink}, true
 	}
 	if ips := i.relayState.CopyRelayIps(); len(ips) > 0 {
 		return pathKey{relay: ips[0]}, true

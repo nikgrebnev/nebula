@@ -24,6 +24,9 @@ type StdConn struct {
 	isV4   bool
 	l      *slog.Logger
 	batch  int
+	// mark is the socket's own SO_MARK from Settings.Mark; zero means the
+	// global listen.so_mark governs it. Set once at creation, read-only after.
+	mark int
 
 	// bw owns the sendmmsg/UDP-GSO transmit path: the per-queue write
 	// scratch and the GSO capability state probed at socket creation. See
@@ -48,11 +51,9 @@ func NewListener(l *slog.Logger, s Settings) (Conn, error) {
 		return nil, fmt.Errorf("unable to open socket: %w", err)
 	}
 
-	if s.Multi {
-		if err = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEPORT, 1); err != nil {
-			_ = unix.Close(fd)
-			return nil, fmt.Errorf("unable to set SO_REUSEPORT: %w", err)
-		}
+	if err = setPreBindOpts(fd, s); err != nil {
+		_ = unix.Close(fd)
+		return nil, err
 	}
 
 	var sa unix.Sockaddr
@@ -71,7 +72,7 @@ func NewListener(l *slog.Logger, s Settings) (Conn, error) {
 		return nil, fmt.Errorf("unable to bind to socket: %w", err)
 	}
 
-	out := &StdConn{sysFd: fd, isV4: s.Listen.Addr().Is4(), l: l, batch: s.Batch}
+	out := &StdConn{sysFd: fd, isV4: s.Listen.Addr().Is4(), l: l, batch: s.Batch, mark: s.Mark}
 
 	out.bw = newBatchWriter(fd, out.isV4, l, s.Offloads)
 
@@ -82,6 +83,25 @@ func NewListener(l *slog.Logger, s Settings) (Conn, error) {
 	}
 
 	return out, nil
+}
+
+// setPreBindOpts sets socket options that must be in place before bind.
+func setPreBindOpts(fd int, s Settings) error {
+	if s.Multi {
+		if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEPORT, 1); err != nil {
+			return fmt.Errorf("unable to set SO_REUSEPORT: %w", err)
+		}
+	}
+
+	if s.Mark != 0 {
+		// Apply before bind so not even the first packet leaves through the
+		// main routing table. Without CAP_NET_ADMIN the kernel answers EPERM
+		// and the listener fails rather than coming up unpinned.
+		if err := setSocketMark(fd, s.Mark); err != nil {
+			return fmt.Errorf("unable to set SO_MARK %#x: %w", s.Mark, err)
+		}
+	}
+	return nil
 }
 
 // udpGROBufferSize sizes the per-entry recvmmsg buffer when UDP_GRO is on.
@@ -155,7 +175,11 @@ func (u *StdConn) SetSendBuffer(n int) error {
 }
 
 func (u *StdConn) SetSoMark(mark int) error {
-	return unix.SetsockoptInt(u.sysFd, unix.SOL_SOCKET, unix.SO_MARK, mark)
+	return setSocketMark(u.sysFd, mark)
+}
+
+func setSocketMark(fd int, mark int) error {
+	return unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_MARK, mark)
 }
 
 func (u *StdConn) GetRecvBuffer() (int, error) {
@@ -449,7 +473,21 @@ func (u *StdConn) ReloadConfig(c *config.C, r *config.Reload) {
 		}
 	}
 
-	b = c.GetInt("listen.so_mark", 0)
+	u.reloadSoMark(c, r)
+}
+
+// reloadSoMark applies the global listen.so_mark. A socket created with its own
+// mark via Settings.Mark is left alone so reloading with an empty or different
+// listen.so_mark never drops an uplink socket back into the main routing table.
+func (u *StdConn) reloadSoMark(c *config.C, r *config.Reload) {
+	b := c.GetInt("listen.so_mark", 0)
+	if u.mark != 0 {
+		if b > 0 {
+			u.l.Info("listen.so_mark ignored: socket has its own mark", "mark", u.mark, "soMark", b)
+		}
+		return
+	}
+
 	s, err := u.GetSoMark()
 	if b > 0 || (err == nil && s != 0) {
 		if err := u.SetSoMark(b); err == nil {

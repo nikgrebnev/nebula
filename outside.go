@@ -104,7 +104,7 @@ func (f *Interface) readOutsidePackets(via ViaSender, packet []byte, rxc *rxCont
 		// An index a handshake is pending under is one we gave out, and the peer may finish its side and send
 		// before we finish ours. A RecvError would tear its new tunnel down.
 		if !via.IsRelayed && f.handshakeManager.queryIndex(h.RemoteIndex) == nil {
-			f.maybeSendRecvError(via.UdpAddr, h.RemoteIndex)
+			f.maybeSendRecvError(via, h.RemoteIndex)
 		}
 		return
 	}
@@ -139,9 +139,17 @@ func (f *Interface) readOutsidePackets(via ViaSender, packet []byte, rxc *rxCont
 		return
 	}
 
-	// Roam before we respond
-	f.handleHostRoaming(hostinfo, via)
-	f.connectionManager.In(hostinfo)
+	// Roam before we respond. Packets skipped from roaming (whoami and path
+	// probes sent on non-active uplinks) only count as inbound liveness when
+	// they arrived on the tunnel's active direct path, so a healthy secondary
+	// uplink cannot mask a dead primary uplink.
+	skip := skipRoam(h, out)
+	if !skip {
+		f.handleHostRoaming(hostinfo, via)
+	}
+	if !skip || isActiveDirectPath(hostinfo, via) {
+		f.connectionManager.In(hostinfo)
+	}
 
 	switch h.Type {
 	case header.Message:
@@ -154,8 +162,7 @@ func (f *Interface) readOutsidePackets(via ViaSender, packet []byte, rxc *rxCont
 		}
 
 	case header.LightHouse:
-		//TODO: assert via is not relayed
-		rxc.lhh.HandleRequest(via.UdpAddr, hostinfo.vpnAddrs, out, f)
+		rxc.lhh.HandleRequestVia(via, hostinfo.vpnAddrs, out, f)
 
 	case header.Test:
 		switch h.Subtype {
@@ -180,7 +187,7 @@ func (f *Interface) readOutsidePackets(via ViaSender, packet []byte, rxc *rxCont
 				}
 				return
 			}
-			f.send(header.Test, header.TestReply, hostinfo.ConnectionState, hostinfo, out, rxc.nb, rxc.scratch[:0])
+			f.answerTestRequest(hostinfo, via, h, out, rxc.nb, rxc.scratch[:0])
 		default:
 			hostinfo.logger(f.l).Error("IsValidSubType was true, but unexpected test subtype seen", "from", via, "header", h)
 			return
@@ -253,9 +260,10 @@ func (f *Interface) handleOutsideRelayPacket(hostinfo *HostInfo, via ViaSender, 
 				out, err := f.prepareSendVia(targetHI, targetRelay, signedPayload, rxc.nb, fwdBuf, true)
 				if err == nil {
 					// Borrows the receive buffer, the listener's flush callback drains it before the buffer is reused
-					rxc.relayBatch.Commit(out, targetHI.GetRemote())
-					if rxc.relayBatch.Len() >= batch.SendBatchCap {
-						f.flushSendBatch(rxc.relayBatch, rxc.q)
+					targetRemote, targetUplink := targetHI.GetRemoteVia()
+					rxc.relayBatch.Commit(out, targetRemote, targetUplink)
+					if rxc.relayBatch.Full() {
+						rxc.relayBatch.Flush(f, rxc.q)
 					}
 				}
 			case TerminalType:
@@ -301,6 +309,57 @@ func (f *Interface) sendCloseTunnel(h *HostInfo) {
 	f.send(header.CloseTunnel, 0, h.ConnectionState, h, []byte{}, make([]byte, 12, 12), make([]byte, mtu))
 }
 
+// skipRoam reports whether a decrypted packet must not trigger host roaming.
+// HostWhoami / HostWhoamiReply and direct path probes are intentionally sent
+// across every uplink; roaming on them would bounce tunnels onto secondary
+// uplinks and pin them there for RoamingSuppressSeconds.
+func skipRoam(h *header.H, out []byte) bool {
+	if h.Type == header.LightHouse {
+		return isWhoamiMeta(out)
+	}
+	return isPathProbeRequest(h, out)
+}
+
+// isPathProbeRequest reports whether a test request is a path probe.
+func isPathProbeRequest(h *header.H, out []byte) bool {
+	return h.Type == header.Test && h.Subtype == header.TestRequest && len(out) == pathProbePayloadLen
+}
+
+// answerTestRequest echoes a test request. Direct path probes are answered
+// back to the exact source address and uplink socket they arrived on so each
+// uplink leg measures its own round trip even if the tunnel's active uplink
+// is different or down.
+func (f *Interface) answerTestRequest(hostinfo *HostInfo, via ViaSender, h *header.H, out, nb, scratch []byte) {
+	if !via.IsRelayed && isPathProbeRequest(h, out) {
+		f.SendMessageToRemote(header.Test, header.TestReply, hostinfo, via.UdpAddr, via.Uplink, out, nb, scratch)
+		return
+	}
+	f.send(header.Test, header.TestReply, hostinfo.ConnectionState, hostinfo, out, nb, scratch)
+}
+
+// isActiveDirectPath reports whether via matches the tunnel's current direct
+// remote address and uplink.
+func isActiveDirectPath(hostinfo *HostInfo, via ViaSender) bool {
+	if via.IsRelayed {
+		return false
+	}
+	addr, up := hostinfo.GetRemoteVia()
+	return via.UdpAddr == addr && via.Uplink == up
+}
+
+// roamUnlessSkipped roams on a decrypted packet unless skipRoam says the
+// packet carries no information about where the tunnel should run.
+func (f *Interface) roamUnlessSkipped(hostinfo *HostInfo, via ViaSender, h *header.H, out []byte) {
+	if skipRoam(h, out) {
+		return
+	}
+	f.handleHostRoaming(hostinfo, via)
+}
+
+// handleHostRoaming moves the tunnel to a new peer address. Only the remote
+// address is compared, not the local uplink: the same peer address may be
+// reachable from every local uplink, and which local socket we transmit from
+// is chosen by path probing rather than whichever socket received a packet.
 func (f *Interface) handleHostRoaming(hostinfo *HostInfo, via ViaSender) {
 	curRemote := hostinfo.GetRemote()
 	if !via.IsRelayed && curRemote != via.UdpAddr {
@@ -311,7 +370,14 @@ func (f *Interface) handleHostRoaming(hostinfo *HostInfo, via ViaSender) {
 			return
 		}
 
+		hostinfo.roamMu.Lock()
+		curRemote = hostinfo.GetRemote()
+		if curRemote == via.UdpAddr {
+			hostinfo.roamMu.Unlock()
+			return
+		}
 		if !hostinfo.lastRoam.IsZero() && via.UdpAddr == hostinfo.lastRoamRemote && time.Since(hostinfo.lastRoam) < RoamingSuppressSeconds*time.Second {
+			hostinfo.roamMu.Unlock()
 			if f.l.Enabled(context.Background(), slog.LevelDebug) {
 				hostinfo.logger(f.l).Debug("Suppressing roam back to previous remote",
 					"suppressSeconds", RoamingSuppressSeconds,
@@ -322,13 +388,16 @@ func (f *Interface) handleHostRoaming(hostinfo *HostInfo, via ViaSender) {
 			return
 		}
 
+		hostinfo.lastRoam = time.Now()
+		hostinfo.lastRoamRemote = curRemote
+		hostinfo.SetRemoteVia(via.UdpAddr, via.Uplink)
+		hostinfo.roamMu.Unlock()
+
 		hostinfo.logger(f.l).Info("Host roamed to new udp ip/port.",
 			"udpAddr", curRemote,
 			"newAddr", via.UdpAddr,
+			"uplink", via.Uplink,
 		)
-		hostinfo.lastRoam = time.Now()
-		hostinfo.lastRoamRemote = curRemote
-		hostinfo.SetRemote(via.UdpAddr)
 	}
 
 }
@@ -514,32 +583,35 @@ func (f *Interface) handleOutsideMessagePacket(hostinfo *HostInfo, messageCounte
 		return
 	}
 
-	err = f.batchers[rxc.q].Commit(out, batch.SortKey{Epoch: hostinfo.ConnectionState.epoch, Counter: messageCounter}, rxc.fwPacket)
+	err = rxc.batcher.Commit(out, batch.SortKey{Epoch: hostinfo.ConnectionState.epoch, Counter: messageCounter}, rxc.fwPacket)
 	if err != nil {
 		f.l.Error("Failed to write to tun", "error", err)
 	}
 }
 
-func (f *Interface) maybeSendRecvError(endpoint netip.AddrPort, index uint32) {
-	if f.sendRecvErrorConfig.ShouldRecvError(endpoint) {
-		f.sendRecvError(endpoint, index)
+func (f *Interface) maybeSendRecvError(via ViaSender, index uint32) {
+	if f.sendRecvErrorConfig.ShouldRecvError(via.UdpAddr) {
+		f.sendRecvError(via, index)
 	}
 }
 
-func (f *Interface) sendRecvError(endpoint netip.AddrPort, index uint32) {
+// sendRecvError answers from the uplink the packet arrived on so the peer's
+// NAT lets the reply through.
+func (f *Interface) sendRecvError(via ViaSender, index uint32) {
 	f.messageMetrics.Tx(header.RecvError, 0, 1)
 
 	b := header.Encode(make([]byte, header.Len), header.Version, header.RecvError, 0, index, 0)
-	if err := f.outside.WriteTo(b, endpoint); err != nil {
+	if err := f.replyConn(via.Uplink).WriteTo(b, via.UdpAddr); err != nil {
 		// Counted without logging: this answers an unsolicited inbound packet, so a log
 		// line here would be remote-controlled log volume.
 		f.metricTxDropped.Inc(1)
 	}
 	if f.l.Enabled(context.Background(), slog.LevelDebug) {
-		f.l.Debug("Recv error sent",
-			"index", index,
-			"udpAddr", endpoint,
-		)
+		fields := []any{"index", index, "udpAddr", via.UdpAddr}
+		if via.Uplink != 0 {
+			fields = append(fields, "uplink", via.Uplink)
+		}
+		f.l.Debug("Recv error sent", fields...)
 	}
 }
 

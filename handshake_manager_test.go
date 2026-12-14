@@ -98,6 +98,10 @@ func (mw *mockEncWriter) SendMessageToHostInfo(_ header.MessageType, _ header.Me
 	return
 }
 
+func (mw *mockEncWriter) SendMessageToRemote(_ header.MessageType, _ header.MessageSubType, _ *HostInfo, _ netip.AddrPort, _ uint8, _, _, _ []byte) {
+	return
+}
+
 func (mw *mockEncWriter) Handshake(_ netip.Addr) {}
 
 func (mw *mockEncWriter) GetHostInfo(_ netip.Addr) *HostInfo {
