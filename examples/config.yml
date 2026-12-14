@@ -564,6 +564,15 @@ logging:
   # Minimum RTT advantage a candidate path must hold over the current path
   # before traffic switches onto it. Default 10ms. Reloadable.
   #path_probe_margin: 10ms
+  # How often to run staggered background 32KB bulk transfer probes (30x1152B
+  # TestRequest bursts) per active peer to detect mid-stream DPI cutoffs and
+  # PMTUD blackholes that tiny 16-byte path probes miss. Defaults to 5m when
+  # path_probe_interval is enabled, or 0 (disabled) otherwise. Reloadable.
+  #bulk_probe_interval: 5m
+  # When true, excludes paths with a recent failing/cut 32KB bulk check from
+  # path-probe selection and holds direct-path promotion over a working relay
+  # until direct passes a 32KB check. Default false (observe-only). Reloadable.
+  #bulk_probe_gate: false
 
 # Nebula security group configuration
 firewall:

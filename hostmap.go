@@ -289,12 +289,16 @@ type HostInfo struct {
 	// even when a direct remote exists. Managed by timers.path_probe_interval.
 	pinnedRelay atomic.Pointer[netip.Addr]
 
-	// probeMu guards the active probe round, timestamps, and rolling pathStats.
+	// probeMu guards the active probe round, timestamps, rolling pathStats,
+	// and 32KB bulk transfer probe state.
 	probeMu              sync.Mutex
 	probe                *pathProbeState
 	lastProbeAt          time.Time
 	lastEmergencyProbeAt time.Time
 	pathStats            map[pathKey]pathStat
+	bulkProbe            *bulkProbeState
+	bulkStats            map[pathKey]bulkResult
+	lastBulkAt           time.Time
 
 	// lastUsed tracks the last time ConnectionManager checked the tunnel and it was in use.
 	// This value will be behind against actual tunnel utilization in the hot path.
