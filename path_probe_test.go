@@ -172,7 +172,7 @@ func Test_PathProbe_PreferenceSurvivesRehandshake(t *testing.T) {
 func Test_PathProbe_PinIsVisibleInControl(t *testing.T) {
 	relay := netip.MustParseAddr("172.1.1.2")
 	hi := probePeer(t, "172.1.1.9", "172.1.1.2")
-	hi.remotes = NewRemoteList(nil, nil)
+	hi.SetRemotes(NewRemoteList(nil, nil))
 
 	assert.False(t, copyHostInfo(hi, nil).PinnedRelay.IsValid())
 
@@ -785,7 +785,7 @@ func Test_MaybePathProbe_EarlyWarning(t *testing.T) {
 	fx.peer.vpnAddrs = []netip.Addr{b}
 	fx.peer.ConnectionState = &ConnectionState{}
 	r := netip.MustParseAddrPort("10.1.1.5:4242")
-	fx.peer.remote.Store(&r)
+	fx.peer.remote.Store(&remoteVia{addr: r})
 	fx.peer.pinRelay(x)
 
 	// Local copy of the map: B is reachable through Y only; the X-B link is gone.

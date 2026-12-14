@@ -1311,25 +1311,26 @@ func hasPublicRemote(hostinfo *HostInfo) bool {
 	if hostinfo == nil {
 		return false
 	}
-	return hasPublicRemoteList(hostinfo.remotes)
+	return hasPublicRemoteList(hostinfo.GetRemotes())
 }
 
 // remotesForDirectRecovery returns the freshest RemoteList available for
-// hostinfo without mutating hostinfo.remotes. When the lighthouse cache holds a
+// hostinfo without mutating hostinfo's remotes. When the lighthouse cache holds a
 // permitted public underlay address (e.g. learned after a relayed handshake or
 // after CloseTunnel), it is preferred over any stale snapshot on hostinfo.
 func (f *Interface) remotesForDirectRecovery(hostinfo *HostInfo) *RemoteList {
 	if hostinfo == nil {
 		return nil
 	}
+	cur := hostinfo.GetRemotes()
 	if f != nil && f.lightHouse != nil && len(hostinfo.vpnAddrs) > 0 {
 		if cached := f.lightHouse.QueryCache(hostinfo.vpnAddrs); cached != nil {
-			if hasPublicRemoteList(cached) || hostinfo.remotes == nil {
+			if hasPublicRemoteList(cached) || cur == nil {
 				return cached
 			}
 		}
 	}
-	return hostinfo.remotes
+	return cur
 }
 
 // maybeRetryDirectForRelayOnly attempts to upgrade a relay-only tunnel (no

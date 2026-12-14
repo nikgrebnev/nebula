@@ -170,6 +170,10 @@ func (w *linkTestWriter) SendMessageToVpnAddr(_ header.MessageType, _ header.Mes
 	w.mu.Unlock()
 }
 
+func (w *linkTestWriter) SendMessageToRemote(t header.MessageType, st header.MessageSubType, hi *HostInfo, _ netip.AddrPort, _ uint8, p, _, _ []byte) {
+	w.SendMessageToVpnAddr(t, st, hi.vpnAddrs[0], p, nil, nil)
+}
+
 func (w *linkTestWriter) to(addr netip.Addr) []*NebulaMeta {
 	w.mu.Lock()
 	defer w.mu.Unlock()

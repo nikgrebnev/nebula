@@ -361,7 +361,10 @@ func (rm *relayManager) StartRelays(f *Interface, vpnIp netip.Addr, hh *Handshak
 // so any relay unable to reach the lighthouse simply ignores the request.
 func relaysToTry(f *Interface, vpnIp netip.Addr, hostinfo *HostInfo) []netip.Addr {
 	relays := hostinfo.GetRemotes().CopyRelays()
-	if len(relays) > 0 || f.lightHouse == nil || !f.lightHouse.IsLighthouseAddr(vpnIp) {
+	if len(relays) > 0 || f.lightHouse == nil {
+		return relays
+	}
+	if !f.lightHouse.IsLighthouseAddr(vpnIp) && !f.lightHouse.roster.keeps([]netip.Addr{vpnIp}) {
 		return relays
 	}
 	return f.lightHouse.GetRelaysForMe()

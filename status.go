@@ -125,25 +125,31 @@ func (s *statusServer) Stop() {
 // statusPeer is a compact diagnostic summary of one peer tunnel (without the
 // full certificate carried by ControlHostInfo).
 type statusPeer struct {
-	VpnAddrs      []netip.Addr `json:"vpnAddrs"`
-	Name          string       `json:"name,omitempty"`
-	Path          string       `json:"path"`
-	Remote        string       `json:"remote,omitempty"`
-	Remotes       []string     `json:"remotes,omitempty"`
-	PinnedRelay   string       `json:"pinnedRelay,omitempty"`
-	RelaysToMe    []netip.Addr `json:"relaysToMe,omitempty"`
-	ForwardingFor []netip.Addr `json:"forwardingFor,omitempty"`
-	Messages      uint64       `json:"messages"`
+	VpnAddrs        []netip.Addr `json:"vpnAddrs"`
+	Name            string       `json:"name,omitempty"`
+	Path            string       `json:"path"`
+	Remote          string       `json:"remote,omitempty"`
+	Remotes         []string     `json:"remotes,omitempty"`
+	PinnedRelay     string       `json:"pinnedRelay,omitempty"`
+	PinnedChainNext string       `json:"pinnedChainNext,omitempty"`
+	ChainsThroughMe int          `json:"chainsThroughMe,omitempty"`
+	RelaysToMe      []netip.Addr `json:"relaysToMe,omitempty"`
+	ForwardingFor   []netip.Addr `json:"forwardingFor,omitempty"`
+	Messages        uint64       `json:"messages"`
 	// RttMs and LossPct describe the current path; pointers distinguish
 	// unmeasured (omitted) from a measured 0.0.
 	RttMs   *float64         `json:"rttMs,omitempty"`
 	LossPct *float64         `json:"lossPct,omitempty"`
 	Paths   []statusPath     `json:"paths,omitempty"`
 	Bulk    *ControlBulkStat `json:"bulk,omitempty"`
+	// Uplink is the local uplink socket a direct path leaves from; absent for the default uplink or relayed peers.
+	Uplink uint32 `json:"uplink,omitempty"`
 }
 
 type statusPath struct {
 	Via     string           `json:"via"` // "direct" or relay VPN address
+	Chain   string           `json:"chain,omitempty"`
+	Uplink  uint32           `json:"uplink,omitempty"`
 	RttMs   float64          `json:"rttMs,omitempty"`
 	LossPct float64          `json:"lossPct"`
 	AgeS    int              `json:"ageS"`
@@ -151,15 +157,45 @@ type statusPath struct {
 }
 
 type statusReport struct {
-	Version      string       `json:"version"`
-	Self         string       `json:"self,omitempty"`
-	SelfName     string       `json:"selfName,omitempty"`
-	Uptime       string       `json:"uptime"`
-	AmRelay      bool         `json:"amRelay"`
-	AmLighthouse bool         `json:"amLighthouse"`
-	BulkGate     bool         `json:"bulkGate"`
-	Peers        []statusPeer `json:"peers"`
-	Counts       statusCounts `json:"counts"`
+	Version      string              `json:"version"`
+	Self         string              `json:"self,omitempty"`
+	SelfName     string              `json:"selfName,omitempty"`
+	Uptime       string              `json:"uptime"`
+	AmRelay      bool                `json:"amRelay"`
+	AmLighthouse bool                `json:"amLighthouse"`
+	BulkGate     bool                `json:"bulkGate"`
+	Peers        []statusPeer        `json:"peers"`
+	Counts       statusCounts        `json:"counts"`
+	Lighthouses  []ControlLighthouse `json:"lighthouses,omitempty"`
+	Detours      []ControlDetour     `json:"detours,omitempty"`
+	Uplinks      []statusUplink      `json:"uplinks,omitempty"`
+}
+
+// statusUplink describes one listen.uplinks socket for /status.json.
+type statusUplink struct {
+	Index    int      `json:"index"`
+	Name     string   `json:"name"`
+	Local    string   `json:"local"`
+	Mark     string   `json:"mark"`
+	Observed []string `json:"observed,omitempty"`
+}
+
+func statusUplinksOf(ups []ControlUplink) []statusUplink {
+	var out []statusUplink
+	for _, u := range ups {
+		su := statusUplink{Index: u.Index, Name: u.Name}
+		if u.Local.IsValid() {
+			su.Local = u.Local.String()
+		}
+		if u.Mark != 0 {
+			su.Mark = fmt.Sprintf("%#x", u.Mark)
+		}
+		for _, a := range u.Observed {
+			su.Observed = append(su.Observed, a.String())
+		}
+		out = append(out, su)
+	}
+	return out
 }
 
 type statusCounts struct {
@@ -168,12 +204,16 @@ type statusCounts struct {
 	Relayed         int `json:"relayed"`
 	Pinned          int `json:"pinned"`
 	RelaysThroughMe int `json:"relaysThroughMe"`
+	ChainsThroughMe int `json:"chainsThroughMe,omitempty"`
 }
 
 // describePeerPath reports the path traffic currently takes for h, matching the
 // send path's order of preference: measured relay pin, direct remote, relay.
 func describePeerPath(h ControlHostInfo) string {
 	if h.PinnedRelay.IsValid() {
+		if h.PinnedChainNext.IsValid() {
+			return "relay " + h.PinnedRelay.String() + " -> " + h.PinnedChainNext.String() + " (chain)"
+		}
 		return "relay " + h.PinnedRelay.String() + " (measured)"
 	}
 	if h.CurrentRemote.IsValid() {
@@ -188,9 +228,12 @@ func describePeerPath(h ControlHostInfo) string {
 // statusPathsOf converts per-path stats and extracts the current path's RTT and loss.
 func statusPathsOf(h ControlHostInfo) (rtt, loss *float64, paths []statusPath) {
 	for _, ps := range h.Paths {
-		sp := statusPath{Via: "direct", LossPct: ps.LossPct, AgeS: ps.AgeS, Bulk: ps.Bulk}
+		sp := statusPath{Via: "direct", Uplink: uint32(ps.Uplink), LossPct: ps.LossPct, AgeS: ps.AgeS, Bulk: ps.Bulk}
 		if ps.Via.IsValid() {
 			sp.Via = ps.Via.String()
+		}
+		if ps.Chain.IsValid() {
+			sp.Chain = ps.Chain.String()
 		}
 		if ps.HaveRtt {
 			sp.RttMs = ps.RttMs
@@ -209,6 +252,14 @@ func statusPathsOf(h ControlHostInfo) (rtt, loss *float64, paths []statusPath) {
 }
 
 func (s *statusServer) report() statusReport {
+	ups := s.ctrl.ListUplinks()
+	if globalMark := s.c.GetInt("listen.so_mark", 0); globalMark != 0 {
+		for i := range ups {
+			if ups[i].Mark == 0 {
+				ups[i].Mark = globalMark
+			}
+		}
+	}
 	rep := buildStatusReport(
 		s.ctrl.ListHostmapHosts(false),
 		s.buildVersion,
@@ -216,6 +267,9 @@ func (s *statusServer) report() statusReport {
 		s.c.GetBool("relay.am_relay", false),
 		s.c.GetBool("lighthouse.am_lighthouse", false),
 	)
+	rep.Lighthouses = s.ctrl.Lighthouses()
+	rep.Detours = s.ctrl.Detours()
+	rep.Uplinks = statusUplinksOf(ups)
 	if s.ctrl != nil && s.ctrl.f != nil {
 		if len(s.ctrl.f.myVpnAddrs) > 0 {
 			rep.Self = s.ctrl.f.myVpnAddrs[0].String()
@@ -238,12 +292,13 @@ func buildStatusReport(hosts []ControlHostInfo, version, uptime string, amRelay,
 	}
 	for _, h := range hosts {
 		p := statusPeer{
-			VpnAddrs:      h.VpnAddrs,
-			Path:          describePeerPath(h),
-			RelaysToMe:    h.CurrentRelaysToMe,
-			ForwardingFor: h.ForwardingFor,
-			Messages:      h.MessageCounter,
-			Bulk:          h.Bulk,
+			VpnAddrs:        h.VpnAddrs,
+			Path:            describePeerPath(h),
+			ChainsThroughMe: h.ChainsThroughMe,
+			RelaysToMe:      h.CurrentRelaysToMe,
+			ForwardingFor:   h.ForwardingFor,
+			Messages:        h.MessageCounter,
+			Bulk:            h.Bulk,
 		}
 		if h.Cert != nil {
 			p.Name = trimOriginName(h.Cert.Name())
@@ -260,6 +315,12 @@ func buildStatusReport(hosts []ControlHostInfo, version, uptime string, amRelay,
 		if h.PinnedRelay.IsValid() {
 			p.PinnedRelay = h.PinnedRelay.String()
 		}
+		if h.PinnedChainNext.IsValid() {
+			p.PinnedChainNext = h.PinnedChainNext.String()
+		}
+		if p.Path == "direct" {
+			p.Uplink = uint32(h.CurrentUplink)
+		}
 		p.RttMs, p.LossPct, p.Paths = statusPathsOf(h)
 		rep.Peers = append(rep.Peers, p)
 		rep.Counts.Peers++
@@ -272,6 +333,7 @@ func buildStatusReport(hosts []ControlHostInfo, version, uptime string, amRelay,
 			rep.Counts.Relayed++
 		}
 		rep.Counts.RelaysThroughMe += len(h.ForwardingFor)
+		rep.Counts.ChainsThroughMe += h.ChainsThroughMe
 	}
 	return rep
 }
@@ -346,7 +408,7 @@ pinned {{.Counts.Pinned}} &middot; relaying for {{.Counts.RelaysThroughMe}}</p>
 <table><tr><th>peer<th>path<th>rtt ms<th>loss %<th>remote<th>relays to me<th>relaying through me<th>messages</tr>
 {{range .Peers}}<tr>
 <td>{{range .VpnAddrs}}{{.}} {{end}}
-<td class="{{if eq .Path "direct"}}d{{else}}r{{end}}">{{.Path}}
+<td class="{{if eq .Path "direct"}}d{{else}}r{{end}}">{{.Path}}{{if and (eq .Path "direct") .Uplink}} / uplink {{.Uplink}}{{end}}
 <td class="n">{{if .RttMs}}{{printf "%.1f" (deref .RttMs)}}{{end}}
 <td class="n">{{if .LossPct}}{{printf "%.1f" (deref .LossPct)}}{{end}}
 <td>{{.Remote}}
@@ -354,7 +416,17 @@ pinned {{.Counts.Pinned}} &middot; relaying for {{.Counts.RelaysThroughMe}}</p>
 <td>{{range .ForwardingFor}}{{.}} {{end}}
 <td class="n">{{.Messages}}
 </tr>{{end}}</table>
-`))
+{{if .Lighthouses}}<h2>lighthouses</h2>
+<table><tr><th>vpn<th>source<th>state<th>addrs<th>from<th>last seen</tr>
+{{range .Lighthouses}}<tr>
+<td>{{.VpnAddr}}
+<td>{{.Source}}
+<td>{{.State}}
+<td>{{range .Addrs}}{{.}} {{end}}
+<td>{{range .From}}{{.}} {{end}}
+<td class="n">{{if lt .LastSeenS 0}}never{{else}}{{.LastSeenS}} s{{end}}
+</tr>{{end}}</table>
+{{end}}`))
 
 func (s *statusServer) serveHTML(w http.ResponseWriter, r *http.Request) {
 	if err := writeStatusHTML(w, s.report()); err != nil {

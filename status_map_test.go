@@ -172,7 +172,7 @@ func Test_BuildLinkEntriesGated_BulkStateAndGate(t *testing.T) {
 		legs:    []probeLeg{{rtt: 5 * time.Millisecond, got: true}},
 	})
 	r := netip.MustParseAddrPort("10.0.0.20:4242")
-	hi.remote.Store(&r)
+	hi.remote.Store(&remoteVia{addr: r})
 
 	ungated := buildLinkEntriesGated([]*HostInfo{hi}, now, time.Minute, false)
 	require.Len(t, ungated, 1)

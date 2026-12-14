@@ -689,6 +689,9 @@ func (f *Interface) sendNoMetricsVia(t header.MessageType, st header.MessageSubT
 // writeOutgoing writes one encrypted packet to rv through its uplink socket.
 func (f *Interface) writeOutgoing(hostinfo *HostInfo, q int, rv remoteVia, out []byte) {
 	if err := f.writerFor(q, rv.uplink).WriteTo(out, rv.addr); err != nil {
+		if f.metricTxDropped != nil {
+			f.metricTxDropped.Inc(1)
+		}
 		if l, ok := logging.RateLimited(f.l, f.udpTxErrLimiter); ok {
 			hostinfo.logger(l).Error("Failed to write outgoing packet",
 				"error", err,

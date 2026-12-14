@@ -36,7 +36,7 @@ func newR2Env(t *testing.T, r1, b, a, self string) *r2Env {
 		e.hm.Hosts[hi.vpnAddrs[0]] = hi
 		e.hm.Indexes[hi.localIndexId] = hi
 		ap := netip.MustParseAddrPort("192.0.2." + string(rune('1'+i)) + ":4242")
-		hi.remote.Store(&ap)
+		hi.remote.Store(&remoteVia{addr: ap})
 	}
 	table := new(bart.Lite)
 	table.Insert(netip.PrefixFrom(e.self, e.self.BitLen()))
@@ -168,7 +168,7 @@ func TestHandleChainHopNoTunnelToTarget(t *testing.T) {
 	})
 	t.Run("no direct remote", func(t *testing.T) {
 		e := defaultR2Env(t)
-		e.b.remote.Store(&netip.AddrPort{})
+		e.b.remote.Store(&remoteVia{})
 		e.request(cert.Version2, 5001, 1, nil)
 		e.untouched(t)
 		assert.Empty(t, e.handshakes)
@@ -311,7 +311,7 @@ func TestHandleChainHopSharedR2Collision(t *testing.T) {
 		r3 := newChainTestHost("10.0.0.4")
 		r3.localIndexId = 203
 		r3Remote := netip.MustParseAddrPort("192.0.2.4:4242")
-		r3.remote.Store(&r3Remote)
+		r3.remote.Store(&remoteVia{addr: r3Remote})
 		e.hm.Hosts[r3.vpnAddrs[0]] = r3
 		e.hm.Indexes[r3.localIndexId] = r3
 		peers := map[netip.Addr]struct{}{e.r1.vpnAddrs[0]: {}, r3.vpnAddrs[0]: {}}

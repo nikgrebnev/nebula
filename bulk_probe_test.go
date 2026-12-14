@@ -139,8 +139,8 @@ func Test_BulkGate_JudgePathProbe(t *testing.T) {
 	newPeer := func() *HostInfo {
 		hi := &HostInfo{
 			vpnAddrs: []netip.Addr{peer},
-			remotes:  NewRemoteList([]netip.Addr{peer}, nil),
 		}
+		hi.SetRemotes(NewRemoteList([]netip.Addr{peer}, nil))
 		hi.SetRemote(netip.MustParseAddrPort("198.51.100.4:4242"))
 		return hi
 	}

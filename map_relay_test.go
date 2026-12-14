@@ -75,7 +75,7 @@ func Test_StartRelaysMap(t *testing.T) {
 		rm.useMap.Store(useMap)
 
 		hostinfo := &HostInfo{vpnAddrs: []netip.Addr{target}}
-		hostinfo.remotes = NewRemoteList([]netip.Addr{target}, nil)
+		hostinfo.SetRemotes(NewRemoteList([]netip.Addr{target}, nil))
 		hh := &HandshakeHostInfo{hostinfo: hostinfo}
 		var got []int64
 		for hh.counter = 1; hh.counter <= 5; hh.counter++ {

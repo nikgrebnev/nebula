@@ -11,6 +11,8 @@ import (
 type mapEntry struct {
 	Peer    string  `json:"peer"`
 	Via     string  `json:"via"` // "direct" or the relay address
+	Chain   string  `json:"chain,omitempty"`
+	Uplink  uint32  `json:"uplink,omitempty"`
 	RttMs   float64 `json:"rttMs"`
 	LossPct float64 `json:"lossPct"`
 	AgeS    int     `json:"ageS"` // reporting node's age plus time held locally
@@ -33,6 +35,7 @@ type mapRow struct {
 type mapDetour struct {
 	Target string  `json:"target"`
 	Relay  string  `json:"relay"`
+	Chain  string  `json:"chain,omitempty"`
 	CostMs float64 `json:"costMs"`
 }
 
@@ -73,6 +76,7 @@ func buildMapEntry(e linkEntryView, now time.Time) mapEntry {
 	out := mapEntry{
 		Peer:    e.Peer.String(),
 		Via:     "direct",
+		Uplink:  e.Uplink,
 		RttMs:   roundTenth(float64(e.RttUs) / 1000),
 		LossPct: roundTenth(float64(e.LossPermille) / 10),
 		AgeS:    int(e.AgeS) + int(max(now.Sub(e.At), 0)/time.Second),
@@ -82,17 +86,24 @@ func buildMapEntry(e linkEntryView, now time.Time) mapEntry {
 	if e.Via.IsValid() {
 		out.Via = e.Via.String()
 	}
+	if e.ChainNext.IsValid() {
+		out.Chain = e.ChainNext.String()
+	}
 	return out
 }
 
 func mapDetours(ds []ControlDetour) []mapDetour {
 	out := make([]mapDetour, 0, len(ds))
 	for _, d := range ds {
-		out = append(out, mapDetour{
+		md := mapDetour{
 			Target: d.Target.String(),
 			Relay:  d.Relay.String(),
 			CostMs: roundTenth(float64(d.CostUs) / 1000),
-		})
+		}
+		if d.Chain.IsValid() {
+			md.Chain = d.Chain.String()
+		}
+		out = append(out, md)
 	}
 	return out
 }

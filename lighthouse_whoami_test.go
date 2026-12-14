@@ -83,8 +83,8 @@ func (w *whoamiWriter) SendMessageToRemote(_ header.MessageType, _ header.Messag
 func whoamiHost(vpnAddr netip.Addr, remote string) *HostInfo {
 	hi := &HostInfo{
 		vpnAddrs: []netip.Addr{vpnAddr},
-		remotes:  NewRemoteList([]netip.Addr{vpnAddr}, nil),
 	}
+	hi.SetRemotes(NewRemoteList([]netip.Addr{vpnAddr}, nil))
 	if remote != "" {
 		hi.SetRemote(netip.MustParseAddrPort(remote))
 	}

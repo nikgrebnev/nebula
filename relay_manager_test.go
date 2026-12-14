@@ -191,7 +191,6 @@ func TestTerminalAndForwardingCoexistSamePeer(t *testing.T) {
 		h := &HostInfo{
 			vpnAddrs:     []netip.Addr{addr},
 			localIndexId: localIdx,
-			remotes:      NewRemoteList([]netip.Addr{addr}, nil),
 			ConnectionState: &ConnectionState{
 				eKey:   relayBatchKey(noise.CipherChaChaPoly, keyID),
 				dKey:   relayBatchKey(noise.CipherChaChaPoly, keyID),
@@ -202,6 +201,7 @@ func TestTerminalAndForwardingCoexistSamePeer(t *testing.T) {
 				relayForByIdx:  map[uint32]*Relay{},
 			},
 		}
+		h.SetRemotes(NewRemoteList([]netip.Addr{addr}, nil))
 		h.SetRemote(netip.MustParseAddrPort(remote))
 		hm.Hosts[addr] = h
 		hm.Indexes[localIdx] = h

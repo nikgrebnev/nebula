@@ -132,8 +132,8 @@ func TestHostInfo_RemoteVia(t *testing.T) {
 			hm.preferredRanges.Store(&ranges)
 			hi := &HostInfo{
 				vpnAddrs: []netip.Addr{vpn},
-				remotes:  NewRemoteList([]netip.Addr{vpn}, nil),
 			}
+			hi.SetRemotes(NewRemoteList([]netip.Addr{vpn}, nil))
 			if tt.start != nil {
 				start := *tt.start
 				hi.remote.Store(&start)
@@ -177,8 +177,10 @@ func TestSendOutboundBroadcastAllUplinks(t *testing.T) {
 			hm.SetUplinkConns([]udp.Conn{c0, c1})
 
 			msg := header.Encode(make([]byte, header.Len+4), header.Version, header.Handshake, header.HandshakeIXPSK0, 0, 1)
+			hi := &HostInfo{}
+			hi.SetRemotes(remotesOf(t, tt.remotes...))
 			hh := &HandshakeHostInfo{
-				hostinfo: &HostInfo{remotes: remotesOf(t, tt.remotes...)},
+				hostinfo: hi,
 				outbound: &outboundMessage{msg: msg},
 			}
 
@@ -217,7 +219,8 @@ func TestHandleHostRoaming_Uplinks(t *testing.T) {
 			lh.remoteAllowList.Store(&RemoteAllowList{})
 			f := &Interface{l: test.NewLogger(), lightHouse: lh}
 			vpnAddrs := []netip.Addr{netip.MustParseAddr("10.128.0.2")}
-			hi := &HostInfo{vpnAddrs: vpnAddrs, remotes: NewRemoteList(vpnAddrs, nil)}
+			hi := &HostInfo{vpnAddrs: vpnAddrs}
+			hi.SetRemotes(NewRemoteList(vpnAddrs, nil))
 			hi.SetRemoteVia(oldAddr, 0)
 
 			f.handleHostRoaming(hi, tt.via)
@@ -252,7 +255,8 @@ func TestRoamUnlessSkipped_whoami(t *testing.T) {
 			lh.remoteAllowList.Store(&RemoteAllowList{})
 			f := &Interface{l: test.NewLogger(), lightHouse: lh}
 			vpnAddrs := []netip.Addr{netip.MustParseAddr("10.128.0.2")}
-			hi := &HostInfo{vpnAddrs: vpnAddrs, remotes: NewRemoteList(vpnAddrs, nil)}
+			hi := &HostInfo{vpnAddrs: vpnAddrs}
+			hi.SetRemotes(NewRemoteList(vpnAddrs, nil))
 			hi.SetRemoteVia(oldAddr, 0)
 
 			f.roamUnlessSkipped(hi, ViaSender{UdpAddr: newAddr, Uplink: 1}, &header.H{Type: header.LightHouse}, tt.p)
@@ -322,7 +326,8 @@ func TestAnswerTestRequestUplink(t *testing.T) {
 				uplinks: []UplinkConn{{Conn: conns[0]}, {Conn: conns[1]}}}
 			f.connectionManager = &connectionManager{intf: f}
 			vpnAddrs := []netip.Addr{netip.MustParseAddr("10.128.0.2")}
-			hi := &HostInfo{vpnAddrs: vpnAddrs, remotes: NewRemoteList(vpnAddrs, nil), ConnectionState: ci}
+			hi := &HostInfo{vpnAddrs: vpnAddrs, ConnectionState: ci}
+			hi.SetRemotes(NewRemoteList(vpnAddrs, nil))
 			hi.SetRemoteVia(tunnel, 0)
 			hi.markOut(0)
 
@@ -380,9 +385,9 @@ func TestReadOutsideWhoamiReplyOffActiveUplinkDoesNotMarkIn(t *testing.T) {
 			hi := &HostInfo{
 				localIndexId:    77,
 				vpnAddrs:        []netip.Addr{whoLH1},
-				remotes:         NewRemoteList([]netip.Addr{whoLH1}, nil),
 				ConnectionState: ciResp,
 			}
+			hi.SetRemotes(NewRemoteList([]netip.Addr{whoLH1}, nil))
 			hi.SetRemoteVia(tunnelAddr, 0)
 			hm.Indexes[hi.localIndexId] = hi
 			hm.Hosts[whoLH1] = hi
@@ -430,7 +435,8 @@ func TestSendToPreservesCurrentUplink(t *testing.T) {
 	cur := netip.MustParseAddrPort("203.0.113.1:4242")
 	preferred := netip.MustParseAddrPort("192.168.1.5:4242")
 	vpn := []netip.Addr{netip.MustParseAddr("10.128.0.2")}
-	hi := &HostInfo{vpnAddrs: vpn, remotes: NewRemoteList(vpn, nil), ConnectionState: ci}
+	hi := &HostInfo{vpnAddrs: vpn, ConnectionState: ci}
+	hi.SetRemotes(NewRemoteList(vpn, nil))
 	hi.SetRemoteVia(cur, 1)
 
 	f.sendTo(header.Test, header.TestRequest, hi.ConnectionState, hi, preferred, []byte{}, make([]byte, 12), make([]byte, mtu))
@@ -468,8 +474,8 @@ func TestPunchyFromAllUplinks(t *testing.T) {
 
 			hi := &HostInfo{
 				vpnAddrs: []netip.Addr{netip.MustParseAddr("10.128.0.2")},
-				remotes:  remotesOf(t, a),
 			}
+			hi.SetRemotes(remotesOf(t, a))
 			hi.SetRemoteVia(a, 0)
 			tt.send(p, hi)
 

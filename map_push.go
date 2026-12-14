@@ -185,6 +185,7 @@ func mapPushEntries(r linkRowView, now time.Time) []*LinkEntry {
 			RttUs:        e.RttUs,
 			LossPermille: e.LossPermille,
 			AgeS:         uint32(min(int64(e.AgeS)+held, math.MaxUint32)),
+			Uplink:       e.Uplink,
 			Active:       e.Active,
 			BulkState:    e.BulkState,
 		})

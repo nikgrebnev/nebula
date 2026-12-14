@@ -37,7 +37,7 @@ func Test_HasPublicRemote(t *testing.T) {
 	rl.unlockedSetV4(owner, peer, []*V4AddrPort{
 		newIp4AndPortFromString("192.168.1.5:4242"),
 	}, allowAll)
-	hi.remotes = rl
+	hi.SetRemotes(rl)
 	assert.False(t, hasPublicRemote(hi), "private LAN remote must not count as public")
 
 	// Adding a public underlay address enables direct recovery.
@@ -67,7 +67,8 @@ func Test_CarryPathPreference_RelayDirectState(t *testing.T) {
 
 	// Recovered direct: backoff state resets and relay-only pin is cleared so
 	// the freshly established direct path is used immediately.
-	recovered := &HostInfo{vpnAddrs: []netip.Addr{peer}, remotes: NewRemoteList([]netip.Addr{peer}, nil)}
+	recovered := &HostInfo{vpnAddrs: []netip.Addr{peer}}
+	recovered.SetRemotes(NewRemoteList([]netip.Addr{peer}, nil))
 	recovered.SetRemote(netip.MustParseAddrPort("198.51.100.43:4242"))
 	carryPathPreference(prev, recovered)
 	assert.Equal(t, uint8(0), recovered.relayDirectTries)
@@ -76,10 +77,12 @@ func Test_CarryPathPreference_RelayDirectState(t *testing.T) {
 
 	// When prev already had a direct remote and explicitly pinned a relay,
 	// carrying to a new direct tunnel preserves the measured relay pin.
-	prevWithDirect := &HostInfo{vpnAddrs: []netip.Addr{peer}, remotes: NewRemoteList([]netip.Addr{peer}, nil)}
+	prevWithDirect := &HostInfo{vpnAddrs: []netip.Addr{peer}}
+	prevWithDirect.SetRemotes(NewRemoteList([]netip.Addr{peer}, nil))
 	prevWithDirect.SetRemote(netip.MustParseAddrPort("198.51.100.43:4242"))
 	prevWithDirect.pinRelay(relay)
-	nextWithDirect := &HostInfo{vpnAddrs: []netip.Addr{peer}, remotes: NewRemoteList([]netip.Addr{peer}, nil)}
+	nextWithDirect := &HostInfo{vpnAddrs: []netip.Addr{peer}}
+	nextWithDirect.SetRemotes(NewRemoteList([]netip.Addr{peer}, nil))
 	nextWithDirect.SetRemote(netip.MustParseAddrPort("198.51.100.43:4242"))
 	carryPathPreference(prevWithDirect, nextWithDirect)
 	assert.Equal(t, relay, nextWithDirect.PinnedRelay())
@@ -127,7 +130,7 @@ func Test_MaybeRetryDirectForRelayOnly(t *testing.T) {
 				newIp4AndPortFromString("192.168.1.5:4242"),
 			}, allowAll)
 		}
-		hi.remotes = rl
+		hi.SetRemotes(rl)
 		if hasDirect {
 			hi.SetRemote(netip.MustParseAddrPort("198.51.100.43:4242"))
 		}

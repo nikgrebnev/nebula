@@ -218,13 +218,14 @@ func TestNoPathDropped(t *testing.T) {
 
 	t.Run("sendInsideMessage", func(t *testing.T) {
 		f, hostinfo := newNoPathPeer(t)
-		sb := batch.NewSendBatch(udp.NoopConn{}, batch.SendBatchCap, batch.SendBatchCap*(udp.MTU+32))
+		f.writers = []udp.Conn{udp.NoopConn{}}
+		sb := f.newSendBatches(0, batch.SendBatchCap*(udp.MTU+32))
 		pkt := buildIPv4(netip.MustParseAddr("10.0.0.2"), netip.MustParseAddr("10.0.0.1"), udpDatagram)
 
 		f.sendInsideMessage(hostinfo, tio.Packet{Bytes: pkt}, make([]byte, 12), sb)
 
 		assert.Equal(t, int64(1), f.metricNoPathDropped.Count())
-		assert.Zero(t, sb.Len(), "a packet with no path must not be queued for the wire")
+		assert.Zero(t, sb.pick(0).Len(), "a packet with no path must not be queued for the wire")
 	})
 
 	t.Run("sendNoMetrics", func(t *testing.T) {
@@ -291,7 +292,7 @@ func TestWriteFailuresDropped(t *testing.T) {
 
 	t.Run("SendVia", func(t *testing.T) {
 		f, via, conn := newRefusingInterface(t)
-		via.remote.Store(&remote)
+		via.remote.Store(&remoteVia{addr: remote})
 
 		f.SendVia(via, &Relay{}, []byte("payload"), make([]byte, 12), make([]byte, mtu), false, 0)
 
@@ -311,7 +312,7 @@ func TestWriteFailuresDropped(t *testing.T) {
 
 	t.Run("sendNoMetrics to hostinfo remote", func(t *testing.T) {
 		f, hostinfo, conn := newRefusingInterface(t)
-		hostinfo.remote.Store(&remote)
+		hostinfo.remote.Store(&remoteVia{addr: remote})
 
 		f.sendNoMetrics(header.Message, 0, hostinfo.ConnectionState, hostinfo, netip.AddrPort{},
 			[]byte("payload"), make([]byte, 12), make([]byte, mtu), 0)
@@ -323,7 +324,7 @@ func TestWriteFailuresDropped(t *testing.T) {
 	t.Run("sendRecvError", func(t *testing.T) {
 		f, _, conn := newRefusingInterface(t)
 
-		f.sendRecvError(remote, 42)
+		f.sendRecvError(ViaSender{UdpAddr: remote}, 42)
 
 		assert.Equal(t, 1, conn.writes)
 		assert.Equal(t, int64(1), f.metricTxDropped.Count())

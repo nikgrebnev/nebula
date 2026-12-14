@@ -114,6 +114,7 @@ type BulkTestPeerResult struct {
 	Peer           string           `json:"peer"`
 	ActivePath     string           `json:"activePath"`
 	Via            string           `json:"via"`
+	Chain          string           `json:"chain,omitempty"`
 	Hops           int              `json:"hops"`
 	State          string           `json:"state"` // "ok", "cut", "fail", "no_tunnel"
 	SentBytes      uint32           `json:"sentBytes"`
@@ -464,15 +465,16 @@ func (cm *connectionManager) runBulkProbeLeg(ctx context.Context, hostinfo *Host
 		return bulkResult{}, false
 	}
 
-	var remote netip.AddrPort
+	var remote remoteVia
 	var via netip.Addr
 	if key.relay.IsValid() {
 		via = key.relay
 	} else {
-		remote = hostinfo.GetRemote()
-		if !remote.IsValid() {
+		addr := hostinfo.GetRemote()
+		if !addr.IsValid() {
 			return hostinfo.finishBulkProbe(round, time.Now())
 		}
+		remote = remoteVia{addr: addr, uplink: key.uplink}
 	}
 
 	nb := make([]byte, 12)
@@ -515,6 +517,9 @@ sendLoop:
 			"maxContigBytes", res.MaxContigBytes,
 			"bulkGate", cm.bulkProbeGate.Load(),
 		)
+		if cm.bulkProbeGate.Load() && cm.linkReporter != nil {
+			cm.linkReporter.Nudge()
+		}
 	}
 	return res, ok
 }
@@ -522,6 +527,9 @@ sendLoop:
 func bulkKeyLabel(k pathKey) string {
 	if !k.relay.IsValid() {
 		return "direct"
+	}
+	if k.chainNext.IsValid() {
+		return k.relay.String() + "->" + k.chainNext.String()
 	}
 	return k.relay.String()
 }
@@ -732,6 +740,10 @@ func (c *Control) RunBulkTest(ctx context.Context) (BulkTestReport, time.Duratio
 		if key.relay.IsValid() {
 			pr.Via = key.relay.String()
 			pr.Hops = 2
+			if key.chainNext.IsValid() {
+				pr.Chain = key.chainNext.String()
+				pr.Hops = 3
+			}
 		}
 		if ran {
 			pr.State = res.State
@@ -749,7 +761,8 @@ func (c *Control) RunBulkTest(ctx context.Context) (BulkTestReport, time.Duratio
 		// If currently routed via relay and a direct remote is known, also probe
 		// the direct leg so operators can see whether direct is bulk-capped.
 		if key.relay.IsValid() && hi.GetRemote().IsValid() && ctx.Err() == nil {
-			if dres, dok := cm.runBulkProbeLeg(ctx, hi, pathKey{}); dok {
+			_, up := hi.GetRemoteVia()
+			if dres, dok := cm.runBulkProbeLeg(ctx, hi, pathKey{uplink: up}); dok {
 				pr.DirectBulk = controlBulkStatOf(dres, time.Now())
 			}
 		}
