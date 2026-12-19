@@ -627,3 +627,255 @@ func Test_ApplyPathChoice_MoveToUplinkNotifiesPeer(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, out, "payload must be 0 bytes so skipRoam lets the peer roam")
 }
+
+func TestUplink_PathProbeReplyNonActiveDoesNotMarkIn(t *testing.T) {
+	tunnelAddr := netip.MustParseAddrPort("203.0.113.1:4242")
+	peerVPN := netip.MustParseAddr("10.128.0.2")
+	relay1VPN := netip.MustParseAddr("10.128.0.10")
+	relay2VPN := netip.MustParseAddr("10.128.0.11")
+	relay1HI := &HostInfo{vpnAddrs: []netip.Addr{relay1VPN}}
+	relay2HI := &HostInfo{vpnAddrs: []netip.Addr{relay2VPN}}
+
+	tests := []struct {
+		name        string
+		activeUp    uint8
+		pinned      netip.Addr
+		via         ViaSender
+		payload     []byte
+		wantIn      bool
+		wantLegGot  bool
+		probeLegIdx int
+	}{
+		{
+			name:        "direct active u1 ignores probe reply on u0",
+			activeUp:    1,
+			via:         ViaSender{UdpAddr: tunnelAddr, Uplink: 0},
+			payload:     pathProbePayload(7, 0),
+			wantIn:      false,
+			wantLegGot:  true,
+			probeLegIdx: 0,
+		},
+		{
+			name:        "direct active u1 counts probe reply on u1",
+			activeUp:    1,
+			via:         ViaSender{UdpAddr: tunnelAddr, Uplink: 1},
+			payload:     pathProbePayload(7, 1),
+			wantIn:      true,
+			wantLegGot:  true,
+			probeLegIdx: 1,
+		},
+		{
+			name:        "direct active u1 ignores relayed probe reply",
+			activeUp:    1,
+			via:         ViaSender{UdpAddr: tunnelAddr, IsRelayed: true, relayHI: relay1HI},
+			payload:     pathProbePayload(7, 2),
+			wantIn:      false,
+			wantLegGot:  true,
+			probeLegIdx: 2,
+		},
+		{
+			name:        "pinned relay r1 ignores direct probe reply",
+			activeUp:    0,
+			pinned:      relay1VPN,
+			via:         ViaSender{UdpAddr: tunnelAddr, Uplink: 0},
+			payload:     pathProbePayload(7, 0),
+			wantIn:      false,
+			wantLegGot:  true,
+			probeLegIdx: 0,
+		},
+		{
+			name:        "pinned relay r1 ignores probe reply from other relay r2",
+			activeUp:    0,
+			pinned:      relay1VPN,
+			via:         ViaSender{UdpAddr: tunnelAddr, IsRelayed: true, relayHI: relay2HI},
+			payload:     pathProbePayload(7, 2),
+			wantIn:      false,
+			wantLegGot:  true,
+			probeLegIdx: 2,
+		},
+		{
+			name:        "pinned relay r1 counts probe reply from pinned relay r1",
+			activeUp:    0,
+			pinned:      relay1VPN,
+			via:         ViaSender{UdpAddr: tunnelAddr, IsRelayed: true, relayHI: relay1HI},
+			payload:     pathProbePayload(7, 2),
+			wantIn:      true,
+			wantLegGot:  true,
+			probeLegIdx: 2,
+		},
+		{
+			name:     "empty keepalive TestReply still counts as inbound traffic",
+			activeUp: 1,
+			via:      ViaSender{UdpAddr: tunnelAddr, Uplink: 0},
+			payload:  []byte{},
+			wantIn:   true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			l := test.NewLogger()
+			initR, respR := runTestHandshake(t)
+			ciInit, err := newConnectionStateFromResult(initR)
+			require.NoError(t, err)
+			ciResp, err := newConnectionStateFromResult(respR)
+			require.NoError(t, err)
+
+			hm := newHostMap(l)
+			lh := newTestLighthouse()
+			lh.remoteAllowList.Store(&RemoteAllowList{})
+			f := &Interface{
+				l:                  l,
+				hostMap:            hm,
+				lightHouse:         lh,
+				myVpnNetworksTable: new(bart.Lite),
+				messageMetrics:     newMessageMetricsOnlyRecvError(),
+			}
+			f.connectionManager = &connectionManager{intf: f, hostMap: hm}
+
+			hi := &HostInfo{
+				localIndexId:    88,
+				vpnAddrs:        []netip.Addr{peerVPN},
+				ConnectionState: ciResp,
+			}
+			hi.SetRemotes(NewRemoteList([]netip.Addr{peerVPN}, nil))
+			hi.SetRemoteVia(tunnelAddr, tc.activeUp)
+			if tc.pinned.IsValid() {
+				hi.pinRelay(tc.pinned)
+			}
+			hi.startPathProbe(7, time.Now().Add(-5*time.Millisecond), []netip.Addr{relay1VPN}, 2)
+			hm.Indexes[hi.localIndexId] = hi
+			hm.Hosts[peerVPN] = hi
+
+			c, ok := ciInit.NextMessageCounter()
+			require.True(t, ok)
+			pkt := header.Encode(make([]byte, 0, mtu), header.Version, header.Test, header.TestReply, hi.localIndexId, c)
+			pkt, err = ciInit.eKey.EncryptDanger(pkt, pkt, tc.payload, c, make([]byte, 12))
+			require.NoError(t, err)
+
+			rxc := &rxContext{
+				h:            &header.H{},
+				nb:           make([]byte, 12),
+				scratch:      make([]byte, mtu),
+				hostmapCache: map[uint32]*HostInfo{},
+			}
+			f.readOutsidePackets(tc.via, pkt, rxc)
+
+			assert.Equal(t, tc.wantIn, hi.state.Load()&stateIn != 0)
+			if tc.wantLegGot {
+				hi.probeMu.Lock()
+				got := hi.probe.legs[tc.probeLegIdx].got
+				hi.probeMu.Unlock()
+				assert.True(t, got, "probe reply RTT must still be recorded even when stateIn is skipped")
+			}
+		})
+	}
+}
+
+func TestEmergencyProbeWakeup_FailoverAndDeletionDeadline(t *testing.T) {
+	newEnv := func(t *testing.T) (*connectionManager, *HostInfo, *writeRecConn, *writeRecConn) {
+		t.Helper()
+		l := test.NewLogger()
+		initR, _ := runTestHandshake(t)
+		ci, err := newConnectionStateFromResult(initR)
+		require.NoError(t, err)
+		ci.myCert = &dummyCert{}
+		ci.peerCert = nil
+
+		c0, c1 := &writeRecConn{}, &writeRecConn{}
+		hm := newHostMap(l)
+		lh := newTestLighthouse()
+		var noRelays []netip.Addr
+		lh.relaysForMe.Store(&noRelays)
+		cs := &CertState{v1Cert: &dummyCert{}}
+		f := &Interface{
+			l:                l,
+			hostMap:          hm,
+			lightHouse:       lh,
+			outside:          c0,
+			writers:          []udp.Conn{c0},
+			uplinks:          []UplinkConn{{Conn: c0}, {Conn: c1}},
+			pki:              &PKI{},
+			handshakeManager: NewHandshakeManager(l, hm, lh, &udp.NoopConn{}, defaultHandshakeConfig),
+		}
+		f.pki.cs.Store(cs)
+
+		conf := config.NewC(l)
+		conf.Settings["timers"] = map[string]any{
+			"connection_alive_interval": 5,
+			"pending_deletion_interval": 10,
+			"path_probe_interval":       "2m",
+		}
+		cm, err := newConnectionManagerFromConfig(l, conf, hm, NewPunchyFromConfig(l, conf, c0))
+		require.NoError(t, err)
+		cm.intf = f
+		f.connectionManager = cm
+
+		peer := netip.MustParseAddr("172.1.1.9")
+		hi := &HostInfo{
+			localIndexId:    55,
+			vpnAddrs:        []netip.Addr{peer},
+			ConnectionState: ci,
+		}
+		hi.SetRemotes(NewRemoteList([]netip.Addr{peer}, nil))
+		hi.SetRemoteVia(netip.MustParseAddrPort("203.0.113.9:4242"), 1)
+		hi.lastProbeAt = time.Unix(1000, 0)
+		hm.unlockedAddHostInfo(hi, f)
+		return cm, hi, c0, c1
+	}
+
+	t.Run("switches to surviving uplink at pathProbeWait wakeup without deleting early", func(t *testing.T) {
+		cm, hi, _, _ := newEnv(t)
+		t0 := time.Unix(1010, 0)
+		nb, out := make([]byte, 12), make([]byte, mtu)
+
+		// Active uplink 1 goes silent while outbound traffic continues.
+		cm.Out(hi)
+		cm.doTrafficCheck(hi.localIndexId, []byte{}, nb, out, t0)
+		require.True(t, hi.isPendingDeletion())
+		require.Equal(t, t0.Add(10*time.Second), hi.deleteAfter)
+		require.NotNil(t, hi.probe, "emergency probe must start")
+		round := hi.probe.round
+
+		// Surviving uplink 0 answers the emergency probe (does NOT mark stateIn).
+		hi.notePathProbeReply(pathProbePayload(round, 0), t0.Add(3*time.Millisecond))
+		assert.Zero(t, hi.state.Load()&stateIn)
+
+		// Early wakeup after pathProbeWait (3.25s) judges the emergency probe and switches to u0.
+		cm.doTrafficCheck(hi.localIndexId, []byte{}, nb, out, t0.Add(emergencyProbeWakeup))
+		assert.Contains(t, cm.hostMap.Indexes, hi.localIndexId, "tunnel must not be deleted at +3.25s")
+		_, up := hi.GetRemoteVia()
+		assert.Equal(t, uint8(0), up, "must switch to surviving uplink 0 at +3.25s")
+
+		// Reply over new uplink 0 clears pendingDeletion before deadline.
+		cm.In(hi)
+		cm.doTrafficCheck(hi.localIndexId, []byte{}, nb, out, t0.Add(10*time.Second))
+		assert.False(t, hi.isPendingDeletion())
+		assert.True(t, hi.deleteAfter.IsZero())
+		assert.Contains(t, cm.hostMap.Indexes, hi.localIndexId)
+	})
+
+	t.Run("all paths dead keeps tunnel alive at +3.25s and deletes after full 10s", func(t *testing.T) {
+		cm, hi, _, _ := newEnv(t)
+		t0 := time.Unix(1010, 0)
+		nb, out := make([]byte, 12), make([]byte, mtu)
+
+		cm.Out(hi)
+		cm.doTrafficCheck(hi.localIndexId, []byte{}, nb, out, t0)
+		require.True(t, hi.isPendingDeletion())
+		require.NotNil(t, hi.probe)
+
+		// No path replies. At +3.25s the emergency probe is judged, but tunnel MUST survive.
+		cm.doTrafficCheck(hi.localIndexId, []byte{}, nb, out, t0.Add(emergencyProbeWakeup))
+		assert.Contains(t, cm.hostMap.Indexes, hi.localIndexId, "must not delete at +3.25s")
+		assert.True(t, hi.isPendingDeletion())
+
+		// Still before 10s deadline: must NOT delete.
+		cm.doTrafficCheck(hi.localIndexId, []byte{}, nb, out, t0.Add(9*time.Second))
+		assert.Contains(t, cm.hostMap.Indexes, hi.localIndexId, "must not delete before pendingDeletionInterval")
+
+		// At full pendingDeletionInterval (10s): tunnel IS deleted.
+		cm.doTrafficCheck(hi.localIndexId, []byte{}, nb, out, t0.Add(10*time.Second))
+		assert.NotContains(t, cm.hostMap.Indexes, hi.localIndexId, "must delete after full pendingDeletionInterval")
+	})
+}

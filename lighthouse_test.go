@@ -1138,15 +1138,50 @@ func TestLighthouse_configTestSkipsAdvertiseAddrLookup(t *testing.T) {
 	c := config.NewC(l)
 
 	c.Settings["lighthouse"] = map[string]any{"advertise_addrs": []any{"nebula-test.invalid:4242", "1.2.3.4:4242"}}
-	lh, err := newLightHouseFromConfig(t.Context(), l, c, cs, nil, nil, true)
+	lh, err := newLightHouseFromConfig(t.Context(), l, c, cs, nil, nil, nil, true)
 	require.NoError(t, err)
 	assert.Equal(t, []netip.AddrPort{netip.MustParseAddrPort("1.2.3.4:4242")}, lh.GetAdvertiseAddrs())
 
 	c.Settings["lighthouse"] = map[string]any{"advertise_addrs": []any{"nebula-test.invalid:port"}}
-	_, err = newLightHouseFromConfig(t.Context(), l, c, cs, nil, nil, true)
+	_, err = newLightHouseFromConfig(t.Context(), l, c, cs, nil, nil, nil, true)
 	require.ErrorContains(t, err, "Unable to parse port")
 
 	c.Settings["lighthouse"] = map[string]any{"advertise_addrs": []any{":4242"}}
-	_, err = newLightHouseFromConfig(t.Context(), l, c, cs, nil, nil, true)
+	_, err = newLightHouseFromConfig(t.Context(), l, c, cs, nil, nil, nil, true)
 	require.ErrorContains(t, err, "Unable to lookup")
+}
+
+func TestLighthouse_V4OnlyMultiUplink(t *testing.T) {
+	cases := []struct {
+		name    string
+		uplinks []udp.Conn
+		want    bool
+	}{
+		{
+			name:    "mixed ipv4-only first and dual-stack second",
+			uplinks: []udp.Conn{&recordingConn{v4Only: true}, &recordingConn{v4Only: false}},
+			want:    false,
+		},
+		{
+			name:    "mixed dual-stack first and ipv4-only second",
+			uplinks: []udp.Conn{&recordingConn{v4Only: false}, &recordingConn{v4Only: true}},
+			want:    false,
+		},
+		{
+			name:    "all ipv4-only uplinks",
+			uplinks: []udp.Conn{&recordingConn{v4Only: true}, &recordingConn{v4Only: true}},
+			want:    true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l := test.NewLogger()
+			c := config.NewC(l)
+			lh, err := newLightHouseFromConfig(t.Context(), l, c, testCertState(netip.MustParsePrefix("10.128.0.1/24")), tc.uplinks[0], tc.uplinks, nil, false)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, lh.v4Only)
+			assert.Equal(t, tc.want, lh.QueryCache([]netip.Addr{netip.MustParseAddr("10.128.0.2")}).v4Only)
+		})
+	}
 }

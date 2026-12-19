@@ -213,7 +213,7 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 	if err != nil {
 		return nil, util.ContextualizeIfNeeded("Failed to initialize connection manager", err)
 	}
-	lightHouse, err := newLightHouseFromConfig(ctx, l, c, pki.getCertState(), udpConns[0], punchy, configTest)
+	lightHouse, err := newLightHouseFromConfig(ctx, l, c, pki.getCertState(), udpConns[0], uplinkConnList(uplinks), punchy, configTest)
 	if err != nil {
 		return nil, util.ContextualizeIfNeeded("Failed to initialize lighthouse handler", err)
 	}
@@ -524,6 +524,9 @@ func redactSettings(settings map[string]any) map[string]any {
 // uplinkConnList returns the sockets of uplinks in config order for senders
 // that fan out across every uplink (handshake stage 0 and punchy).
 func uplinkConnList(uplinks []UplinkConn) []udp.Conn {
+	if len(uplinks) == 0 {
+		return nil
+	}
 	conns := make([]udp.Conn, len(uplinks))
 	for i, u := range uplinks {
 		conns[i] = u.Conn

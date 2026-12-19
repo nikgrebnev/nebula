@@ -877,3 +877,242 @@ func Test_ConnectionManager_JudgePathProbe_DirectReturnAntiFlap(t *testing.T) {
 		assert.Equal(t, relay, hi.PinnedRelay(), "relay beating direct by > margin must stay pinned")
 	})
 }
+
+func TestJudgePathProbe_FailoverPrefersDirectWithinMargin(t *testing.T) {
+	relayA := netip.MustParseAddr("172.1.1.2")
+	relayB := netip.MustParseAddr("172.1.1.3")
+	ms := time.Millisecond
+
+	tests := []struct {
+		name       string
+		startPin   netip.Addr
+		startUp    uint8
+		legs       []probeLeg
+		wantPin    netip.Addr
+		wantUplink uint8
+	}{
+		{
+			name:    "dead direct u1 prefers healthy direct u0 within margin over marginally faster relay",
+			startUp: 1,
+			legs: []probeLeg{
+				{uplink: 0, rtt: 2700 * time.Microsecond, got: true},
+				{uplink: 1, got: false},
+				{relay: relayA, rtt: 2300 * time.Microsecond, got: true},
+			},
+			wantPin:    netip.Addr{},
+			wantUplink: 0,
+		},
+		{
+			name:    "dead direct u1 still picks relay when direct u0 exceeds margin",
+			startUp: 1,
+			legs: []probeLeg{
+				{uplink: 0, rtt: 30 * ms, got: true},
+				{uplink: 1, got: false},
+				{relay: relayA, rtt: 2300 * time.Microsecond, got: true},
+			},
+			wantPin:    relayA,
+			wantUplink: 1,
+		},
+		{
+			name:     "dead pinned relay prefers healthy direct u0 within margin over alternate relay",
+			startPin: relayA,
+			startUp:  1,
+			legs: []probeLeg{
+				{uplink: 0, rtt: 5 * ms, got: true},
+				{uplink: 1, rtt: 8 * ms, got: true},
+				{relay: relayA, got: false},
+				{relay: relayB, rtt: 2300 * time.Microsecond, got: true},
+			},
+			wantPin:    netip.Addr{},
+			wantUplink: 0,
+		},
+		{
+			name:    "live active direct u1 preserves normal margin comparison against faster relay",
+			startUp: 1,
+			legs: []probeLeg{
+				{uplink: 0, rtt: 2700 * time.Microsecond, got: true},
+				{uplink: 1, rtt: 25 * ms, got: true},
+				{relay: relayA, rtt: 2300 * time.Microsecond, got: true},
+			},
+			wantPin:    relayA,
+			wantUplink: 1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cm := &connectionManager{l: test.NewLogger()}
+			cm.pathProbeMargin.Store(int64(10 * ms))
+			cm.pathProbeSpread.Store(15)
+
+			hi := probePeer(t, "172.1.1.9", relayA.String(), relayB.String())
+			hi.SetRemoteVia(hi.GetRemote(), tc.startUp)
+			if tc.startPin.IsValid() {
+				hi.pinRelay(tc.startPin)
+			}
+
+			cm.judgePathProbe(hi, &pathProbeState{
+				round:   1,
+				started: time.Unix(1000, 0),
+				legs:    tc.legs,
+			})
+
+			assert.Equal(t, tc.wantPin, hi.PinnedRelay())
+			_, gotUp := hi.GetRemoteVia()
+			assert.Equal(t, tc.wantUplink, gotUp)
+		})
+	}
+}
+
+func TestPathProbe_StalePreDropRoundDoesNotSuppressEmergencyProbe(t *testing.T) {
+	l := test.NewLogger()
+	initR, _ := runTestHandshake(t)
+	ci, err := newConnectionStateFromResult(initR)
+	require.NoError(t, err)
+
+	t.Run("stale routine round keeping silent path falls through to fresh emergency probe", func(t *testing.T) {
+		c0, c1 := &writeRecConn{}, &writeRecConn{}
+		hm := newHostMap(l)
+		f := &Interface{l: l, hostMap: hm, writers: []udp.Conn{c0}, uplinks: []UplinkConn{{Conn: c0}, {Conn: c1}}}
+		cm := &connectionManager{l: l, hostMap: hm, intf: f}
+		f.connectionManager = cm
+		cm.pathProbeInterval.Store(int64(2 * time.Minute))
+		cm.pathProbeMargin.Store(int64(10 * time.Millisecond))
+
+		hi := probePeer(t, "172.1.1.9")
+		hi.ConnectionState = ci
+		hi.SetRemoteVia(hi.GetRemote(), 1)
+		t0 := time.Unix(2000, 0)
+		hi.lastProbeAt = t0
+
+		// Routine probe started before u1 died; u1 already answered before dropping.
+		hi.startPathProbe(10, t0, nil, 2)
+		hi.notePathProbeReply(pathProbePayload(10, 1), t0.Add(2*time.Millisecond))
+
+		// Tunnel goes silent at t0+1s: takeSilentPathProbe consumes stale round 10
+		// (winner = u1, no switch), so maybePathProbe must open fresh emergency probe.
+		open := cm.maybePathProbe(hi, make([]byte, 12), make([]byte, 0, mtu), t0.Add(time.Second), true)
+		assert.True(t, open, "must open a fresh emergency probe when stale round kept silent path")
+		require.NotNil(t, hi.probe)
+		assert.NotEqual(t, uint64(10), hi.probe.round)
+		assert.Len(t, c0.to, 1)
+		assert.Len(t, c1.to, 1)
+	})
+
+	t.Run("in-flight round that switches path does not start extra emergency probe", func(t *testing.T) {
+		c0, c1 := &writeRecConn{}, &writeRecConn{}
+		hm := newHostMap(l)
+		f := &Interface{l: l, hostMap: hm, writers: []udp.Conn{c0}, uplinks: []UplinkConn{{Conn: c0}, {Conn: c1}}}
+		cm := &connectionManager{l: l, hostMap: hm, intf: f}
+		f.connectionManager = cm
+		cm.pathProbeInterval.Store(int64(2 * time.Minute))
+		cm.pathProbeMargin.Store(int64(10 * time.Millisecond))
+
+		hi := probePeer(t, "172.1.1.9")
+		hi.ConnectionState = ci
+		hi.SetRemoteVia(hi.GetRemote(), 1)
+		t0 := time.Unix(2000, 0)
+		hi.lastProbeAt = t0
+
+		// u0 answered while active u1 is silent -> takeSilentPathProbe switches to u0.
+		hi.startPathProbe(20, t0, nil, 2)
+		hi.notePathProbeReply(pathProbePayload(20, 0), t0.Add(3*time.Millisecond))
+
+		open := cm.maybePathProbe(hi, make([]byte, 12), make([]byte, 0, mtu), t0.Add(time.Second), true)
+		assert.False(t, open, "path already switched; no new emergency probe needed")
+		assert.Nil(t, hi.probe)
+		_, up := hi.GetRemoteVia()
+		assert.Equal(t, uint8(0), up)
+	})
+}
+
+func Test_PathProbe_IsActiveProbeReplyPath(t *testing.T) {
+	remoteA := netip.MustParseAddrPort("198.51.100.10:4242")
+	remoteB := netip.MustParseAddrPort("198.51.100.99:4242")
+	relayA := netip.MustParseAddr("172.1.1.2")
+	relayB := netip.MustParseAddr("172.1.1.3")
+	relayHIA := &HostInfo{vpnAddrs: []netip.Addr{relayA}}
+	relayHIB := &HostInfo{vpnAddrs: []netip.Addr{relayB}}
+
+	cases := []struct {
+		name      string
+		remote    netip.AddrPort
+		uplink    uint8
+		pinned    netip.Addr
+		via       ViaSender
+		wantMatch bool
+	}{
+		{
+			name:      "unpinned direct matching remote and uplink",
+			remote:    remoteA,
+			uplink:    1,
+			via:       ViaSender{UdpAddr: remoteA, Uplink: 1},
+			wantMatch: true,
+		},
+		{
+			name:      "unpinned direct wrong remote IP on same uplink rejected",
+			remote:    remoteA,
+			uplink:    1,
+			via:       ViaSender{UdpAddr: remoteB, Uplink: 1},
+			wantMatch: false,
+		},
+		{
+			name:      "unpinned direct wrong uplink on same remote rejected",
+			remote:    remoteA,
+			uplink:    1,
+			via:       ViaSender{UdpAddr: remoteA, Uplink: 0},
+			wantMatch: false,
+		},
+		{
+			name:      "unpinned direct with invalid tunnel remote rejected",
+			via:       ViaSender{UdpAddr: remoteA, Uplink: 0},
+			wantMatch: false,
+		},
+		{
+			name:      "pinned relay matching relayHI accepted",
+			remote:    remoteA,
+			pinned:    relayA,
+			via:       ViaSender{IsRelayed: true, relayHI: relayHIA},
+			wantMatch: true,
+		},
+		{
+			name:      "pinned relay mismatched relayHI rejected",
+			remote:    remoteA,
+			pinned:    relayA,
+			via:       ViaSender{IsRelayed: true, relayHI: relayHIB},
+			wantMatch: false,
+		},
+		{
+			name:      "pinned relay rejects direct reply",
+			remote:    remoteA,
+			uplink:    1,
+			pinned:    relayA,
+			via:       ViaSender{UdpAddr: remoteA, Uplink: 1},
+			wantMatch: false,
+		},
+		{
+			name:      "unpinned relay-only tunnel accepts relayed reply",
+			via:       ViaSender{IsRelayed: true, relayHI: relayHIA},
+			wantMatch: true,
+		},
+		{
+			name:      "unpinned tunnel with direct remote rejects relayed reply",
+			remote:    remoteA,
+			via:       ViaSender{IsRelayed: true, relayHI: relayHIA},
+			wantMatch: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hi := &HostInfo{vpnAddrs: []netip.Addr{netip.MustParseAddr("172.1.1.9")}}
+			if tc.remote.IsValid() {
+				hi.SetRemoteVia(tc.remote, tc.uplink)
+			}
+			if tc.pinned.IsValid() {
+				hi.pinRelay(tc.pinned)
+			}
+			assert.Equal(t, tc.wantMatch, isActiveProbeReplyPath(hi, tc.via))
+		})
+	}
+}

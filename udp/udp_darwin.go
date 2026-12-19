@@ -212,12 +212,17 @@ func (u *StdConn) SupportsMultipleReaders() bool {
 // routing table instead of the interface we happened to be on when the socket was created. Darwin pins sockets
 // this way on its own, which is what strands us after the underlying network changes.
 func (u *StdConn) Rebind() error {
-	var err error
 	if u.isV4 {
-		err = syscall.SetsockoptInt(int(u.sysFd), syscall.IPPROTO_IP, syscall.IP_BOUND_IF, 0)
-	} else {
-		err = syscall.SetsockoptInt(int(u.sysFd), syscall.IPPROTO_IPV6, syscall.IPV6_BOUND_IF, 0)
+		return syscall.SetsockoptInt(int(u.sysFd), syscall.IPPROTO_IP, syscall.IP_BOUND_IF, 0)
 	}
 
-	return err
+	// Dual-stack udp46 sockets on Darwin (e.g. listen.host: 0.0.0.0 or [::])
+	// carry IPv4 packets as IPv4-mapped IPv6 addresses, so clearing only
+	// IPV6_BOUND_IF leaves IPv4 sends pinned to the previous physical interface.
+	err6 := syscall.SetsockoptInt(int(u.sysFd), syscall.IPPROTO_IPV6, syscall.IPV6_BOUND_IF, 0)
+	err4 := syscall.SetsockoptInt(int(u.sysFd), syscall.IPPROTO_IP, syscall.IP_BOUND_IF, 0)
+	if errors.Is(err4, syscall.EINVAL) || errors.Is(err4, syscall.ENOPROTOOPT) {
+		err4 = nil
+	}
+	return errors.Join(err6, err4)
 }

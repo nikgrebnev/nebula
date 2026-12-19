@@ -8,6 +8,7 @@ import (
 
 	"github.com/rcrowley/go-metrics"
 	"github.com/slackhq/nebula/config"
+	"github.com/slackhq/nebula/header"
 	"github.com/slackhq/nebula/test"
 	"github.com/slackhq/nebula/udp"
 	"github.com/stretchr/testify/assert"
@@ -432,4 +433,174 @@ func Test_DirectOnly_ConcurrentAccess(t *testing.T) {
 		require.NotNil(t, hh)
 		assert.False(t, hh.directOnly.Load(), "normal pending handshake must remain non-directOnly")
 	}
+}
+
+func TestRelayDirect_PinnedRelayDeadDirectLegsPunch(t *testing.T) {
+	l := test.NewLogger()
+	myIP := netip.MustParseAddr("10.0.0.10")
+	peerIP := netip.MustParseAddr("10.0.0.35")
+	relayIP := netip.MustParseAddr("10.0.0.1")
+	relayRemote := netip.MustParseAddrPort("198.51.100.1:4242")
+	peerRemote := netip.MustParseAddrPort("198.51.100.43:4242")
+	allowAll := func(netip.Addr, *V4AddrPort) bool { return true }
+
+	initPeerR, respPeerR := runTestHandshake(t)
+	ciPeer, err := newConnectionStateFromResult(initPeerR)
+	require.NoError(t, err)
+	ciPeerDec, err := newConnectionStateFromResult(respPeerR)
+	require.NoError(t, err)
+
+	initRelayR, respRelayR := runTestHandshake(t)
+	ciRelay, err := newConnectionStateFromResult(initRelayR)
+	require.NoError(t, err)
+	ciRelayDec, err := newConnectionStateFromResult(respRelayR)
+	require.NoError(t, err)
+
+	hm := newHostMap(l)
+	lh := newTestLighthouse()
+	hsm := NewHandshakeManager(l, hm, lh, &udp.NoopConn{}, defaultHandshakeConfig)
+	conn := &writeRecConn{}
+	f := &Interface{
+		l:                l,
+		myVpnAddrs:       []netip.Addr{myIP},
+		hostMap:          hm,
+		lightHouse:       lh,
+		handshakeManager: hsm,
+		outside:          conn,
+		writers:          []udp.Conn{conn},
+		metricTxDropped:  metrics.NewCounter(),
+	}
+	ctr := metrics.NewCounter()
+	p := &Punchy{l: l, punchConn: &udp.NoopConn{}, metricPunchyTx: ctr}
+	p.punch.Store(true)
+	cm := &connectionManager{
+		l:             l,
+		intf:          f,
+		hostMap:       hm,
+		punchy:        p,
+		relayUsed:     map[uint32]struct{}{},
+		relayUsedLock: &sync.RWMutex{},
+		trafficTimer:  NewLockingTimerWheel[uint32](500*time.Millisecond, 10*time.Second),
+	}
+	f.connectionManager = cm
+	cm.relayDirectRetryInterval.Store(int64(3 * time.Minute))
+
+	relayHI := &HostInfo{
+		vpnAddrs:        []netip.Addr{relayIP},
+		localIndexId:    1,
+		ConnectionState: ciRelay,
+		relayState: RelayState{
+			relayForByAddr: map[netip.Addr]*Relay{},
+			relayForByIdx:  map[uint32]*Relay{},
+		},
+	}
+	relayHI.SetRemote(relayRemote)
+	relayHI.relayState.InsertRelay(peerIP, 100, &Relay{
+		Type: TerminalType, State: Established, LocalIndex: 100, RemoteIndex: 200, PeerAddr: peerIP,
+	})
+	hm.unlockedAddHostInfo(relayHI, f)
+
+	now := time.Unix(2000, 0)
+	peerHI := &HostInfo{
+		vpnAddrs:        []netip.Addr{peerIP},
+		localIndexId:    2,
+		ConnectionState: ciPeer,
+		pathCheckedAt:   now.Add(-4 * time.Minute),
+		relayState: RelayState{
+			relays:         []netip.Addr{relayIP},
+			relayForByAddr: map[netip.Addr]*Relay{},
+			relayForByIdx:  map[uint32]*Relay{},
+		},
+	}
+	rl := NewRemoteList([]netip.Addr{peerIP}, nil)
+	rl.unlockedSetV4(relayIP, peerIP, []*V4AddrPort{newIp4AndPortFromString(peerRemote.String())}, allowAll)
+	peerHI.SetRemotes(rl)
+	peerHI.SetRemote(peerRemote)
+	peerHI.pinRelay(relayIP)
+
+	nb, out := make([]byte, 12), make([]byte, mtu)
+
+	// Healthy direct leg must NOT spam "PNCH".
+	peerHI.pathStats = map[pathKey]pathStat{
+		{uplink: 0}:      statWith(now, "..."),
+		{uplink: 1}:      statWith(now, "xxx"),
+		{relay: relayIP}: statWith(now, "..."),
+	}
+	cm.maybeRetryDirectForRelayOnly(peerHI, nb, out, now)
+	assert.Equal(t, uint8(0), peerHI.relayDirectTries)
+	assert.Empty(t, conn.to, "healthy direct leg must not trigger PNCH")
+
+	// All direct legs dead (100% loss) triggers "PNCH" over the pinned relay without starting a handshake.
+	peerHI.pathStats = map[pathKey]pathStat{
+		{uplink: 0}:      statWith(now, "xxx"),
+		{uplink: 1}:      statWith(now, "xxx"),
+		{relay: relayIP}: statWith(now, "..."),
+	}
+	cm.maybeRetryDirectForRelayOnly(peerHI, nb, out, now)
+	assert.Equal(t, uint8(1), peerHI.relayDirectTries)
+	assert.False(t, hsm.hasPendingVpnAddr(peerIP), "must not start a disruptive handshake on a live pinned-relay tunnel")
+	assert.Equal(t, int64(1), ctr.Count(), "must also punch peer's public remotes locally")
+	require.Len(t, conn.to, 1)
+	assert.Equal(t, relayRemote, conn.to[0], "PNCH must traverse the pinned relay")
+
+	// Decrypt outer relay wrapper + inner TestRequest to verify the "PNCH" payload.
+	outerH := &header.H{}
+	require.NoError(t, outerH.Parse(conn.data[0]))
+	require.Equal(t, header.Message, outerH.Type)
+	require.Equal(t, header.MessageRelay, outerH.Subtype)
+	require.NoError(t, ciRelayDec.VerifyRelay(l, outerH.MessageCounter, conn.data[0], make([]byte, 12)))
+	innerPkt := conn.data[0][header.Len : len(conn.data[0])-ciRelayDec.dKey.Overhead()]
+	innerH := &header.H{}
+	require.NoError(t, innerH.Parse(innerPkt))
+	assert.Equal(t, header.Test, innerH.Type)
+	assert.Equal(t, header.TestRequest, innerH.Subtype)
+	innerPlain, err := ciPeerDec.Decrypt(l, innerH.MessageCounter, innerPkt, make([]byte, 12))
+	require.NoError(t, err)
+	assert.Equal(t, directPunchPayload, innerPlain)
+
+	// Respects exponential backoff (6m after attempt 1).
+	cm.maybeRetryDirectForRelayOnly(peerHI, nb, out, now.Add(4*time.Minute))
+	assert.Equal(t, uint8(1), peerHI.relayDirectTries)
+	assert.Len(t, conn.to, 1)
+
+	cm.maybeRetryDirectForRelayOnly(peerHI, nb, out, now.Add(6*time.Minute))
+	assert.Equal(t, uint8(2), peerHI.relayDirectTries)
+	assert.Len(t, conn.to, 2)
+}
+
+func TestDirectPunch_RefreshesStaleRemotesWithCooldown(t *testing.T) {
+	l := test.NewLogger()
+	lh := newTestLighthouse()
+	peer := netip.MustParseAddr("10.0.0.21")
+	owner := netip.MustParseAddr("10.0.0.1")
+	allowAll := func(netip.Addr, *V4AddrPort) bool { return true }
+
+	ctr := metrics.NewCounter()
+	p := &Punchy{l: l, punchConn: &udp.NoopConn{}, metricPunchyTx: ctr}
+	p.punch.Store(true)
+	f := &Interface{l: l, lightHouse: lh, connectionManager: &connectionManager{punchy: p}}
+
+	hi := &HostInfo{vpnAddrs: []netip.Addr{peer}}
+	cached := lh.QueryCache([]netip.Addr{peer})
+	cached.unlockedSetV4(owner, peer, []*V4AddrPort{
+		newIp4AndPortFromString("198.51.100.89:4242"),
+	}, allowAll)
+
+	t0 := time.Unix(3000, 0)
+	// Even with an existing public remote, first PNCH queries lighthouse AND punches.
+	f.handleDirectPunchRequest(hi, t0)
+	assert.Equal(t, int64(1), ctr.Count(), "must punch existing public remote immediately")
+	require.Len(t, lh.queryChan, 1, "must refresh potentially stale remotes via QueryServer")
+	assert.Equal(t, peer, <-lh.queryChan)
+
+	// After 5s rx cooldown but within 30s query cooldown: punches again without re-querying.
+	f.handleDirectPunchRequest(hi, t0.Add(6*time.Second))
+	assert.Equal(t, int64(2), ctr.Count(), "must punch again after 5s rx cooldown")
+	assert.Empty(t, lh.queryChan, "must honor 30s QueryServer cooldown when public remote is cached")
+
+	// After 30s query cooldown: refreshes from lighthouse again AND punches.
+	f.handleDirectPunchRequest(hi, t0.Add(31*time.Second))
+	assert.Equal(t, int64(3), ctr.Count())
+	require.Len(t, lh.queryChan, 1, "must query lighthouse again once 30s cooldown expires")
+	assert.Equal(t, peer, <-lh.queryChan)
 }

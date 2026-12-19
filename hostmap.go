@@ -418,6 +418,7 @@ type HostInfo struct {
 	relayDirectLastAt       time.Time
 	relayDirectPendingQuery bool
 	lastDirectPunchRx       time.Time
+	lastDirectPunchQuery    time.Time
 	bulkProbe               *bulkProbeState
 	bulkStats               map[pathKey]bulkResult
 	lastBulkAt              time.Time
@@ -426,6 +427,10 @@ type HostInfo struct {
 	// This value will be behind against actual tunnel utilization in the hot path.
 	// This should only be used by the ConnectionManagers ticker routine.
 	lastUsed time.Time
+	// deleteAfter holds the earliest time a pendingDeletion tunnel with an early
+	// emergency-probe wakeup may actually be deleted. Only used by the
+	// ConnectionManager ticker routine.
+	deleteAfter time.Time
 }
 
 // remoteVia pairs a peer's underlay address with the local uplink socket

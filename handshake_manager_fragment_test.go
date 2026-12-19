@@ -439,6 +439,108 @@ func TestFragKeyFor(t *testing.T) {
 
 	_, s5 := fragKeyFor(ViaSender{UdpAddr: netip.MustParseAddrPort("[::ffff:192.0.2.1]:1")}, 9)
 	assert.Equal(t, s1, s5, "v4-mapped addresses count as IPv4")
+
+	kUp0, _ := fragKeyFor(ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242"), Uplink: 0}, 9)
+	kUp1, _ := fragKeyFor(ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242"), Uplink: 1}, 9)
+	assert.NotEqual(t, kUp0, kUp1, "identical (addr, fragID) on different uplinks must have distinct keys")
+
+	relay := &Relay{LocalIndex: 55}
+	kr0, _ := fragKeyFor(ViaSender{IsRelayed: true, relay: relay, Uplink: 0}, 9)
+	kr1, _ := fragKeyFor(ViaSender{IsRelayed: true, relay: relay, Uplink: 1}, 9)
+	assert.Equal(t, kr0, kr1, "relayed fragments key by relay LocalIndex regardless of uplink")
+}
+
+// TestFragKeyUplinkIsolation verifies that fragments carrying the same (addr, fragID)
+// arriving on two different local uplinks reassemble independently without colliding
+// and send replies back on their respective uplink sockets.
+func TestFragKeyUplinkIsolation(t *testing.T) {
+	hm, c0 := newFragTestManager(t)
+	hm.f.pki.cs.Store(&CertState{initiatingVersion: cert.Version2})
+	c1 := &fragRecordingConn{}
+	hm.f.writers = []udp.Conn{c0}
+	hm.f.uplinks = []UplinkConn{{Conn: c0}, {Conn: c1}}
+
+	remote := netip.MustParseAddrPort("192.0.2.10:4242")
+	const fragID = uint32(77)
+
+	// Two distinct payloads sharing (remote, fragID) across uplink 0 and uplink 1.
+	msgA := make([]byte, 3000)
+	msgB := make([]byte, 3000)
+	for i := range msgA {
+		msgA[i] = byte(i + 1)
+		msgB[i] = byte(255 - i)
+	}
+	sendA, err := fragment.NewSender(testMsg1(msgA), fragID)
+	require.NoError(t, err)
+	sendB, err := fragment.NewSender(testMsg1(msgB), fragID)
+	require.NoError(t, err)
+
+	pktsA, _, err := sendA.Attempt(0)
+	require.NoError(t, err)
+	pktsB, _, err := sendB.Attempt(0)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, len(pktsA), 2)
+	require.Equal(t, len(pktsA), len(pktsB))
+
+	now := time.Now()
+	via0 := ViaSender{UdpAddr: remote, Uplink: 0}
+	via1 := ViaSender{UdpAddr: remote, Uplink: 1}
+	key0, src0 := fragKeyFor(via0, fragID)
+	key1, src1 := fragKeyFor(via1, fragID)
+	require.NotEqual(t, key0, key1)
+
+	var decodedA, decodedB []byte
+	for i := range pktsA {
+		fhA, symA, err := fragment.Parse(pktsA[i][header.Len:])
+		require.NoError(t, err)
+		resA, err := hm.kem.fragTable.Add(key0, src0, now, fhA, symA)
+		require.NoError(t, err)
+		if resA != nil {
+			decodedA = resA.Packet
+		}
+
+		fhB, symB, err := fragment.Parse(pktsB[i][header.Len:])
+		require.NoError(t, err)
+		resB, err := hm.kem.fragTable.Add(key1, src1, now, fhB, symB)
+		require.NoError(t, err)
+		if resB != nil {
+			decodedB = resB.Packet
+		}
+		if i < len(pktsA)-1 {
+			assert.Equal(t, 2, hm.kem.fragTable.Len(), "both uplinks must hold independent assemblies")
+		}
+	}
+	require.Equal(t, msgA, decodedA[header.Len:])
+	require.Equal(t, msgB, decodedB[header.Len:])
+
+	// Verify pending responder repeat replies go out on the uplink each burst arrived on.
+	pr := &kemResponder{
+		localIndex:  88,
+		remoteIndex: fragID,
+		vpnAddrs:    []netip.Addr{netip.MustParseAddr("10.0.0.2")},
+		msg1:        msgA,
+		msg2:        testMsg2(500, 4),
+	}
+	addTestResponder(hm, pr)
+
+	for _, p := range pktsA[:len(pktsA)-1] {
+		var h header.H
+		require.NoError(t, h.Parse(p))
+		hm.HandleIncoming(via0, p, &h)
+	}
+	for _, p := range pktsA {
+		var h header.H
+		require.NoError(t, h.Parse(p))
+		hm.HandleIncoming(via1, p, &h)
+	}
+	assert.Empty(t, c0.take(), "uplink 0 has not received K fragments yet")
+	assert.NotEmpty(t, c1.take(), "uplink 1 completed and replied on c1")
+
+	var lastH header.H
+	require.NoError(t, lastH.Parse(pktsA[len(pktsA)-1]))
+	hm.HandleIncoming(via0, pktsA[len(pktsA)-1], &lastH)
+	assert.NotEmpty(t, c0.take(), "uplink 0 completed on its own count and replied on c0")
+	assert.Empty(t, c1.take())
 }
 
 func TestFragCookies(t *testing.T) {

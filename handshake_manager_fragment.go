@@ -301,6 +301,7 @@ type fragKey struct {
 	addr   netip.AddrPort
 	relay  uint32
 	fragID uint32
+	uplink uint8
 	stage  uint8
 }
 
@@ -323,7 +324,9 @@ func fragKeyFor(via ViaSender, fragID uint32) (fragKey, fragSource) {
 		bits = 32
 	}
 	prefix, _ := addr.Prefix(bits)
-	return fragKey{addr: via.UdpAddr, fragID: fragID}, fragSource{prefix: prefix}
+	// Include via.Uplink so identical (addr, fragID) packets arriving on different local uplinks reassemble
+	// independently and reply from their own socket.
+	return fragKey{addr: via.UdpAddr, fragID: fragID, uplink: via.Uplink}, fragSource{prefix: prefix}
 }
 
 // reassembled turns a decoded message into the packet the handshake Machine expects: the Nebula header of one of its

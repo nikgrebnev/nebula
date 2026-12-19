@@ -30,6 +30,11 @@ const (
 	// an active primary tunnel stops receiving replies.
 	emergencyProbeCooldown = 5 * time.Second
 
+	// emergencyProbeWakeup schedules an early traffic check right after
+	// pathProbeWait when an emergency probe opens, so failover switches paths in
+	// ~3.25s without waiting the full pending_deletion_interval.
+	emergencyProbeWakeup = pathProbeWait + 250*time.Millisecond
+
 	// pathProbePayloadLen is [8 bytes round][8 bytes leg index].
 	pathProbePayloadLen = 16
 
@@ -263,6 +268,13 @@ func (i *HostInfo) takePathProbe(now time.Time) *pathProbeState {
 	p := i.probe
 	i.probe = nil
 	return p
+}
+
+// hasInFlightProbe reports whether a multi-path probe round is currently open.
+func (i *HostInfo) hasInFlightProbe() bool {
+	i.probeMu.Lock()
+	defer i.probeMu.Unlock()
+	return i.probe != nil && !i.probe.measureOnly
 }
 
 // takeSilentPathProbe returns an in-flight round early when a tunnel is silent
@@ -536,4 +548,22 @@ func chooseLeg(legs []probeLeg, spreadPct int, seed uint64) (probeLeg, bool) {
 		return a.relay.Compare(b.relay)
 	})
 	return equals[seed%uint64(len(equals))], true
+}
+
+// bestDirectWithinMargin returns the fastest live direct leg whose RTT is at
+// most maxRTT. Used on failover from a dead active path so a marginally faster
+// relay does not beat a healthy direct uplink within path_probe_margin.
+func bestDirectWithinMargin(live []probeLeg, maxRTT time.Duration) (probeLeg, bool) {
+	var best probeLeg
+	found := false
+	for _, l := range live {
+		if !l.got || l.relay.IsValid() || l.rtt > maxRTT {
+			continue
+		}
+		if !found || l.rtt < best.rtt {
+			best = l
+			found = true
+		}
+	}
+	return best, found
 }

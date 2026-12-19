@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/netip"
+	"slices"
 	"time"
 
 	"golang.org/x/net/ipv6"
@@ -141,13 +142,15 @@ func (f *Interface) readOutsidePackets(via ViaSender, packet []byte, rxc *rxCont
 
 	// Roam before we respond. Packets skipped from roaming (whoami and path
 	// probes sent on non-active uplinks) only count as inbound liveness when
-	// they arrived on the tunnel's active direct path, so a healthy secondary
-	// uplink cannot mask a dead primary uplink.
+	// they arrived on the tunnel's active direct path, and path-probe replies
+	// only count when they arrived on the active path, so healthy alternate
+	// uplinks or relays cannot mask a dead primary path.
 	skip := skipRoam(h, out)
 	if !skip {
 		f.handleHostRoaming(hostinfo, via)
 	}
-	if !skip || isActiveDirectPath(hostinfo, via) {
+	probeReply := isPathProbeReply(h, out)
+	if (!skip && !probeReply) || (skip && isActiveDirectPath(hostinfo, via)) || (probeReply && isActiveProbeReplyPath(hostinfo, via)) {
 		f.connectionManager.In(hostinfo)
 	}
 
@@ -324,6 +327,11 @@ func isPathProbeRequest(h *header.H, out []byte) bool {
 	return h.Type == header.Test && h.Subtype == header.TestRequest && len(out) == pathProbePayloadLen
 }
 
+// isPathProbeReply reports whether a test reply carries a path-probe payload.
+func isPathProbeReply(h *header.H, out []byte) bool {
+	return h.Type == header.Test && h.Subtype == header.TestReply && len(out) == pathProbePayloadLen
+}
+
 // answerTestRequest echoes a test request. Direct path probes are answered
 // back to the exact source address and uplink socket they arrived on so each
 // uplink leg measures its own round trip even if the tunnel's active uplink
@@ -344,6 +352,25 @@ func isActiveDirectPath(hostinfo *HostInfo, via ViaSender) bool {
 	}
 	addr, up := hostinfo.GetRemoteVia()
 	return via.UdpAddr == addr && via.Uplink == up
+}
+
+// isActiveProbeReplyPath reports whether a path-probe TestReply arrived on the
+// tunnel's currently active path (matching pinned relay if pinned, an unpinned
+// relay-only tunnel when no direct remote exists, or the active direct remote
+// address and uplink if unpinned).
+func isActiveProbeReplyPath(hostinfo *HostInfo, via ViaSender) bool {
+	pinned := hostinfo.PinnedRelay()
+	if via.IsRelayed {
+		if pinned.IsValid() {
+			return via.relayHI != nil && slices.Contains(via.relayHI.vpnAddrs, pinned)
+		}
+		return !hostinfo.GetRemote().IsValid()
+	}
+	if pinned.IsValid() {
+		return false
+	}
+	addr, up := hostinfo.GetRemoteVia()
+	return addr.IsValid() && via.UdpAddr == addr && via.Uplink == up
 }
 
 // roamUnlessSkipped roams on a decrypted packet unless skipRoam says the
@@ -650,13 +677,17 @@ func (f *Interface) handleRecvError(addr netip.AddrPort, h *header.H) {
 	f.handshakeManager.DeleteHostInfo(hostinfo)
 }
 
-const directPunchRxCooldown = 5 * time.Second
+const (
+	directPunchRxCooldown    = 5 * time.Second
+	directPunchQueryCooldown = 30 * time.Second
+)
 
 // handleDirectPunchRequest responds to an in-tunnel "PNCH" hint sent by a peer
-// trying to upgrade a relay-only tunnel to a direct path. Punching back from
-// our own socket opens local stateful firewall/NAT conntrack so the peer's
-// direct handshake packets can reach us even when unsolicited inbound UDP is
-// dropped by default.
+// trying to upgrade a relay-only or relay-pinned tunnel to a direct path.
+// Punching back from our own socket opens local stateful firewall/NAT conntrack
+// so the peer's direct packets can reach us even when unsolicited inbound UDP
+// is dropped by default, while a rate-limited lighthouse query refreshes stale
+// remotes (such as a newly active failover WAN IP).
 func (f *Interface) handleDirectPunchRequest(hostinfo *HostInfo, now time.Time) {
 	if hostinfo == nil || len(hostinfo.vpnAddrs) == 0 {
 		return
@@ -670,10 +701,19 @@ func (f *Interface) handleDirectPunchRequest(hostinfo *HostInfo, now time.Time) 
 	hostinfo.probeMu.Unlock()
 
 	rl := f.remotesForDirectRecovery(hostinfo)
-	if !hasPublicRemoteList(rl) {
-		if f.lightHouse != nil {
+	hasPub := hasPublicRemoteList(rl)
+	if f.lightHouse != nil {
+		hostinfo.probeMu.Lock()
+		queryDue := !hasPub || hostinfo.lastDirectPunchQuery.IsZero() || now.Sub(hostinfo.lastDirectPunchQuery) >= directPunchQueryCooldown
+		if queryDue {
+			hostinfo.lastDirectPunchQuery = now
+		}
+		hostinfo.probeMu.Unlock()
+		if queryDue {
 			f.lightHouse.QueryServer(hostinfo.vpnAddrs[0])
 		}
+	}
+	if !hasPub {
 		return
 	}
 	if f.connectionManager != nil && f.connectionManager.punchy != nil {
