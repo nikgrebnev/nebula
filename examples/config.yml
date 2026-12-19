@@ -659,6 +659,55 @@ logging:
   # until direct passes a 32KB check. Default false (observe-only). Reloadable.
   #bulk_probe_gate: false
 
+# Userspace Exit NAT (embedded gVisor netstack).
+#
+# IMPORTANT — NOT FOR 10G / HIGH-THROUGHPUT TRANSIT:
+#   exit_nat is a userspace L3/L4 NAT proxy intended for personal or selective
+#   VPN exit traffic (tens to a few hundred Mbps per core) with zero host OS
+#   setup (works in distroless containers without ip_forward, iptables, or
+#   TCPMSS rules). It is NOT intended for 10G or datacenter L3 transit — for
+#   multi-Gbps/10G forwarding, keep exit_nat disabled and use kernel ip_forward
+#   + iptables/nftables MASQUERADE.
+#
+# Prerequisites:
+#   - Sign this node's certificate with -subnets 0.0.0.0/0 (or target prefixes).
+#   - Allow exit traffic in firewall.inbound with local_cidr: 0.0.0.0/0.
+#   See docs/exit-nat.md for full details on MTU/MSS, deny_cidrs, and limits.
+#exit_nat:
+  # Startup-only; requires restart when changed. Default: false.
+  #enabled: false
+
+  # Optional MTU cap (0 = auto from per-route overlay MTU / tun.mtu).
+  # Effective MTU = min(peerRouteMTU, mtu), clamped >= 576 (IPv4) / >= 1280 (IPv6).
+  # Reloadable.
+  #mtu: 0
+
+  # Linux SO_MARK applied to outbound host TCP/UDP sockets (int or 0x hex string).
+  # Warning + no-op on non-Linux platforms. Reloadable.
+  #mark: 0
+
+  # Optional destination allowlist. Empty = own all non-local destinations.
+  # Non-empty = only matching CIDRs use exit_nat; other unsafe_routes pass to TUN.
+  # Reloadable.
+  #allow_cidrs: []
+
+  # Destination denylist. When omitted, defaults to RFC1918 / link-local / CGNAT /
+  # ULA (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10,
+  # fc00::/7, fe80::/10). Set explicitly to [] to allow RFC1918 LAN targets behind
+  # the exit node. Loopback, unspecified, multicast, and this node's own overlay
+  # networks are always unconditionally denied. Reloadable.
+  #deny_cidrs: []
+
+  # Connection/session limits and timeouts (all reloadable).
+  #max_tcp_conns: 4096
+  #max_udp_sessions: 4096
+  #tcp_dial_timeout: 10s
+  #tcp_idle_timeout: 5m
+  #udp_idle_timeout: 2m
+
+  # Proxy ICMPv4 Echo Request/Reply (ping). Reloadable.
+  #icmp_enabled: true
+
 # Nebula security group configuration
 firewall:
   # Action to take when a packet is not allowed by the firewall rules.

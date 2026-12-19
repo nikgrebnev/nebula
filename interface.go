@@ -82,6 +82,7 @@ type Interface struct {
 	connectionManager     *connectionManager
 	handshakeManager      *HandshakeManager
 	dnsServer             *dnsServer
+	exitNat               *exitNat
 	createTime            time.Time
 	lightHouse            *LightHouse
 	myBroadcastAddrsTable *bart.Lite
@@ -742,6 +743,9 @@ func (f *Interface) statsEmitter() func() {
 		f.firewall.EmitStats()
 		f.handshakeManager.EmitStats()
 		f.hostMap.emitPathStats()
+		if f.exitNat != nil {
+			f.exitNat.EmitStats()
+		}
 		udpStats()
 
 		certState := f.pki.getCertState()
@@ -858,6 +862,12 @@ func (f *Interface) Close() error {
 		}
 		for _, closeFn := range deferred {
 			closeFn()
+		}
+	}
+
+	if f.exitNat != nil {
+		if err := f.exitNat.Close(); err != nil {
+			errs = append(errs, err)
 		}
 	}
 

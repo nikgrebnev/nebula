@@ -117,9 +117,10 @@ type linkReporter struct {
 	w       EncWriter
 	self    netip.Addr // first VPN address of this node
 	amRelay func() bool
-	// chainReady, lowMTU, bulkGate, and selfName are optional hooks set before Start.
+	// chainReady, lowMTU, exitNat, bulkGate, and selfName are optional hooks set before Start.
 	chainReady    func() bool
 	lowMTU        func() bool
+	exitNat       func() bool
 	bulkGate      func() bool
 	selfName      func() string
 	probeInterval func() time.Duration
@@ -209,6 +210,9 @@ func (r *linkReporter) flags() uint32 {
 	}
 	if r.lowMTU != nil && r.lowMTU() {
 		f |= linkFlagLowMTU
+	}
+	if r.exitNat != nil && r.exitNat() {
+		f |= linkFlagExitNat
 	}
 	return f
 }

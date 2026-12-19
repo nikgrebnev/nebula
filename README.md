@@ -14,6 +14,13 @@ You can read more about Nebula [here](https://medium.com/p/884110a5579).
 
 You can also join the NebulaOSS Slack group [here](https://join.slack.com/t/nebulaoss/shared_invite/zt-39pk4xopc-CUKlGcb5Z39dQ0cK1v7ehA).
 
+## Documentation
+
+In-tree guides for additional features in this branch:
+
+- [Userspace Exit NAT (`exit_nat`)](docs/exit-nat.md) — embedded gVisor L3/L4 NAT exit gateway, default-exit vs LAN-only gateway modes, MTU/MSS handling, and observability.
+- [Fragmented Handshakes](docs/fragmented-handshakes.md) — wire format and operational guide for fragmented Nebula handshakes over constrained-MTU paths.
+
 ## Supported Platforms
 
 #### Desktop and Server

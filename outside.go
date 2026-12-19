@@ -609,6 +609,15 @@ func (f *Interface) handleOutsideMessagePacket(hostinfo *HostInfo, messageCounte
 		return
 	}
 
+	if f.exitNat != nil {
+		dst := rxc.fwPacket.LocalAddr
+		if !f.myVpnAddrsTable.Contains(dst) && !f.myBroadcastAddrsTable.Contains(dst) && !dst.IsMulticast() {
+			if f.exitNat.HandleInbound(out, rxc.fwPacket.RemoteAddr, dst) {
+				return
+			}
+		}
+	}
+
 	err = rxc.batcher.Commit(out, batch.SortKey{Epoch: hostinfo.ConnectionState.epoch, Counter: messageCounter}, rxc.fwPacket)
 	if err != nil {
 		f.l.Error("Failed to write to tun", "error", err)

@@ -319,6 +319,18 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		l:                     l,
 	}
 
+	exitNatEnabled, err := parseExitNatBool(c, "exit_nat.enabled", false)
+	if err != nil {
+		return nil, util.ContextualizeIfNeeded("Failed to configure exit_nat", err)
+	}
+	var exitNatPol *exitNatPolicy
+	if exitNatEnabled {
+		exitNatPol, err = parseExitNatPolicy(c)
+		if err != nil {
+			return nil, util.ContextualizeIfNeeded("Failed to configure exit_nat", err)
+		}
+	}
+
 	var ifce *Interface
 	var emitStats func()
 	if !configTest {
@@ -330,6 +342,18 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		ifce.writers = udpConns
 		lightHouse.ifce = ifce
 
+		if exitNatPol != nil {
+			ifce.exitNat, err = newExitNatForInterface(ctx, l, c, ifce, exitNatPol)
+			if err != nil {
+				return nil, util.ContextualizeIfNeeded("Failed to start exit_nat", err)
+			}
+			defer func() {
+				if reterr != nil && ifce.exitNat != nil {
+					_ = ifce.exitNat.Close()
+				}
+			}()
+		}
+
 		ifce.RegisterConfigChangeCallbacks(c)
 		// These are only read at startup
 		c.RegisterReloadCallback(func(c *config.C, r *config.Reload) {
@@ -339,7 +363,7 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 				"handshakes.try_interval", "handshakes.retries", "handshakes.trigger_buffer", "handshakes.cached_packets",
 				// TODO: consider making responder caps reloadable (with proper shrink/drain handling).
 				"handshakes.max_pending_responders", "handshakes.max_responders_per_peer",
-				"tun.drop_local_broadcast", "tun.drop_multicast",
+				"tun.drop_local_broadcast", "tun.drop_multicast", "exit_nat.enabled",
 			)
 			r.RestartRequiredIfChanged(osStartupOnlyKeys...)
 		})
@@ -383,6 +407,20 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		ifce.myVpnAddrs[0], ifce.relayManager.GetAmRelay, connManager.probeInterval)
 	linkReporter.chainReady = ifce.relayManager.chainReady
 	linkReporter.lowMTU = ifce.relayManager.GetLowMTU
+	linkReporter.exitNat = func() bool {
+		if ifce.exitNat == nil || ifce.pki == nil {
+			return false
+		}
+		cs := ifce.pki.getCertState()
+		if cs == nil {
+			return false
+		}
+		crt := cs.GetDefaultCertificate()
+		if crt == nil {
+			return false
+		}
+		return ifce.exitNat.AdvertisesDefaultExit(crt.UnsafeNetworks())
+	}
 	linkReporter.bulkGate = connManager.bulkProbeGate.Load
 	linkReporter.selfName = func() string {
 		if cs := ifce.pki.getCertState(); cs != nil {
