@@ -40,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Pending handshakes now refresh their cached `RemoteList` from the lighthouse on each broadcast retry so a concurrent tunnel close (`DeleteVpnAddrs`) no longer leaves an in-flight handshake retrying against an orphaned empty remote list.
 - Multi-uplink failover now prefers a healthy direct uplink within `timers.path_probe_margin` over a marginally faster relay when failing over from a dead active path, ignores non-active path-probe `TestReply` packets for inbound liveness, opens fresh emergency probes when stale pre-drop rounds keep the silent path, and wakes up right after `pathProbeWait` (~3.25s) to switch paths without deleting tunnels before `timers.pending_deletion_interval`.
 - Relay-pinned tunnels whose direct probe legs are all dead now periodically send non-disruptive in-tunnel `"PNCH"` hints over the pinned relay (respecting `timers.relay_direct_retry_interval` backoff), and `handleDirectPunchRequest` now rate-limits lighthouse `QueryServer` refreshes even when an older public remote is cached so peers behind stateful firewalls learn failover WAN addresses.
+- `exit_client` failover and initial auto-selection now prefer the lowest-RTT healthy exit (breaking ties and unmeasured fallback by configured `exits` order), and `auto_failback: true` uses hysteresis (`candRTT + max(10ms, activeRTT/5) < activeRTT` or higher-priority exit no worse in RTT) while respecting and restoring explicit manual `SelectActiveExit` selections.
 
 ### Removed
 

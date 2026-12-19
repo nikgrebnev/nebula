@@ -312,7 +312,7 @@ func TestExitClient_FailoverAndFailback(t *testing.T) {
 		health := map[netip.Addr]exitPeerHealth{
 			exitA: {HasTunnel: true, Reachable: true, LossPct: 100},
 			exitB: {HasTunnel: false}, // offline standby never establishes a tunnel
-			exitC: {HasTunnel: true, Reachable: true, LossPct: 0, RTTMs: 18},
+			exitC: {HasTunnel: false}, // cold initially so configured order selects exitB first
 		}
 		ec, err := newExitClient(exitClientOptions{
 			Config: ExitClientConfig{
@@ -327,11 +327,12 @@ func TestExitClient_FailoverAndFailback(t *testing.T) {
 		})
 		require.NoError(t, err)
 
-		// Failover from unhealthy exitA picks cold standby exitB first.
+		// Failover from unhealthy exitA picks cold standby exitB first when no standby has RTT yet.
 		for i := 1; i <= 3; i++ {
 			ec.evaluateFailover(t0.Add(time.Duration(i) * 3 * time.Second))
 		}
 		assert.Equal(t, exitB, ec.Snapshot(t0).ActiveExit)
+		health[exitC] = exitPeerHealth{HasTunnel: true, Reachable: true, LossPct: 0, RTTMs: 18}
 
 		// Cold grace is max(15s, 3*3s) = 15s from first cold observation (t0+12s).
 		// During t0+12s..t0+24s (elapsed 0..12s < 15s), exitB remains active.
@@ -1070,5 +1071,194 @@ func TestExitClient_DegradedCooldownAndIndependentTimers(t *testing.T) {
 		mu.Unlock()
 		assert.GreaterOrEqual(t, gotWarms, 1)
 		assert.GreaterOrEqual(t, gotProbes, 1)
+	})
+}
+
+func TestExitClient_FastestRTTSmartFailback(t *testing.T) {
+	exitA := netip.MustParseAddr("10.42.0.10")
+	exitB := netip.MustParseAddr("10.42.0.11")
+	exitC := netip.MustParseAddr("10.42.0.12")
+	exitD := netip.MustParseAddr("10.42.0.13")
+	t0 := time.Unix(1700003000, 0)
+
+	t.Run("failover and initial auto-selection pick lowest-RTT healthy candidate", func(t *testing.T) {
+		health := map[netip.Addr]exitPeerHealth{
+			exitA: {HasTunnel: true, Reachable: true, LossPct: 100},
+			exitB: {HasTunnel: true, Reachable: true, RTTMs: 45},
+			exitC: {HasTunnel: true, Reachable: true, RTTMs: 11},
+			exitD: {HasTunnel: false}, // cold unmeasured
+		}
+		ec, err := newExitClient(exitClientOptions{
+			Config: ExitClientConfig{
+				DefaultEnabled:    true,
+				Exits:             []netip.Addr{exitA, exitB, exitC, exitD},
+				AutoFailover:      true,
+				FailoverInterval:  2 * time.Second,
+				FailoverThreshold: 2,
+			},
+			Logger: test.NewLogger(),
+			Probe:  func(ip netip.Addr, _ time.Time) exitPeerHealth { return health[ip] },
+		})
+		require.NoError(t, err)
+
+		// Failover skips slower exitB (45ms) and cold exitD, picking lowest-RTT exitC (11ms).
+		ec.evaluateFailover(t0.Add(2 * time.Second))
+		ec.evaluateFailover(t0.Add(4 * time.Second))
+		assert.Equal(t, exitC, ec.Snapshot(t0).ActiveExit)
+
+		// Initial auto-selection when activeExit is unset also picks lowest-RTT healthy exit.
+		ec.mu.Lock()
+		ec.activeExit = netip.Addr{}
+		ec.publishSnapshotLocked()
+		ec.mu.Unlock()
+		health[exitA] = exitPeerHealth{HasTunnel: true, Reachable: true, RTTMs: 30}
+		health[exitC] = exitPeerHealth{HasTunnel: true, Reachable: true, RTTMs: 14}
+		ec.evaluateFailover(t0.Add(6 * time.Second))
+		assert.Equal(t, exitC, ec.Snapshot(t0).ActiveExit)
+	})
+
+	t.Run("tie-break and unmeasured fallback use configured exits order", func(t *testing.T) {
+		health := map[netip.Addr]exitPeerHealth{
+			exitA: {HasTunnel: true, Reachable: true, LossPct: 100},
+			exitB: {HasTunnel: false},                            // unmeasured
+			exitC: {HasTunnel: true, Reachable: true, RTTMs: 20}, // measured tie
+			exitD: {HasTunnel: true, Reachable: true, RTTMs: 20}, // measured tie
+		}
+		cand, ok := bestHealthyCandidate([]netip.Addr{exitA, exitB, exitC, exitD}, exitA, health)
+		require.True(t, ok)
+		assert.Equal(t, exitC, cand)
+
+		// Measured beats unmeasured even when unmeasured appears earlier.
+		health[exitD] = exitPeerHealth{HasTunnel: true, Reachable: true, RTTMs: 15}
+		cand, ok = bestHealthyCandidate([]netip.Addr{exitA, exitB, exitC, exitD}, exitA, health)
+		require.True(t, ok)
+		assert.Equal(t, exitD, cand)
+
+		// When no healthy candidate has a measured RTT, fall back to exits order.
+		health[exitC] = exitPeerHealth{HasTunnel: true, Reachable: false}
+		health[exitD] = exitPeerHealth{HasTunnel: true, Reachable: true, RTTMs: 0}
+		cand, ok = bestHealthyCandidate([]netip.Addr{exitA, exitB, exitC, exitD}, exitA, health)
+		require.True(t, ok)
+		assert.Equal(t, exitB, cand)
+	})
+
+	t.Run("auto_failback moves from 45ms to 11ms after hold without flapping on 11ms vs 13ms jitter", func(t *testing.T) {
+		health := map[netip.Addr]exitPeerHealth{
+			exitA: {HasTunnel: true, Reachable: true, LossPct: 100},
+			exitB: {HasTunnel: true, Reachable: true, RTTMs: 45},
+			exitC: {HasTunnel: true, Reachable: true, RTTMs: 11},
+		}
+		ec, err := newExitClient(exitClientOptions{
+			Config: ExitClientConfig{
+				DefaultEnabled:    true,
+				Exits:             []netip.Addr{exitA, exitB, exitC},
+				AutoFailover:      true,
+				AutoFailback:      true,
+				FailoverInterval:  2 * time.Second,
+				FailoverThreshold: 3,
+			},
+			Logger: test.NewLogger(),
+			Probe:  func(ip netip.Addr, _ time.Time) exitPeerHealth { return health[ip] },
+		})
+		require.NoError(t, err)
+
+		// Make exitC temporarily unhealthy so failover lands on 45ms exitB.
+		health[exitC] = exitPeerHealth{HasTunnel: true, Reachable: false}
+		for i := 1; i <= 3; i++ {
+			ec.evaluateFailover(t0.Add(time.Duration(i*2) * time.Second))
+		}
+		assert.Equal(t, exitB, ec.Snapshot(t0).ActiveExit)
+
+		// exitC recovers at 11ms (11 + max(10, 9) = 21 < 45): must hold for 3 ticks before switching.
+		health[exitC] = exitPeerHealth{HasTunnel: true, Reachable: true, RTTMs: 11}
+		ec.evaluateFailover(t0.Add(8 * time.Second))
+		ec.evaluateFailover(t0.Add(10 * time.Second))
+		assert.Equal(t, exitB, ec.Snapshot(t0).ActiveExit)
+
+		ec.evaluateFailover(t0.Add(12 * time.Second))
+		snap := ec.Snapshot(t0.Add(12 * time.Second))
+		assert.Equal(t, exitC, snap.ActiveExit)
+		assert.Contains(t, snap.LastSwitchReason, "failback")
+
+		// Small jitter must NOT flap:
+		// 1) Higher-priority exitA is slower (13ms > 11ms), so active exitC (11ms) stays.
+		// 2) Even if exitC jitters to 13ms while lower-priority exitB is 11ms,
+		//    11 + max(10, 13/5) = 21 < 13 is false, so exitC does NOT flap.
+		health[exitA] = exitPeerHealth{HasTunnel: true, Reachable: true, RTTMs: 13}
+		health[exitB] = exitPeerHealth{HasTunnel: true, Reachable: true, RTTMs: 45}
+		health[exitC] = exitPeerHealth{HasTunnel: true, Reachable: true, RTTMs: 11}
+		for i := 7; i <= 10; i++ {
+			ec.evaluateFailover(t0.Add(time.Duration(i*2) * time.Second))
+		}
+		assert.Equal(t, exitC, ec.Snapshot(t0).ActiveExit)
+
+		// Put exitA=40ms (slower higher-priority) and test exitC=13ms vs lower-priority exitB?
+		// Since exits=[exitA, exitB, exitC], make exitB active at 13ms and exitC at 11ms:
+		health[exitA] = exitPeerHealth{HasTunnel: true, Reachable: true, RTTMs: 40}
+		health[exitB] = exitPeerHealth{HasTunnel: true, Reachable: true, RTTMs: 13}
+		health[exitC] = exitPeerHealth{HasTunnel: true, Reachable: false}
+		for i := 11; i <= 13; i++ {
+			ec.evaluateFailover(t0.Add(time.Duration(i*2) * time.Second))
+		}
+		assert.Equal(t, exitB, ec.Snapshot(t0).ActiveExit)
+
+		health[exitC] = exitPeerHealth{HasTunnel: true, Reachable: true, RTTMs: 11}
+		for i := 14; i <= 18; i++ {
+			ec.evaluateFailover(t0.Add(time.Duration(i*2) * time.Second))
+		}
+		assert.Equal(t, exitB, ec.Snapshot(t0).ActiveExit)
+
+		// Cold/unmeasured higher-priority exit must NOT pull traffic off a measured healthy exit.
+		health[exitA] = exitPeerHealth{HasTunnel: false}
+		for i := 19; i <= 23; i++ {
+			ec.evaluateFailover(t0.Add(time.Duration(i*2) * time.Second))
+		}
+		assert.Equal(t, exitB, ec.Snapshot(t0).ActiveExit)
+	})
+
+	t.Run("manual SelectActiveExit is respected by auto_failback and restored after outage", func(t *testing.T) {
+		fastExit := exitA
+		midExit := exitB
+		slowExit := exitC // e.g., Germany g1 intentionally selected by user
+		health := map[netip.Addr]exitPeerHealth{
+			fastExit: {HasTunnel: true, Reachable: true, RTTMs: 11},
+			midExit:  {HasTunnel: true, Reachable: true, RTTMs: 15},
+			slowExit: {HasTunnel: true, Reachable: true, RTTMs: 55},
+		}
+		ec, err := newExitClient(exitClientOptions{
+			Config: ExitClientConfig{
+				DefaultEnabled:    true,
+				Exits:             []netip.Addr{fastExit, midExit, slowExit},
+				AutoFailover:      true,
+				AutoFailback:      true,
+				FailoverInterval:  2 * time.Second,
+				FailoverThreshold: 2,
+			},
+			Logger: test.NewLogger(),
+			Probe:  func(ip netip.Addr, _ time.Time) exitPeerHealth { return health[ip] },
+		})
+		require.NoError(t, err)
+
+		// User explicitly selects slowExit: auto_failback must NOT switch back to fastExit while slowExit is healthy.
+		require.NoError(t, ec.SelectActiveExit(slowExit))
+		for i := 1; i <= 6; i++ {
+			ec.evaluateFailover(t0.Add(time.Duration(i*2) * time.Second))
+		}
+		assert.Equal(t, slowExit, ec.Snapshot(t0).ActiveExit)
+
+		// If slowExit goes unhealthy, failover picks lowest-RTT healthy fastExit (11ms).
+		health[slowExit] = exitPeerHealth{HasTunnel: true, Reachable: false}
+		ec.evaluateFailover(t0.Add(14 * time.Second))
+		ec.evaluateFailover(t0.Add(16 * time.Second))
+		assert.Equal(t, fastExit, ec.Snapshot(t0).ActiveExit)
+
+		// Once slowExit recovers and holds for FailoverThreshold ticks, auto_failback returns to manual slowExit.
+		health[slowExit] = exitPeerHealth{HasTunnel: true, Reachable: true, RTTMs: 55}
+		ec.evaluateFailover(t0.Add(18 * time.Second))
+		assert.Equal(t, fastExit, ec.Snapshot(t0).ActiveExit) // 1 tick < threshold 2
+		ec.evaluateFailover(t0.Add(20 * time.Second))
+		snap := ec.Snapshot(t0.Add(20 * time.Second))
+		assert.Equal(t, slowExit, snap.ActiveExit)
+		assert.Contains(t, snap.LastSwitchReason, "failback")
 	})
 }

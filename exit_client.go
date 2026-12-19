@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -24,6 +25,8 @@ const (
 	defaultExitStandbyWarmupInterval = 20 * time.Second
 	defaultExitStandbyWarmupCount    = 2
 	maxExitStandbyWarmupCount        = 3
+	failbackMinRTTImproveMs          = 10.0
+	failbackMinRTTFraction           = 0.2
 )
 
 // ExitSplitRoute overrides default exit routing for destinations matching CIDR.
@@ -150,6 +153,10 @@ func (h exitPeerHealth) isHealthy() bool {
 	return true
 }
 
+func (h exitPeerHealth) hasMeasuredRTT() bool {
+	return h.HasTunnel && h.RTTMs > 0 && !math.IsNaN(h.RTTMs) && !math.IsInf(h.RTTMs, 0)
+}
+
 func failoverReasonDetail(h exitPeerHealth) string {
 	switch {
 	case !h.HasTunnel:
@@ -199,6 +206,7 @@ type exitClient struct {
 	mu                sync.Mutex
 	cfg               ExitClientConfig
 	activeExit        netip.Addr
+	manualExit        netip.Addr
 	gen               uint64
 	unhealthyTicks    int
 	lastUnhealthyAt   time.Time
@@ -385,6 +393,13 @@ func (ec *exitClient) Configure(update ExitClientUpdate) error {
 
 	ec.cfg = norm
 	ec.gen++
+	if update.ActiveExit != nil {
+		if !(*update.ActiveExit).IsValid() || nextActive != ec.manualExit {
+			ec.manualExit = netip.Addr{}
+		}
+	} else if ec.manualExit.IsValid() && !slices.Contains(norm.Exits, ec.manualExit) {
+		ec.manualExit = netip.Addr{}
+	}
 	if activeChanged {
 		ec.activeExit = nextActive
 		ec.unhealthyTicks = 0
@@ -448,6 +463,7 @@ func (ec *exitClient) SelectActiveExit(ip netip.Addr) error {
 	}
 	prev := ec.activeExit
 	ec.activeExit = addr
+	ec.manualExit = addr
 	ec.unhealthyTicks = 0
 	ec.lastUnhealthyAt = time.Time{}
 	ec.coldSince = time.Time{}
@@ -791,17 +807,13 @@ func (ec *exitClient) evaluateFailover(now time.Time) {
 	}
 	exits := slices.Clone(ec.cfg.Exits)
 	active := ec.activeExit
-	if !active.IsValid() {
-		active = exits[0]
-		ec.activeExit = active
-		ec.coldSince = time.Time{}
-		ec.publishSnapshotLocked()
-	}
 	gen := ec.gen
 	ec.mu.Unlock()
 
 	health := make(map[netip.Addr]exitPeerHealth, len(exits)+1)
-	health[active] = ec.probeFn(active, now)
+	if active.IsValid() {
+		health[active] = ec.probeFn(active, now)
+	}
 	for _, ip := range exits {
 		if _, ok := health[ip]; !ok {
 			health[ip] = ec.probeFn(ip, now)
@@ -831,6 +843,18 @@ func (ec *exitClient) coldGraceLocked() time.Duration {
 
 func (ec *exitClient) applyFailoverLocked(now time.Time, health map[netip.Addr]exitPeerHealth) (switched bool, from, to netip.Addr, reason string) {
 	active := ec.activeExit
+	if !active.IsValid() {
+		if len(ec.cfg.Exits) == 0 {
+			return false, netip.Addr{}, netip.Addr{}, ""
+		}
+		cand, ok := bestHealthyCandidate(ec.cfg.Exits, netip.Addr{}, health)
+		if !ok {
+			cand = ec.cfg.Exits[0]
+		}
+		reason = fmt.Sprintf("auto: %s selected", cand)
+		ec.switchActiveLocked(cand, reason, now)
+		return true, netip.Addr{}, cand, reason
+	}
 	threshold := ec.cfg.FailoverThreshold
 	activeHealth := health[active]
 
@@ -857,7 +881,7 @@ func (ec *exitClient) applyFailoverLocked(now time.Time, health map[netip.Addr]e
 		if ec.unhealthyTicks < threshold {
 			return false, netip.Addr{}, netip.Addr{}, ""
 		}
-		cand, ok := firstHealthyCandidate(ec.cfg.Exits, active, health)
+		cand, ok := bestHealthyCandidate(ec.cfg.Exits, active, health)
 		if !ok {
 			ec.unhealthyTicks = threshold
 			return false, netip.Addr{}, netip.Addr{}, ""
@@ -875,7 +899,21 @@ func (ec *exitClient) applyFailoverLocked(now time.Time, health map[netip.Addr]e
 		return false, netip.Addr{}, netip.Addr{}, ""
 	}
 
-	cand, ok := firstHigherPriorityHealthy(ec.cfg.Exits, active, health)
+	var cand netip.Addr
+	var ok bool
+	if ec.manualExit.IsValid() {
+		if active == ec.manualExit {
+			ec.failbackCandidate = netip.Addr{}
+			ec.failbackTicks = 0
+			return false, netip.Addr{}, netip.Addr{}, ""
+		}
+		if slices.Contains(ec.cfg.Exits, ec.manualExit) && health[ec.manualExit].isHealthy() {
+			cand = ec.manualExit
+			ok = true
+		}
+	} else {
+		cand, ok = bestFailbackCandidate(ec.cfg.Exits, active, activeHealth, health)
+	}
 	if !ok {
 		ec.failbackCandidate = netip.Addr{}
 		ec.failbackTicks = 0
@@ -890,7 +928,14 @@ func (ec *exitClient) applyFailoverLocked(now time.Time, health map[netip.Addr]e
 	if ec.failbackTicks < threshold {
 		return false, netip.Addr{}, netip.Addr{}, ""
 	}
-	reason = fmt.Sprintf("failback: %s healthy", cand)
+	candHealth := health[cand]
+	if cand == ec.manualExit {
+		reason = fmt.Sprintf("failback: %s healthy (manual)", cand)
+	} else if activeHealth.hasMeasuredRTT() && candHealth.hasMeasuredRTT() {
+		reason = fmt.Sprintf("failback: %s healthy (%.1fms vs %.1fms)", cand, candHealth.RTTMs, activeHealth.RTTMs)
+	} else {
+		reason = fmt.Sprintf("failback: %s healthy", cand)
+	}
 	ec.switchActiveLocked(cand, reason, now)
 	return true, active, cand, reason
 }
@@ -907,30 +952,108 @@ func (ec *exitClient) switchActiveLocked(next netip.Addr, reason string, now tim
 	ec.publishSnapshotLocked()
 }
 
-func firstHealthyCandidate(exits []netip.Addr, skip netip.Addr, health map[netip.Addr]exitPeerHealth) (netip.Addr, bool) {
+// bestHealthyCandidate picks the lowest-RTT healthy exit != skip from exits.
+// Candidates with a measured RTT (HasTunnel && RTTMs > 0) are preferred over
+// unmeasured healthy candidates, with ties broken by configured exits order.
+func bestHealthyCandidate(exits []netip.Addr, skip netip.Addr, health map[netip.Addr]exitPeerHealth) (netip.Addr, bool) {
+	var bestMeasured, firstUnmeasured netip.Addr
+	var bestRTT float64
+	var haveMeasured, haveUnmeasured bool
+
 	for _, ip := range exits {
 		if ip == skip {
 			continue
 		}
-		if health[ip].isHealthy() {
-			return ip, true
+		h := health[ip]
+		if !h.isHealthy() {
+			continue
 		}
+		if h.hasMeasuredRTT() {
+			if !haveMeasured || h.RTTMs < bestRTT {
+				bestMeasured = ip
+				bestRTT = h.RTTMs
+				haveMeasured = true
+			}
+			continue
+		}
+		if !haveUnmeasured {
+			firstUnmeasured = ip
+			haveUnmeasured = true
+		}
+	}
+	if haveMeasured {
+		return bestMeasured, true
+	}
+	if haveUnmeasured {
+		return firstUnmeasured, true
 	}
 	return netip.Addr{}, false
 }
 
-func firstHigherPriorityHealthy(exits []netip.Addr, active netip.Addr, health map[netip.Addr]exitPeerHealth) (netip.Addr, bool) {
-	limit := slices.Index(exits, active)
-	if limit == 0 {
-		return netip.Addr{}, false
-	}
-	if limit < 0 {
-		limit = len(exits)
-	}
-	for _, ip := range exits[:limit] {
-		if health[ip].isHealthy() {
-			return ip, true
+// bestFailbackCandidate picks a better healthy candidate when auto_failback is
+// enabled in automatic mode. A candidate qualifies if:
+//   - it has higher priority in exits than active and its RTT is no worse than
+//     active (measured <= activeRTT, or unmeasured when active is unmeasured, or
+//     measured when active is unmeasured), OR
+//   - both candidate and active have measured RTT and the candidate is faster
+//     beyond hysteresis: candRTT + max(10ms, activeRTT/5) < activeRTT.
+//
+// Among qualifying candidates, measured exits with lowest RTT win (tie-break by
+// configured exits order), falling back to unmeasured candidates in order.
+func bestFailbackCandidate(exits []netip.Addr, active netip.Addr, activeHealth exitPeerHealth, health map[netip.Addr]exitPeerHealth) (netip.Addr, bool) {
+	activeIdx := slices.Index(exits, active)
+	activeMeasured := activeHealth.hasMeasuredRTT()
+
+	var bestMeasured, firstUnmeasured netip.Addr
+	var bestRTT float64
+	var haveMeasured, haveUnmeasured bool
+
+	for i, ip := range exits {
+		if ip == active {
+			continue
 		}
+		h := health[ip]
+		if !h.isHealthy() {
+			continue
+		}
+		higherPriority := activeIdx < 0 || i < activeIdx
+		candMeasured := h.hasMeasuredRTT()
+
+		qualifies := false
+		if candMeasured && activeMeasured {
+			if higherPriority && h.RTTMs <= activeHealth.RTTMs {
+				qualifies = true
+			} else {
+				margin := max(failbackMinRTTImproveMs, activeHealth.RTTMs*failbackMinRTTFraction)
+				if h.RTTMs+margin < activeHealth.RTTMs {
+					qualifies = true
+				}
+			}
+		} else if higherPriority && !activeMeasured {
+			qualifies = true
+		}
+
+		if !qualifies {
+			continue
+		}
+		if candMeasured {
+			if !haveMeasured || h.RTTMs < bestRTT {
+				bestMeasured = ip
+				bestRTT = h.RTTMs
+				haveMeasured = true
+			}
+			continue
+		}
+		if !haveUnmeasured {
+			firstUnmeasured = ip
+			haveUnmeasured = true
+		}
+	}
+	if haveMeasured {
+		return bestMeasured, true
+	}
+	if haveUnmeasured {
+		return firstUnmeasured, true
 	}
 	return netip.Addr{}, false
 }

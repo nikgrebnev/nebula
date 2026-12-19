@@ -63,8 +63,16 @@ present):
 multiple exit nodes. NATed client connections break if packets from a flow
 bounce between two egress public IPs. Only one exit gateway carries default
 traffic at a time; lower-priority exits in the queue act as warm standby and
-take over automatically on consecutive health failures (`auto_failover`), with
-optional sticky standby (`auto_failback: false` by default).
+take over automatically on consecutive health failures (`auto_failover`), picking
+the healthy candidate with the lowest measured RTT (falling back to configured
+`exits` order on ties or when no candidate has a measured RTT). With
+`auto_failback: true`, automatic mode switches back after consecutive healthy
+ticks (`failover_threshold`) when a higher-priority exit is no worse in RTT or
+any healthy measured exit beats the active exit beyond hysteresis (`candRTT +
+max(10ms, activeRTT/5) < activeRTT`), while honoring explicit manual selections
+from `SelectActiveExit` (keeping a healthy manually selected exit active, and
+returning to it after an outage once it recovers). With `auto_failback: false`
+(default), failover stays on the selected standby exit.
 
 Switching the active exit (`POST /api/exit/select`) swaps the userspace route
 atomically inside Nebula without tearing down host routes, PF killswitch, or DNS.
