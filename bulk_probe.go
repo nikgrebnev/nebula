@@ -524,6 +524,11 @@ sendLoop:
 		if cm.bulkProbeGate.Load() && cm.linkReporter != nil {
 			cm.linkReporter.Nudge()
 		}
+		if (res.State == "cut" || res.State == "fail") && cm.intf != nil && cm.intf.exitClient != nil && len(hostinfo.vpnAddrs) > 0 {
+			if curKey, haveCur := hostinfo.currentPathKey(); haveCur && key == curKey {
+				cm.intf.exitClient.NotifyPeerDegraded(hostinfo.vpnAddrs[0])
+			}
+		}
 	}
 	return res, ok
 }

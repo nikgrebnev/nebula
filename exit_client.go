@@ -14,12 +14,16 @@ import (
 
 	"github.com/gaissmai/bart"
 	"github.com/slackhq/nebula/config"
+	"github.com/slackhq/nebula/header"
 )
 
 const (
-	defaultExitFailoverInterval  = 3 * time.Second
-	defaultExitFailoverThreshold = 3
-	minExitColdGrace             = 15 * time.Second
+	defaultExitFailoverInterval      = 3 * time.Second
+	defaultExitFailoverThreshold     = 3
+	minExitColdGrace                 = 15 * time.Second
+	defaultExitStandbyWarmupInterval = 20 * time.Second
+	defaultExitStandbyWarmupCount    = 2
+	maxExitStandbyWarmupCount        = 3
 )
 
 // ExitSplitRoute overrides default exit routing for destinations matching CIDR.
@@ -35,27 +39,31 @@ type ExitSplitRoute struct {
 // gateway routing and CIDR split policies. Traffic is never ECMP-balanced across
 // exits; only one exit is active for default traffic at any time.
 type ExitClientConfig struct {
-	DefaultEnabled    bool
-	Exits             []netip.Addr
-	AutoFailover      bool
-	AutoFailback      bool
-	FailoverInterval  time.Duration
-	FailoverThreshold int
-	SplitRoutes       []ExitSplitRoute
+	DefaultEnabled        bool
+	Exits                 []netip.Addr
+	AutoFailover          bool
+	AutoFailback          bool
+	FailoverInterval      time.Duration
+	FailoverThreshold     int
+	StandbyWarmupInterval time.Duration
+	StandbyWarmupCount    int
+	SplitRoutes           []ExitSplitRoute
 }
 
 // ExitClientUpdate carries a partial or full runtime update for exitClient.
 // Nil pointer fields retain their current values; non-nil slice pointers replace
 // the list (an empty non-nil slice clears it).
 type ExitClientUpdate struct {
-	DefaultEnabled    *bool             `json:"defaultEnabled,omitempty"`
-	Exits             *[]netip.Addr     `json:"exits,omitempty"`
-	ActiveExit        *netip.Addr       `json:"activeExit,omitempty"`
-	AutoFailover      *bool             `json:"autoFailover,omitempty"`
-	AutoFailback      *bool             `json:"autoFailback,omitempty"`
-	FailoverInterval  *time.Duration    `json:"failoverInterval,omitempty"`
-	FailoverThreshold *int              `json:"failoverThreshold,omitempty"`
-	SplitRoutes       *[]ExitSplitRoute `json:"splitRoutes,omitempty"`
+	DefaultEnabled        *bool             `json:"defaultEnabled,omitempty"`
+	Exits                 *[]netip.Addr     `json:"exits,omitempty"`
+	ActiveExit            *netip.Addr       `json:"activeExit,omitempty"`
+	AutoFailover          *bool             `json:"autoFailover,omitempty"`
+	AutoFailback          *bool             `json:"autoFailback,omitempty"`
+	FailoverInterval      *time.Duration    `json:"failoverInterval,omitempty"`
+	FailoverThreshold     *int              `json:"failoverThreshold,omitempty"`
+	StandbyWarmupInterval *time.Duration    `json:"standbyWarmupInterval,omitempty"`
+	StandbyWarmupCount    *int              `json:"standbyWarmupCount,omitempty"`
+	SplitRoutes           *[]ExitSplitRoute `json:"splitRoutes,omitempty"`
 }
 
 // ExitNodeView is a live view of one candidate exit gateway (from mesh map
@@ -82,17 +90,19 @@ type ExitNodeView struct {
 // ExitClientSnapshot is an immutable point-in-time view of exitClient state and
 // enriched candidate exit health for runtime control APIs and the web panel.
 type ExitClientSnapshot struct {
-	DefaultEnabled    bool             `json:"defaultEnabled"`
-	ActiveExit        netip.Addr       `json:"activeExit,omitzero"`
-	Exits             []netip.Addr     `json:"exits"`
-	AutoFailover      bool             `json:"autoFailover"`
-	AutoFailback      bool             `json:"autoFailback"`
-	FailoverInterval  time.Duration    `json:"failoverInterval"`
-	FailoverThreshold int              `json:"failoverThreshold"`
-	LastSwitchReason  string           `json:"lastSwitchReason,omitempty"`
-	LastSwitchAt      time.Time        `json:"lastSwitchAt,omitzero"`
-	SplitRoutes       []ExitSplitRoute `json:"splitRoutes"`
-	AvailableExits    []ExitNodeView   `json:"availableExits"`
+	DefaultEnabled        bool             `json:"defaultEnabled"`
+	ActiveExit            netip.Addr       `json:"activeExit,omitzero"`
+	Exits                 []netip.Addr     `json:"exits"`
+	AutoFailover          bool             `json:"autoFailover"`
+	AutoFailback          bool             `json:"autoFailback"`
+	FailoverInterval      time.Duration    `json:"failoverInterval"`
+	FailoverThreshold     int              `json:"failoverThreshold"`
+	StandbyWarmupInterval time.Duration    `json:"standbyWarmupInterval"`
+	StandbyWarmupCount    int              `json:"standbyWarmupCount"`
+	LastSwitchReason      string           `json:"lastSwitchReason,omitempty"`
+	LastSwitchAt          time.Time        `json:"lastSwitchAt,omitzero"`
+	SplitRoutes           []ExitSplitRoute `json:"splitRoutes"`
+	AvailableExits        []ExitNodeView   `json:"availableExits"`
 }
 
 // statusExitClient reports live exit_client state for /status.json when configured.
@@ -170,17 +180,19 @@ type exitClientOptions struct {
 	MapNodes func(now time.Time) []exitNatMapNode
 	IsSelf   func(ip netip.Addr) bool
 	OnChange func(ExitClientSnapshot)
+	WarmPeer func(ip netip.Addr)
 }
 
 // exitClient manages strict single-exit Active-Standby failover and longest-prefix
 // split routing on a Nebula client node.
 type exitClient struct {
-	l        *slog.Logger
-	nowFn    func() time.Time
-	probeFn  func(ip netip.Addr, now time.Time) exitPeerHealth
-	mapFn    func(now time.Time) []exitNatMapNode
-	isSelfFn func(ip netip.Addr) bool
-	onChange func(ExitClientSnapshot)
+	l          *slog.Logger
+	nowFn      func() time.Time
+	probeFn    func(ip netip.Addr, now time.Time) exitPeerHealth
+	mapFn      func(now time.Time) []exitNatMapNode
+	isSelfFn   func(ip netip.Addr) bool
+	onChange   func(ExitClientSnapshot)
+	warmPeerFn func(ip netip.Addr)
 
 	routeSnap atomic.Pointer[exitRouteSnapshot]
 
@@ -189,26 +201,30 @@ type exitClient struct {
 	activeExit        netip.Addr
 	gen               uint64
 	unhealthyTicks    int
+	lastUnhealthyAt   time.Time
 	coldSince         time.Time
 	failbackCandidate netip.Addr
 	failbackTicks     int
 	lastSwitchReason  string
 	lastSwitchAt      time.Time
 
-	started bool
-	closed  bool
-	stopCh  chan struct{}
-	wakeCh  chan struct{}
-	wg      sync.WaitGroup
+	started    bool
+	closed     bool
+	stopCh     chan struct{}
+	wakeCh     chan struct{}
+	degradedCh chan struct{}
+	wg         sync.WaitGroup
 }
 
 func defaultExitClientConfig() ExitClientConfig {
 	return ExitClientConfig{
-		DefaultEnabled:    false,
-		AutoFailover:      true,
-		AutoFailback:      false,
-		FailoverInterval:  defaultExitFailoverInterval,
-		FailoverThreshold: defaultExitFailoverThreshold,
+		DefaultEnabled:        false,
+		AutoFailover:          true,
+		AutoFailback:          false,
+		FailoverInterval:      defaultExitFailoverInterval,
+		FailoverThreshold:     defaultExitFailoverThreshold,
+		StandbyWarmupInterval: defaultExitStandbyWarmupInterval,
+		StandbyWarmupCount:    defaultExitStandbyWarmupCount,
 	}
 }
 
@@ -235,15 +251,17 @@ func newExitClient(opts exitClientOptions) (*exitClient, error) {
 	}
 
 	ec := &exitClient{
-		l:        l,
-		nowFn:    nowFn,
-		probeFn:  probeFn,
-		mapFn:    mapFn,
-		isSelfFn: opts.IsSelf,
-		onChange: opts.OnChange,
-		cfg:      cfg,
-		stopCh:   make(chan struct{}),
-		wakeCh:   make(chan struct{}, 1),
+		l:          l,
+		nowFn:      nowFn,
+		probeFn:    probeFn,
+		mapFn:      mapFn,
+		isSelfFn:   opts.IsSelf,
+		onChange:   opts.OnChange,
+		warmPeerFn: opts.WarmPeer,
+		cfg:        cfg,
+		stopCh:     make(chan struct{}),
+		wakeCh:     make(chan struct{}, 1),
+		degradedCh: make(chan struct{}, 1),
 	}
 	if len(cfg.Exits) > 0 {
 		ec.activeExit = cfg.Exits[0]
@@ -253,6 +271,11 @@ func newExitClient(opts exitClientOptions) (*exitClient, error) {
 }
 
 func newExitClientForInterface(l *slog.Logger, c *config.C, ifce *Interface, initial ExitClientConfig) (*exitClient, error) {
+	// Reusable goroutine-local buffers for zero-alloc standby keepalive/warmup probes.
+	var warmMu sync.Mutex
+	warmNB := make([]byte, 12)
+	warmOut := make([]byte, mtu)
+
 	ec, err := newExitClient(exitClientOptions{
 		Config: initial,
 		Logger: l,
@@ -267,6 +290,14 @@ func newExitClientForInterface(l *slog.Logger, c *config.C, ifce *Interface, ini
 		},
 		IsSelf: func(ip netip.Addr) bool {
 			return ifce != nil && ifce.myVpnAddrsTable != nil && ifce.myVpnAddrsTable.Contains(ip)
+		},
+		WarmPeer: func(ip netip.Addr) {
+			if ifce == nil || !ip.IsValid() {
+				return
+			}
+			warmMu.Lock()
+			ifce.SendMessageToVpnAddr(header.Test, header.TestRequest, ip, nil, warmNB, warmOut)
+			warmMu.Unlock()
 		},
 	})
 	if err != nil {
@@ -330,6 +361,12 @@ func (ec *exitClient) Configure(update ExitClientUpdate) error {
 	if update.FailoverThreshold != nil {
 		next.FailoverThreshold = *update.FailoverThreshold
 	}
+	if update.StandbyWarmupInterval != nil {
+		next.StandbyWarmupInterval = *update.StandbyWarmupInterval
+	}
+	if update.StandbyWarmupCount != nil {
+		next.StandbyWarmupCount = *update.StandbyWarmupCount
+	}
 	if update.SplitRoutes != nil {
 		next.SplitRoutes = slices.Clone(*update.SplitRoutes)
 	}
@@ -351,6 +388,7 @@ func (ec *exitClient) Configure(update ExitClientUpdate) error {
 	if activeChanged {
 		ec.activeExit = nextActive
 		ec.unhealthyTicks = 0
+		ec.lastUnhealthyAt = time.Time{}
 		ec.coldSince = time.Time{}
 		ec.failbackCandidate = netip.Addr{}
 		ec.failbackTicks = 0
@@ -411,6 +449,7 @@ func (ec *exitClient) SelectActiveExit(ip netip.Addr) error {
 	prev := ec.activeExit
 	ec.activeExit = addr
 	ec.unhealthyTicks = 0
+	ec.lastUnhealthyAt = time.Time{}
 	ec.coldSince = time.Time{}
 	ec.failbackCandidate = netip.Addr{}
 	ec.failbackTicks = 0
@@ -453,17 +492,19 @@ func (ec *exitClient) Snapshot(now time.Time) ExitClientSnapshot {
 	}
 
 	return ExitClientSnapshot{
-		DefaultEnabled:    cfg.DefaultEnabled,
-		ActiveExit:        active,
-		Exits:             exits,
-		AutoFailover:      cfg.AutoFailover,
-		AutoFailback:      cfg.AutoFailback,
-		FailoverInterval:  cfg.FailoverInterval,
-		FailoverThreshold: cfg.FailoverThreshold,
-		LastSwitchReason:  reason,
-		LastSwitchAt:      switchAt,
-		SplitRoutes:       routes,
-		AvailableExits:    ec.buildAvailableExits(exits, active, now),
+		DefaultEnabled:        cfg.DefaultEnabled,
+		ActiveExit:            active,
+		Exits:                 exits,
+		AutoFailover:          cfg.AutoFailover,
+		AutoFailback:          cfg.AutoFailback,
+		FailoverInterval:      cfg.FailoverInterval,
+		FailoverThreshold:     cfg.FailoverThreshold,
+		StandbyWarmupInterval: cfg.StandbyWarmupInterval,
+		StandbyWarmupCount:    cfg.StandbyWarmupCount,
+		LastSwitchReason:      reason,
+		LastSwitchAt:          switchAt,
+		SplitRoutes:           routes,
+		AvailableExits:        ec.buildAvailableExits(exits, active, now),
 	}
 }
 
@@ -595,13 +636,13 @@ func (ec *exitClient) Close() error {
 	return nil
 }
 
-func (ec *exitClient) monitorSchedule() (time.Duration, bool) {
+func (ec *exitClient) monitorSchedule() (interval, warmup time.Duration, active bool) {
 	ec.mu.Lock()
 	defer ec.mu.Unlock()
 	if !ec.cfg.DefaultEnabled || !ec.cfg.AutoFailover || len(ec.cfg.Exits) < 2 {
-		return 0, false
+		return 0, 0, false
 	}
-	return ec.cfg.FailoverInterval, true
+	return ec.cfg.FailoverInterval, ec.cfg.StandbyWarmupInterval, true
 }
 
 func (ec *exitClient) nudgeMonitor() {
@@ -611,27 +652,50 @@ func (ec *exitClient) nudgeMonitor() {
 	}
 }
 
+// NotifyPeerDegraded wakes the failover monitor immediately when the active exit
+// peer enters pendingDeletion or fails a 32KB bulk probe, avoiding waiting for
+// the next failover_interval tick.
+func (ec *exitClient) NotifyPeerDegraded(vpnIP netip.Addr) {
+	if ec == nil || !vpnIP.IsValid() {
+		return
+	}
+	snap := ec.routeSnap.Load()
+	if snap == nil || !snap.defaultEnabled || snap.activeExit != vpnIP.Unmap() {
+		return
+	}
+	select {
+	case ec.degradedCh <- struct{}{}:
+	default:
+	}
+}
+
+func stopExitTimer(t **time.Timer) {
+	if *t == nil {
+		return
+	}
+	if !(*t).Stop() {
+		select {
+		case <-(*t).C:
+		default:
+		}
+	}
+	*t = nil
+}
+
 func (ec *exitClient) monitorLoop(ctx context.Context) {
 	defer ec.wg.Done()
-	var timer *time.Timer
-	stopTimer := func() {
-		if timer == nil {
-			return
-		}
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
-		}
-		timer = nil
-	}
-	defer stopTimer()
+	var failoverTimer, warmupTimer *time.Timer
+	var curFailoverInterval, curWarmupInterval time.Duration
+	defer stopExitTimer(&failoverTimer)
+	defer stopExitTimer(&warmupTimer)
 
 	for {
-		interval, active := ec.monitorSchedule()
+		interval, warmupInterval, active := ec.monitorSchedule()
 		if !active {
-			stopTimer()
+			stopExitTimer(&failoverTimer)
+			stopExitTimer(&warmupTimer)
+			curFailoverInterval = 0
+			curWarmupInterval = 0
 			select {
 			case <-ctx.Done():
 				return
@@ -639,12 +703,29 @@ func (ec *exitClient) monitorLoop(ctx context.Context) {
 				return
 			case <-ec.wakeCh:
 				continue
+			case <-ec.degradedCh:
+				continue
 			}
 		}
-		if timer == nil {
-			timer = time.NewTimer(interval)
+		if failoverTimer == nil || curFailoverInterval != interval {
+			stopExitTimer(&failoverTimer)
+			failoverTimer = time.NewTimer(interval)
+			curFailoverInterval = interval
+		}
+		if warmupInterval > 0 && ec.warmPeerFn != nil {
+			if warmupTimer == nil || curWarmupInterval != warmupInterval {
+				stopExitTimer(&warmupTimer)
+				warmupTimer = time.NewTimer(warmupInterval)
+				curWarmupInterval = warmupInterval
+			}
 		} else {
-			timer.Reset(interval)
+			stopExitTimer(&warmupTimer)
+			curWarmupInterval = 0
+		}
+
+		var warmupC <-chan time.Time
+		if warmupTimer != nil {
+			warmupC = warmupTimer.C
 		}
 		select {
 		case <-ctx.Done():
@@ -652,12 +733,46 @@ func (ec *exitClient) monitorLoop(ctx context.Context) {
 		case <-ec.stopCh:
 			return
 		case <-ec.wakeCh:
-			stopTimer()
+			stopExitTimer(&failoverTimer)
 			continue
-		case <-timer.C:
-			timer = nil
+		case <-ec.degradedCh:
+			stopExitTimer(&failoverTimer)
 			ec.evaluateFailover(ec.now())
+		case <-failoverTimer.C:
+			failoverTimer = nil
+			ec.evaluateFailover(ec.now())
+		case <-warmupC:
+			warmupTimer = nil
+			ec.warmStandbyExits()
 		}
+	}
+}
+
+// warmStandbyExits sends a lightweight probe to the top standby exits so their
+// tunnels and path_probe stats remain warm and failover requires zero handshake RTT.
+func (ec *exitClient) warmStandbyExits() {
+	ec.mu.Lock()
+	if !ec.cfg.DefaultEnabled || !ec.cfg.AutoFailover || len(ec.cfg.Exits) < 2 ||
+		ec.cfg.StandbyWarmupInterval <= 0 || ec.cfg.StandbyWarmupCount <= 0 || ec.warmPeerFn == nil {
+		ec.mu.Unlock()
+		return
+	}
+	limit := min(ec.cfg.StandbyWarmupCount, len(ec.cfg.Exits)-1)
+	targets := make([]netip.Addr, 0, limit)
+	for _, ip := range ec.cfg.Exits {
+		if ip == ec.activeExit {
+			continue
+		}
+		targets = append(targets, ip)
+		if len(targets) >= limit {
+			break
+		}
+	}
+	warmFn := ec.warmPeerFn
+	ec.mu.Unlock()
+
+	for _, ip := range targets {
+		warmFn(ip)
 	}
 }
 
@@ -667,6 +782,7 @@ func (ec *exitClient) evaluateFailover(now time.Time) {
 	ec.mu.Lock()
 	if !ec.cfg.DefaultEnabled || !ec.cfg.AutoFailover || len(ec.cfg.Exits) < 2 {
 		ec.unhealthyTicks = 0
+		ec.lastUnhealthyAt = time.Time{}
 		ec.coldSince = time.Time{}
 		ec.failbackCandidate = netip.Addr{}
 		ec.failbackTicks = 0
@@ -733,7 +849,11 @@ func (ec *exitClient) applyFailoverLocked(now time.Time, health map[netip.Addr]e
 	if !activeHealthy {
 		ec.failbackCandidate = netip.Addr{}
 		ec.failbackTicks = 0
-		ec.unhealthyTicks++
+		minSpacing := ec.cfg.FailoverInterval / 2
+		if ec.unhealthyTicks == 0 || ec.lastUnhealthyAt.IsZero() || now.Sub(ec.lastUnhealthyAt) >= minSpacing {
+			ec.unhealthyTicks++
+			ec.lastUnhealthyAt = now
+		}
 		if ec.unhealthyTicks < threshold {
 			return false, netip.Addr{}, netip.Addr{}, ""
 		}
@@ -748,6 +868,7 @@ func (ec *exitClient) applyFailoverLocked(now time.Time, health map[netip.Addr]e
 	}
 
 	ec.unhealthyTicks = 0
+	ec.lastUnhealthyAt = time.Time{}
 	if !ec.cfg.AutoFailback {
 		ec.failbackCandidate = netip.Addr{}
 		ec.failbackTicks = 0
@@ -777,6 +898,7 @@ func (ec *exitClient) applyFailoverLocked(now time.Time, health map[netip.Addr]e
 func (ec *exitClient) switchActiveLocked(next netip.Addr, reason string, now time.Time) {
 	ec.activeExit = next
 	ec.unhealthyTicks = 0
+	ec.lastUnhealthyAt = time.Time{}
 	ec.coldSince = time.Time{}
 	ec.failbackCandidate = netip.Addr{}
 	ec.failbackTicks = 0
@@ -853,13 +975,15 @@ func (ec *exitClient) ReloadConfig(c *config.C, r *config.Reload) {
 	exits := cfg.Exits
 	routes := cfg.SplitRoutes
 	err = ec.Configure(ExitClientUpdate{
-		DefaultEnabled:    &cfg.DefaultEnabled,
-		Exits:             &exits,
-		AutoFailover:      &cfg.AutoFailover,
-		AutoFailback:      &cfg.AutoFailback,
-		FailoverInterval:  &cfg.FailoverInterval,
-		FailoverThreshold: &cfg.FailoverThreshold,
-		SplitRoutes:       &routes,
+		DefaultEnabled:        &cfg.DefaultEnabled,
+		Exits:                 &exits,
+		AutoFailover:          &cfg.AutoFailover,
+		AutoFailback:          &cfg.AutoFailback,
+		FailoverInterval:      &cfg.FailoverInterval,
+		FailoverThreshold:     &cfg.FailoverThreshold,
+		StandbyWarmupInterval: &cfg.StandbyWarmupInterval,
+		StandbyWarmupCount:    &cfg.StandbyWarmupCount,
+		SplitRoutes:           &routes,
 	})
 	if err != nil {
 		ec.l.Error("Failed to apply reloaded exit_client config, keeping previous policy", "error", err)
@@ -959,6 +1083,12 @@ func parseExitClientConfig(c *config.C) (ExitClientConfig, error) {
 	if cfg.FailoverThreshold, err = parseExitNatPosInt(c, "exit_client.failover_threshold", defaultExitFailoverThreshold); err != nil {
 		return cfg, err
 	}
+	if cfg.StandbyWarmupInterval, err = parseExitClientNonNegDuration(c, "exit_client.standby_warmup_interval", defaultExitStandbyWarmupInterval); err != nil {
+		return cfg, err
+	}
+	if cfg.StandbyWarmupCount, err = parseExitNatPosInt(c, "exit_client.standby_warmup_count", defaultExitStandbyWarmupCount); err != nil {
+		return cfg, err
+	}
 	if cfg.Exits, err = parseExitClientExits(c); err != nil {
 		return cfg, err
 	}
@@ -966,6 +1096,44 @@ func parseExitClientConfig(c *config.C) (ExitClientConfig, error) {
 		return cfg, err
 	}
 	return normalizeExitClientConfig(cfg, nil)
+}
+
+func parseExitClientNonNegDuration(c *config.C, key string, def time.Duration) (time.Duration, error) {
+	raw := c.Get(key)
+	if raw == nil {
+		return def, nil
+	}
+	switch v := raw.(type) {
+	case int:
+		if v == 0 {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("%s must be a duration string or 0, got %d", key, v)
+	case int64:
+		if v == 0 {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("%s must be a duration string or 0, got %d", key, v)
+	case uint64:
+		if v == 0 {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("%s must be a duration string or 0, got %d", key, v)
+	case string:
+		if v == "0" {
+			return 0, nil
+		}
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return 0, fmt.Errorf("%s: %w", key, err)
+		}
+		if d < 0 {
+			return 0, fmt.Errorf("%s must be >= 0, got %s", key, d)
+		}
+		return d, nil
+	default:
+		return 0, fmt.Errorf("%s must be a duration string or 0, got %T", key, raw)
+	}
 }
 
 func parseExitClientExits(c *config.C) ([]netip.Addr, error) {
@@ -1069,6 +1237,16 @@ func normalizeExitClientConfig(in ExitClientConfig, isSelf func(netip.Addr) bool
 		out.FailoverThreshold = defaultExitFailoverThreshold
 	} else if out.FailoverThreshold < 0 {
 		return ExitClientConfig{}, fmt.Errorf("failover_threshold must be > 0, got %d", out.FailoverThreshold)
+	}
+	if out.StandbyWarmupInterval < 0 {
+		return ExitClientConfig{}, fmt.Errorf("standby_warmup_interval must be >= 0, got %s", out.StandbyWarmupInterval)
+	}
+	if out.StandbyWarmupCount == 0 {
+		out.StandbyWarmupCount = defaultExitStandbyWarmupCount
+	} else if out.StandbyWarmupCount < 0 {
+		return ExitClientConfig{}, fmt.Errorf("standby_warmup_count must be > 0, got %d", out.StandbyWarmupCount)
+	} else if out.StandbyWarmupCount > maxExitStandbyWarmupCount {
+		out.StandbyWarmupCount = maxExitStandbyWarmupCount
 	}
 
 	if len(in.Exits) > 0 {

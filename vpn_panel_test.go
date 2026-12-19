@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -30,6 +32,7 @@ type mockVpnOSDriver struct {
 	applyErr     error
 	status       vpnOSStatus
 	extIP        vpnExternalIPResult
+	onApply      chan vpnOSApplyRequest
 }
 
 func newMockVpnOSDriver() *mockVpnOSDriver {
@@ -68,16 +71,23 @@ func (m *mockVpnOSDriver) Recover() error {
 
 func (m *mockVpnOSDriver) Apply(req vpnOSApplyRequest) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.applyCalls = append(m.applyCalls, req)
-	if m.applyErr != nil {
-		return m.applyErr
+	err := m.applyErr
+	ch := m.onApply
+	if err == nil {
+		m.status.KillswitchActive = req.Killswitch
+		m.status.IPv6Blocked = req.BlockIPv6
+		m.status.DNSActive = req.ManageDNS
+		m.status.AppliedDNS = addrsToStrings(req.DNSServers)
 	}
-	m.status.KillswitchActive = req.Killswitch
-	m.status.IPv6Blocked = req.BlockIPv6
-	m.status.DNSActive = req.ManageDNS
-	m.status.AppliedDNS = addrsToStrings(req.DNSServers)
-	return nil
+	m.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- req:
+		default:
+		}
+	}
+	return err
 }
 
 func (m *mockVpnOSDriver) Restore() error {
@@ -148,6 +158,7 @@ func newTestVpnPanel(t *testing.T, driver vpnOSDriver) (*vpnPanel, *exitClient) 
 	cfg := defaultVpnPanelConfig()
 	cfg.Enabled = true
 	cfg.Listen = "127.0.0.1:0"
+	cfg.StateDir = t.TempDir()
 	p, err := newVpnPanelFromConfig(context.Background(), l, nil, ctrl, cfg, driver)
 	require.NoError(t, err)
 	return p, ec
@@ -384,6 +395,7 @@ vpn_panel:
 `))
 	cfg, err := parseVpnPanelConfig(c)
 	require.NoError(t, err)
+	cfg.StateDir = t.TempDir()
 
 	drv := newMockVpnOSDriver()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -408,10 +420,11 @@ vpn_panel:
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	_ = resp.Body.Close()
 
-	// Live reload updates dns and bypass_cidrs, and flags listen as restart-required.
+	// Live reload updates always_on, dns, and bypass_cidrs, and flags listen as restart-required.
 	res := c.ReloadConfigString(`
 vpn_panel:
   enabled: true
+  always_on: true
   listen: 127.0.0.1:4299
   dns:
     - 9.9.9.9
@@ -421,6 +434,7 @@ vpn_panel:
 	require.NoError(t, res.Err)
 	assert.True(t, res.RestartRequired)
 	p.mu.Lock()
+	assert.True(t, p.alwaysOn)
 	assert.Equal(t, []netip.Addr{netip.MustParseAddr("9.9.9.9")}, p.dnsServers)
 	assert.Equal(t, []netip.Prefix{netip.MustParsePrefix("10.10.0.0/16")}, p.bypassCIDRs)
 	p.mu.Unlock()
@@ -587,5 +601,223 @@ func TestVpnPanel_PFAndUnderlayCollection(t *testing.T) {
 		assert.False(t, isLoopbackHostHeader("[::1]", "4288"))
 		assert.False(t, isLoopbackHostHeader("127.0.0.1:9999", "4288"))
 		assert.True(t, isLoopbackHostHeader("127.0.0.1", ""))
+	})
+}
+
+func TestVpnPanel_AlwaysOnRestartAndRestore(t *testing.T) {
+	ignore := goleak.IgnoreCurrent()
+	defer goleak.VerifyNone(t, ignore)
+
+	stateDir := t.TempDir()
+	newPanelWithStateDir := func(drv vpnOSDriver) (*vpnPanel, *exitClient) {
+		p, ec := newTestVpnPanel(t, drv)
+		p.cfg.StateDir = stateDir
+		p.netChangeDebounce = 0
+		return p, ec
+	}
+	postJSON := func(p *vpnPanel, path string, payload any) *httptest.ResponseRecorder {
+		p.mu.Lock()
+		host := p.boundAddr
+		p.mu.Unlock()
+		if host == "" {
+			host = "127.0.0.1:4288"
+		}
+		b, err := json.Marshal(payload)
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPost, "http://"+host+path, bytes.NewReader(b))
+		req.Host = host
+		req.Header.Set("X-Nebula-Token", p.csrfToken)
+		req.Header.Set("Origin", "http://"+host)
+		rec := httptest.NewRecorder()
+		p.handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Run #1: enable Always-On + VPN + Killswitch + DNS + select exit + split route.
+	drv1 := newMockVpnOSDriver()
+	p1, _ := newPanelWithStateDir(drv1)
+	p1.Start()
+	defer func() { _ = p1.Close() }()
+	assert.Equal(t, 1, drv1.recoverCalls, "initial startup without desired.json should call Recover")
+
+	rec := postJSON(p1, "/api/vpn", map[string]any{
+		"alwaysOn":       true,
+		"defaultEnabled": true,
+		"killswitch":     true,
+		"blockIPv6":      true,
+		"manageDNS":      true,
+		"dnsServers":     []string{"1.1.1.1"},
+		"bypassCIDRs":    []string{"192.168.0.0/24"},
+	})
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	rec = postJSON(p1, "/api/exit/select", map[string]any{"exit": "10.42.0.11"})
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	rec = postJSON(p1, "/api/split", map[string]any{
+		"splitRoutes": []map[string]any{
+			{"cidr": "203.0.113.0/24", "via": "10.42.0.10", "comment": "pin"},
+		},
+	})
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	// Verify desired.json persisted atomically with mode 0600.
+	info, err := os.Stat(filepath.Join(stateDir, vpnPanelDesiredStateFile))
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+
+	// Close with AlwaysOn && Killswitch MUST NOT call Restore() (zero-leak restart).
+	require.NoError(t, p1.Close())
+	assert.Equal(t, 0, drv1.restoreCalls)
+
+	// Run #2: fresh panel sees desired.json with AlwaysOn=true -> skips Recover(),
+	// restores exitClient state, and calls Apply() in-place.
+	drv2 := newMockVpnOSDriver()
+	p2, ec2 := newPanelWithStateDir(drv2)
+	p2.Start()
+	defer func() { _ = p2.Close() }()
+	assert.Equal(t, 0, drv2.recoverCalls, "Always-On startup must skip destructive Recover")
+	require.Len(t, drv2.applyCalls, 1)
+	assert.True(t, drv2.applyCalls[0].DefaultViaTunnel)
+	assert.True(t, drv2.applyCalls[0].Killswitch)
+	assert.True(t, drv2.applyCalls[0].BlockIPv6)
+	assert.True(t, drv2.applyCalls[0].ManageDNS)
+	assert.Equal(t, []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")}, drv2.applyCalls[0].SplitTunnelCIDRs)
+
+	snap2 := ec2.Snapshot(time.Now())
+	assert.True(t, snap2.DefaultEnabled)
+	assert.Equal(t, netip.MustParseAddr("10.42.0.11"), snap2.ActiveExit)
+	require.Len(t, snap2.SplitRoutes, 1)
+
+	// Explicit disable clears AlwaysOn + Killswitch + routes and calls Restore().
+	rec = postJSON(p2, "/api/split", map[string]any{"splitRoutes": []any{}})
+	require.Equal(t, http.StatusOK, rec.Code)
+	rec = postJSON(p2, "/api/vpn", map[string]any{
+		"alwaysOn":       false,
+		"defaultEnabled": false,
+		"killswitch":     false,
+		"blockIPv6":      false,
+		"manageDNS":      false,
+	})
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, 1, drv2.restoreCalls)
+	assert.False(t, hasActiveAlwaysOnDesiredState(stateDir))
+
+	require.NoError(t, p2.Close())
+	assert.Equal(t, 2, drv2.restoreCalls)
+
+	// Run #3: AlwaysOn is now false -> startup runs Recover() and does not Apply().
+	drv3 := newMockVpnOSDriver()
+	p3, _ := newPanelWithStateDir(drv3)
+	p3.Start()
+	assert.Equal(t, 1, drv3.recoverCalls)
+	assert.Empty(t, drv3.applyCalls)
+	require.NoError(t, p3.Close())
+}
+
+func TestVpnPanel_RestoreVpnPanelState(t *testing.T) {
+	stateDir := t.TempDir()
+	require.NoError(t, saveVpnPanelDesiredState(stateDir, vpnPanelDesiredState{
+		AlwaysOn:       true,
+		DefaultEnabled: true,
+		Killswitch:     true,
+	}))
+	require.True(t, hasActiveAlwaysOnDesiredState(stateDir))
+
+	drv := newMockVpnOSDriver()
+	require.NoError(t, restoreVpnPanelStateWithDriver(test.NewLogger(), stateDir, drv))
+	assert.Equal(t, 1, drv.recoverCalls)
+	_, err := os.Stat(vpnPanelDesiredPath(stateDir))
+	assert.True(t, errors.Is(err, os.ErrNotExist), "desired.json must be removed by RestoreVpnPanelState")
+
+	// Second invocation when already clean succeeds cleanly.
+	require.NoError(t, restoreVpnPanelStateWithDriver(test.NewLogger(), stateDir, drv))
+	assert.Equal(t, 2, drv.recoverCalls)
+}
+
+func TestVpnPanel_OnNetworkChange(t *testing.T) {
+	ignore := goleak.IgnoreCurrent()
+	defer goleak.VerifyNone(t, ignore)
+
+	drv := newMockVpnOSDriver()
+	drv.onApply = make(chan vpnOSApplyRequest, 4)
+	p, _ := newTestVpnPanel(t, drv)
+	p.netChangeDebounce = 0
+	p.Start()
+	defer func() { require.NoError(t, p.Close()) }()
+
+	// Turn VPN + killswitch ON.
+	p.mu.Lock()
+	host := p.boundAddr
+	p.mu.Unlock()
+	body := `{"defaultEnabled":true,"killswitch":true}`
+	req := httptest.NewRequest(http.MethodPost, "http://"+host+"/api/vpn", strings.NewReader(body))
+	req.Host = host
+	req.Header.Set("X-Nebula-Token", p.csrfToken)
+	req.Header.Set("Origin", "http://"+host)
+	rec := httptest.NewRecorder()
+	p.handler().ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	select {
+	case <-drv.onApply:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial Apply")
+	}
+
+	// Burst of network-change signals triggers in-place re-apply without Restore().
+	p.OnNetworkChange()
+	p.OnNetworkChange()
+
+	select {
+	case got := <-drv.onApply:
+		assert.True(t, got.DefaultViaTunnel)
+		assert.True(t, got.Killswitch)
+		assert.Contains(t, got.UnderlayPeers, netip.MustParsePrefix("135.181.91.94/32"))
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnNetworkChange re-apply")
+	}
+
+	drv.mu.Lock()
+	assert.Equal(t, 0, drv.restoreCalls, "network change must never drop PF killswitch via Restore")
+	drv.mu.Unlock()
+}
+
+func TestVpnPanel_FastCloseAndCorruptDesiredFailClosed(t *testing.T) {
+	ignore := goleak.IgnoreCurrent()
+	defer goleak.VerifyNone(t, ignore)
+
+	t.Run("Close before Start preserves persisted Always-On killswitch", func(t *testing.T) {
+		stateDir := t.TempDir()
+		require.NoError(t, saveVpnPanelDesiredState(stateDir, vpnPanelDesiredState{
+			AlwaysOn:       true,
+			DefaultEnabled: true,
+			Killswitch:     true,
+		}))
+
+		drv := newMockVpnOSDriver()
+		p, _ := newTestVpnPanel(t, drv)
+		p.cfg.StateDir = stateDir
+
+		// Simulate shutdown before Start()/restoreDesiredOrRecover() runs.
+		require.NoError(t, p.Close())
+		assert.Equal(t, 0, drv.restoreCalls, "Close must preserve persisted Always-On killswitch")
+	})
+
+	t.Run("corrupt desired.json with pf.token fails closed on startup and Close", func(t *testing.T) {
+		stateDir := t.TempDir()
+		require.NoError(t, os.WriteFile(vpnPanelDesiredPath(stateDir), []byte("{corrupt"), 0o600))
+		assert.False(t, hasActiveAlwaysOnDesiredState(stateDir), "corrupt desired.json without pf.token does not block Recover")
+
+		require.NoError(t, os.WriteFile(filepath.Join(stateDir, vpnPanelPFTokenFile), []byte("123456\n"), 0o600))
+		assert.True(t, hasActiveAlwaysOnDesiredState(stateDir), "corrupt desired.json with pf.token must fail closed")
+
+		drv := newMockVpnOSDriver()
+		p, _ := newTestVpnPanel(t, drv)
+		p.cfg.StateDir = stateDir
+		p.Start()
+		assert.Equal(t, 0, drv.recoverCalls, "Start must skip Recover when desired.json is corrupt and pf.token exists")
+		require.NoError(t, p.Close())
+		assert.Equal(t, 0, drv.restoreCalls, "Close must preserve PF killswitch when desired.json is corrupt and pf.token exists")
 	})
 }

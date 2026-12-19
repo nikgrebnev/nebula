@@ -98,6 +98,9 @@ func (d *darwinVpnOSDriver) Recover() error {
 	if !hasState && !hasToken {
 		return nil
 	}
+	if !d.isRoot() {
+		return errors.New("macOS vpn_panel recovery requires root privileges (run via sudo)")
+	}
 	d.l.Warn("Recovering leftover macOS vpn_panel OS state from previous run", "stateDir", d.stateDir)
 
 	var saved darwinPersistedState
@@ -129,7 +132,11 @@ func (d *darwinVpnOSDriver) Apply(req vpnOSApplyRequest) error {
 	}
 
 	wasActive := d.active
-	if err := d.ensureOriginalUnderlayLocked(req.TunDev); err != nil {
+	hadToken := readDarwinPFToken(d.pfTokenPath()) != ""
+	if !d.active {
+		d.adoptPersistedStateLocked()
+	}
+	if err := d.refreshUnderlayLocked(req.TunDev); err != nil {
 		d.lastError = err.Error()
 		return err
 	}
@@ -140,10 +147,11 @@ func (d *darwinVpnOSDriver) Apply(req vpnOSApplyRequest) error {
 
 	if err := d.applySequenceLocked(req); err != nil {
 		d.lastError = err.Error()
-		if !wasActive {
-			_ = d.restoreLocked()
-		} else {
+		keepFailClosed := hadToken || d.state.KillswitchOn
+		if wasActive {
 			d.rollbackToLastAppliedLocked()
+		} else if !keepFailClosed {
+			_ = d.restoreLocked()
 		}
 		return err
 	}
@@ -153,6 +161,19 @@ func (d *darwinVpnOSDriver) Apply(req vpnOSApplyRequest) error {
 	d.lastAppliedReq = req.clone()
 	d.lastError = ""
 	return d.persistStateLocked()
+}
+
+// adoptPersistedStateLocked loads os_state.json left by a prior Always-On run so
+// saved DNS servers, active routes, and PF killswitch state are preserved on restart.
+func (d *darwinVpnOSDriver) adoptPersistedStateLocked() {
+	raw, err := os.ReadFile(d.statePath())
+	if err != nil {
+		return
+	}
+	var saved darwinPersistedState
+	if err := json.Unmarshal(raw, &saved); err == nil {
+		d.state = saved
+	}
 }
 
 func validateApplyTunDev(req vpnOSApplyRequest) error {
@@ -215,21 +236,40 @@ func (d *darwinVpnOSDriver) applySequenceLocked(req vpnOSApplyRequest) error {
 	return nil
 }
 
-func (d *darwinVpnOSDriver) ensureOriginalUnderlayLocked(tunDev string) error {
-	if d.active && d.state.OrigGW != "" {
-		return nil
-	}
+func (d *darwinVpnOSDriver) refreshUnderlayLocked(tunDev string) error {
 	out, err := d.runCmd("route", "-n", "get", "default")
 	if err != nil {
+		if d.state.OrigGW != "" {
+			d.l.Warn("Could not refresh macOS default gateway; keeping existing gateway",
+				"gw", d.state.OrigGW, "error", err)
+			return nil
+		}
 		return fmt.Errorf("detect default gateway: %w (%s)", err, strings.TrimSpace(out))
 	}
 	gw, iface := parseDarwinRouteGetDefault(out)
 	if !gw.IsValid() || !gw.Is4() || iface == "" || iface == tunDev {
+		if d.state.OrigGW != "" {
+			d.l.Warn("Physical IPv4 default gateway temporarily unavailable; keeping existing gateway",
+				"gw", d.state.OrigGW, "gotGW", gw, "gotIface", iface)
+			return nil
+		}
 		return fmt.Errorf("cannot determine physical IPv4 default gateway (got gw=%q iface=%q)", gw, iface)
 	}
-	svc := ""
-	if svcOut, err := d.runCmd("networksetup", "-listnetworkserviceorder"); err == nil {
-		svc = parseDarwinServiceForIface(svcOut, iface)
+	svc := d.state.OrigService
+	if iface != d.state.OrigIface {
+		if d.state.DNSModified && d.state.OrigService != "" {
+			// Restore DNS on the previous network service before switching interfaces so a
+			// failed networksetup lookup for the new interface never orphans old DNS.
+			d.restoreDNSLocked()
+		}
+		svc = ""
+		if svcOut, err := d.runCmd("networksetup", "-listnetworkserviceorder"); err == nil {
+			svc = parseDarwinServiceForIface(svcOut, iface)
+		}
+	} else if svc == "" {
+		if svcOut, err := d.runCmd("networksetup", "-listnetworkserviceorder"); err == nil {
+			svc = parseDarwinServiceForIface(svcOut, iface)
+		}
 	}
 	d.state.OrigGW = gw.String()
 	d.state.OrigIface = iface
@@ -264,7 +304,13 @@ func (d *darwinVpnOSDriver) applyPFLocked(req vpnOSApplyRequest, origGW netip.Ad
 		return fmt.Errorf("validate PF config: %w (%s)", err, strings.TrimSpace(out))
 	}
 
-	if fileExists(d.pfTokenPath()) {
+	hasToken := readDarwinPFToken(d.pfTokenPath()) != ""
+	alreadyEnabled := hasToken && d.isPFEnabledLocked()
+	wasKillswitchActive := d.state.KillswitchOn || (!d.active && alreadyEnabled)
+
+	if alreadyEnabled {
+		// Atomic in-place rule swap preserving the existing PF reference token
+		// (zero-gap fail-closed across Always-On restarts and network changes).
 		if out, err := d.runCmd("pfctl", "-f", d.pfConfPath()); err != nil {
 			return fmt.Errorf("reload PF rules: %w (%s)", err, strings.TrimSpace(out))
 		}
@@ -284,11 +330,31 @@ func (d *darwinVpnOSDriver) applyPFLocked(req vpnOSApplyRequest, origGW netip.Ad
 			return fmt.Errorf("write PF token: %w", err)
 		}
 	}
-	_, _ = d.runCmd("pfctl", "-F", "states")
+	// Only flush PF states when PF/killswitch was not already active so live
+	// underlay/Always-On rule reloads never sever active VPN TCP sessions.
+	if req.Killswitch && (!alreadyEnabled || !wasKillswitchActive) {
+		_, _ = d.runCmd("pfctl", "-F", "states")
+	}
 	d.state.PFActive = true
 	d.state.KillswitchOn = req.Killswitch
 	d.state.IPv6Blocked = req.BlockIPv6
 	return nil
+}
+
+func (d *darwinVpnOSDriver) isPFEnabledLocked() bool {
+	out, err := d.runCmd("pfctl", "-s", "info")
+	if err != nil {
+		return false
+	}
+	return strings.Contains(out, "Status: Enabled")
+}
+
+func readDarwinPFToken(path string) string {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
 }
 
 func (d *darwinVpnOSDriver) disablePFLocked() {

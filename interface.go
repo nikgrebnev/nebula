@@ -798,6 +798,11 @@ func (f *Interface) Close() error {
 	}
 
 	var errs []error
+	if f.exitClient != nil {
+		if err := f.exitClient.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	closeUdp := func(i int, u udp.Conn) {
 		if err := u.Close(); err != nil {
 			f.l.Error("Error while closing udp socket", "error", err, "writer", i)
@@ -869,12 +874,6 @@ func (f *Interface) Close() error {
 
 	if f.vpnPanel != nil {
 		if err := f.vpnPanel.Close(); err != nil {
-			errs = append(errs, err)
-		}
-	}
-
-	if f.exitClient != nil {
-		if err := f.exitClient.Close(); err != nil {
 			errs = append(errs, err)
 		}
 	}

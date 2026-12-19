@@ -341,10 +341,16 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		return nil, util.ContextualizeIfNeeded("Failed to configure vpn_panel", err)
 	}
 	var vpnOS vpnOSDriver
+	vpnStartupRecovered := false
 	if !configTest && vpnPanelCfg.Enabled {
 		vpnOS = newVpnOSDriver(l, vpnPanelCfg.StateDir)
-		if err := vpnOS.Recover(); err != nil {
-			l.Warn("Failed to recover leftover vpn_panel OS state", "error", err)
+		// Skip destructive crash recovery when Always-On desired state is active
+		// so an existing PF killswitch stays fail-closed across daemon restarts.
+		if !hasActiveAlwaysOnDesiredStateLogged(l, vpnPanelCfg.StateDir) {
+			if err := vpnOS.Recover(); err != nil {
+				l.Warn("Failed to recover leftover vpn_panel OS state", "error", err)
+			}
+			vpnStartupRecovered = true
 		}
 	}
 
@@ -480,6 +486,7 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		if err != nil {
 			return nil, util.ContextualizeIfNeeded("Failed to start vpn_panel", err)
 		}
+		panel.startupRecovered = vpnStartupRecovered
 		ifce.vpnPanel = panel
 		ctrl.vpnPanelStart = panel.Start
 		ctrl.vpnPanelClose = func() {

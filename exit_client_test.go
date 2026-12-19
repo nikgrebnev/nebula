@@ -775,3 +775,300 @@ func TestExitClient_StatusJSONExposure(t *testing.T) {
 	assert.True(t, rep.ExitClient.DefaultEnabled)
 	assert.Equal(t, "10.42.0.10", rep.ExitClient.ActiveExit)
 }
+
+func TestExitClient_StandbyWarmupAndConfig(t *testing.T) {
+	t.Run("config parsing defaults, disable with 0, cap at 3, and reload", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			yaml         string
+			wantInterval time.Duration
+			wantCount    int
+			wantErr      bool
+		}{
+			{
+				name:         "defaults when omitted",
+				yaml:         "exit_client:\n  default_enabled: false\n",
+				wantInterval: 20 * time.Second,
+				wantCount:    2,
+			},
+			{
+				name:         "zero integer disables warmup",
+				yaml:         "exit_client:\n  standby_warmup_interval: 0\n",
+				wantInterval: 0,
+				wantCount:    2,
+			},
+			{
+				name:         "0s string disables warmup",
+				yaml:         "exit_client:\n  standby_warmup_interval: 0s\n",
+				wantInterval: 0,
+				wantCount:    2,
+			},
+			{
+				name:         "count capped at 3",
+				yaml:         "exit_client:\n  standby_warmup_interval: 15s\n  standby_warmup_count: 9\n",
+				wantInterval: 15 * time.Second,
+				wantCount:    3,
+			},
+			{
+				name:    "negative interval rejected",
+				yaml:    "exit_client:\n  standby_warmup_interval: -5s\n",
+				wantErr: true,
+			},
+			{
+				name:    "zero count rejected",
+				yaml:    "exit_client:\n  standby_warmup_count: 0\n",
+				wantErr: true,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				c := config.NewC(test.NewLogger())
+				require.NoError(t, c.LoadString(tc.yaml))
+				cfg, err := parseExitClientConfig(c)
+				if tc.wantErr {
+					require.Error(t, err)
+					return
+				}
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantInterval, cfg.StandbyWarmupInterval)
+				assert.Equal(t, tc.wantCount, cfg.StandbyWarmupCount)
+			})
+		}
+
+		// Verify live YAML reload updates standby warmup knobs.
+		c := config.NewC(test.NewLogger())
+		require.NoError(t, c.LoadString("exit_client:\n  standby_warmup_interval: 20s\n  standby_warmup_count: 2\n"))
+		initial, err := parseExitClientConfig(c)
+		require.NoError(t, err)
+		ec, err := newExitClient(exitClientOptions{Config: initial, Logger: test.NewLogger()})
+		require.NoError(t, err)
+		c.RegisterReloadCallback(ec.ReloadConfig)
+
+		res := c.ReloadConfigString("exit_client:\n  standby_warmup_interval: 10s\n  standby_warmup_count: 5\n")
+		require.NoError(t, res.Err)
+		snap := ec.Snapshot(time.Now())
+		assert.Equal(t, 10*time.Second, snap.StandbyWarmupInterval)
+		assert.Equal(t, 3, snap.StandbyWarmupCount)
+	})
+
+	t.Run("warmStandbyExits skips active exit and respects standby_warmup_count cap", func(t *testing.T) {
+		exitA := netip.MustParseAddr("10.42.0.10")
+		exitB := netip.MustParseAddr("10.42.0.11")
+		exitC := netip.MustParseAddr("10.42.0.12")
+		exitD := netip.MustParseAddr("10.42.0.13")
+		exitE := netip.MustParseAddr("10.42.0.14")
+
+		var mu sync.Mutex
+		var warmed []netip.Addr
+		ec, err := newExitClient(exitClientOptions{
+			Config: ExitClientConfig{
+				DefaultEnabled:        true,
+				AutoFailover:          true,
+				Exits:                 []netip.Addr{exitA, exitB, exitC, exitD, exitE},
+				StandbyWarmupInterval: 20 * time.Second,
+				StandbyWarmupCount:    2,
+			},
+			Logger: test.NewLogger(),
+			WarmPeer: func(ip netip.Addr) {
+				mu.Lock()
+				warmed = append(warmed, ip)
+				mu.Unlock()
+			},
+		})
+		require.NoError(t, err)
+		require.NoError(t, ec.SelectActiveExit(exitB))
+
+		ec.warmStandbyExits()
+		assert.Equal(t, []netip.Addr{exitA, exitC}, warmed, "must skip active exitB and warm top 2 standbys")
+
+		// Raising count above 3 caps at 3 standbys.
+		warmed = nil
+		cnt := 10
+		require.NoError(t, ec.Configure(ExitClientUpdate{StandbyWarmupCount: &cnt}))
+		ec.warmStandbyExits()
+		assert.Equal(t, []netip.Addr{exitA, exitC, exitD}, warmed, "standby_warmup_count must cap at 3")
+
+		// Disabling warmup interval (0) suppresses warmup calls.
+		warmed = nil
+		zero := time.Duration(0)
+		require.NoError(t, ec.Configure(ExitClientUpdate{StandbyWarmupInterval: &zero}))
+		ec.warmStandbyExits()
+		assert.Empty(t, warmed)
+	})
+}
+
+func TestExitClient_NotifyPeerDegradedWakesMonitor(t *testing.T) {
+	ignore := goleak.IgnoreCurrent()
+	defer goleak.VerifyNone(t, ignore)
+
+	exitA := netip.MustParseAddr("10.42.0.10")
+	exitB := netip.MustParseAddr("10.42.0.11")
+	other := netip.MustParseAddr("10.42.0.99")
+
+	var mu sync.Mutex
+	health := map[netip.Addr]exitPeerHealth{
+		exitA: {HasTunnel: true, Reachable: true, Direct: true, BulkState: "cut"},
+		exitB: {HasTunnel: true, Reachable: true, Direct: true},
+	}
+	switchedCh := make(chan ExitClientSnapshot, 2)
+
+	ec, err := newExitClient(exitClientOptions{
+		Config: ExitClientConfig{
+			DefaultEnabled:    true,
+			AutoFailover:      true,
+			Exits:             []netip.Addr{exitA, exitB},
+			FailoverInterval:  time.Hour, // never ticks naturally during test
+			FailoverThreshold: 1,
+		},
+		Logger: test.NewLogger(),
+		Probe: func(ip netip.Addr, _ time.Time) exitPeerHealth {
+			mu.Lock()
+			defer mu.Unlock()
+			return health[ip]
+		},
+		OnChange: func(s ExitClientSnapshot) {
+			select {
+			case switchedCh <- s:
+			default:
+			}
+		},
+	})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ec.Start(ctx)
+	defer func() { require.NoError(t, ec.Close()) }()
+
+	// Unrelated peer degradation is ignored.
+	ec.NotifyPeerDegraded(other)
+	assert.Equal(t, exitA, ec.Snapshot(time.Now()).ActiveExit)
+
+	// Active exit degradation wakes monitorLoop immediately and switches to exitB.
+	ec.NotifyPeerDegraded(exitA)
+	select {
+	case snap := <-switchedCh:
+		assert.Equal(t, exitB, snap.ActiveExit)
+		assert.Contains(t, snap.LastSwitchReason, "bulk=cut")
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for NotifyPeerDegraded failover wakeup")
+	}
+}
+
+func TestExitClient_DegradedCooldownAndIndependentTimers(t *testing.T) {
+	ignore := goleak.IgnoreCurrent()
+	defer goleak.VerifyNone(t, ignore)
+
+	exitA := netip.MustParseAddr("10.42.0.10")
+	exitB := netip.MustParseAddr("10.42.0.11")
+
+	t.Run("back-to-back degraded evaluations respect FailoverInterval/2 cooldown", func(t *testing.T) {
+		t0 := time.Unix(1_700_000_000, 0)
+		health := map[netip.Addr]exitPeerHealth{
+			exitA: {HasTunnel: true, Reachable: true, BulkState: "cut"},
+			exitB: {HasTunnel: true, Reachable: true, BulkState: "ok"},
+		}
+		ec, err := newExitClient(exitClientOptions{
+			Config: ExitClientConfig{
+				DefaultEnabled:    true,
+				AutoFailover:      true,
+				Exits:             []netip.Addr{exitA, exitB},
+				FailoverInterval:  4 * time.Second,
+				FailoverThreshold: 3,
+			},
+			Logger: test.NewLogger(),
+			Probe:  func(ip netip.Addr, _ time.Time) exitPeerHealth { return health[ip] },
+		})
+		require.NoError(t, err)
+
+		// First degraded evaluation increments unhealthyTicks 0 -> 1 immediately.
+		ec.evaluateFailover(t0)
+		assert.Equal(t, 1, ec.unhealthyTicks)
+		assert.Equal(t, exitA, ec.Snapshot(t0).ActiveExit)
+
+		// Burst within < FailoverInterval/2 (2s) does NOT increment unhealthyTicks.
+		ec.evaluateFailover(t0.Add(10 * time.Millisecond))
+		ec.evaluateFailover(t0.Add(1900 * time.Millisecond))
+		assert.Equal(t, 1, ec.unhealthyTicks)
+		assert.Equal(t, exitA, ec.Snapshot(t0).ActiveExit)
+
+		// Next evaluation >= 2s after first increments 1 -> 2.
+		ec.evaluateFailover(t0.Add(2 * time.Second))
+		assert.Equal(t, 2, ec.unhealthyTicks)
+		assert.Equal(t, exitA, ec.Snapshot(t0).ActiveExit)
+
+		// Healthy tick resets both unhealthyTicks and lastUnhealthyAt.
+		health[exitA] = exitPeerHealth{HasTunnel: true, Reachable: true, BulkState: "ok"}
+		ec.evaluateFailover(t0.Add(2500 * time.Millisecond))
+		assert.Equal(t, 0, ec.unhealthyTicks)
+		assert.True(t, ec.lastUnhealthyAt.IsZero())
+
+		// New degradation starts immediately again at 0 -> 1, then spaced by >= 2s to threshold 3.
+		health[exitA] = exitPeerHealth{HasTunnel: true, Reachable: true, BulkState: "fail"}
+		t1 := t0.Add(2600 * time.Millisecond)
+		ec.evaluateFailover(t1)
+		assert.Equal(t, 1, ec.unhealthyTicks)
+		ec.evaluateFailover(t1.Add(2 * time.Second))
+		assert.Equal(t, 2, ec.unhealthyTicks)
+		ec.evaluateFailover(t1.Add(4 * time.Second))
+		assert.Equal(t, exitB, ec.Snapshot(t1).ActiveExit)
+		assert.Equal(t, 0, ec.unhealthyTicks)
+		assert.True(t, ec.lastUnhealthyAt.IsZero())
+	})
+
+	t.Run("warmupTimer firing does not starve failoverTimer", func(t *testing.T) {
+		var mu sync.Mutex
+		probes := 0
+		warms := 0
+		probeDone := make(chan struct{}, 4)
+
+		ec, err := newExitClient(exitClientOptions{
+			Config: ExitClientConfig{
+				DefaultEnabled:        true,
+				AutoFailover:          true,
+				Exits:                 []netip.Addr{exitA, exitB},
+				FailoverInterval:      80 * time.Millisecond,
+				FailoverThreshold:     3,
+				StandbyWarmupInterval: 15 * time.Millisecond,
+				StandbyWarmupCount:    1,
+			},
+			Logger: test.NewLogger(),
+			Probe: func(ip netip.Addr, _ time.Time) exitPeerHealth {
+				mu.Lock()
+				probes++
+				mu.Unlock()
+				select {
+				case probeDone <- struct{}{}:
+				default:
+				}
+				return exitPeerHealth{HasTunnel: true, Reachable: true}
+			},
+			WarmPeer: func(netip.Addr) {
+				mu.Lock()
+				warms++
+				mu.Unlock()
+			},
+		})
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ec.Start(ctx)
+		defer func() { require.NoError(t, ec.Close()) }()
+
+		// Even though warmupTimer fires every 15ms (< 80ms FailoverInterval),
+		// failoverTimer must still fire around 80ms without being reset.
+		select {
+		case <-probeDone:
+		case <-time.After(1 * time.Second):
+			t.Fatal("failoverTimer was starved by warmupTimer")
+		}
+		mu.Lock()
+		gotWarms := warms
+		gotProbes := probes
+		mu.Unlock()
+		assert.GreaterOrEqual(t, gotWarms, 1)
+		assert.GreaterOrEqual(t, gotProbes, 1)
+	})
+}
