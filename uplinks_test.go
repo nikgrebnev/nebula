@@ -1,6 +1,7 @@
 package nebula
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/slackhq/nebula/config"
@@ -78,4 +79,24 @@ func Test_ExtraUplinkConns(t *testing.T) {
 	assert.Nil(t, f.extraUplinkConns(), "uplink 0 is writers[0] and never extra")
 	f.uplinks = append(f.uplinks, UplinkConn{Name: "b"}, UplinkConn{Name: "c"})
 	assert.Len(t, f.extraUplinkConns(), 2)
+}
+
+func Test_WarnUplinksReload(t *testing.T) {
+	var buf bytes.Buffer
+	l := test.NewLoggerWithOutput(&buf)
+	c := config.NewC(l)
+	c.RegisterReloadCallback(func(c *config.C, _ *config.Reload) {
+		warnUplinksReload(l)(c)
+	})
+
+	require.NoError(t, c.LoadString("listen:\n  uplinks:\n    - {name: wan1, port: 4242}\n"))
+	assert.NotContains(t, buf.String(), "listen.uplinks changed")
+
+	res := c.ReloadConfigString("listen:\n  uplinks:\n    - {name: wan1, port: 4242}\n")
+	require.NoError(t, res.Err)
+	assert.NotContains(t, buf.String(), "listen.uplinks changed")
+
+	res = c.ReloadConfigString("listen:\n  uplinks:\n    - {name: wan1, port: 4243}\n")
+	require.NoError(t, res.Err)
+	assert.Contains(t, buf.String(), "listen.uplinks changed; restart nebula to apply")
 }

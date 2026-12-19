@@ -2,6 +2,7 @@ package nebula
 
 import (
 	"fmt"
+	"log/slog"
 	"math"
 	"net"
 	"strconv"
@@ -136,6 +137,16 @@ func checkUplinkUnique(prev []uplinkConfig, u uplinkConfig) error {
 		}
 	}
 	return nil
+}
+
+// warnUplinksReload tells the operator a changed list did nothing: the
+// sockets are opened once at start and a reload never re-creates them.
+func warnUplinksReload(l *slog.Logger) func(*config.C) {
+	return func(c *config.C) {
+		if !c.InitialLoad() && c.HasChanged("listen.uplinks") {
+			l.Warn("listen.uplinks changed; restart nebula to apply")
+		}
+	}
 }
 
 // extraUplinkConns returns the uplink sockets beyond uplink 0, which is

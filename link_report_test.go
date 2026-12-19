@@ -342,3 +342,46 @@ func Test_RelayManager_ChainReadyReachesReport(t *testing.T) {
 	require.NoError(t, res.Err)
 	assert.Equal(t, linkFlagAmRelay, r.flags())
 }
+
+func Test_BuildLinkEntries_MatchedFallback(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	maxAge := 30 * time.Second
+	r1 := netip.MustParseAddr("10.0.0.3")
+	hop2 := netip.MustParseAddr("10.0.0.4")
+	hop3 := netip.MustParseAddr("10.0.0.5")
+
+	// Unpinned relay-only peer: currentPathKey returns {relay: r1} without chainNext.
+	// Only one chain snapshot through r1 should fall back to Active=true.
+	fallbackHost := hostWithStats("10.0.0.9", map[pathKey]pathStat{
+		{}:                            statRTT(t0, 50*time.Millisecond, "."),
+		{relay: r1, chainNext: hop2}: statRTT(t0, 10*time.Millisecond, "."),
+		{relay: r1, chainNext: hop3}: statRTT(t0, 12*time.Millisecond, "."),
+	})
+	fallbackHost.relayState.InsertRelayTo(r1)
+
+	got := buildLinkEntries([]*HostInfo{fallbackHost}, t0, maxAge)
+	require.Len(t, got, 3)
+	activeCount := 0
+	for _, e := range got {
+		if e.Active {
+			activeCount++
+			assert.Equal(t, protoAddrOrNil(r1), e.Via)
+			assert.NotNil(t, e.ChainNext)
+		}
+	}
+	assert.Equal(t, 1, activeCount, "exactly one snapshot sharing cur.relay should be marked active")
+
+	// When an exact match {relay: r1} exists, fallback must not fire on chains.
+	exactHost := hostWithStats("10.0.0.10", map[pathKey]pathStat{
+		{relay: r1}:                  statRTT(t0, 15*time.Millisecond, "."),
+		{relay: r1, chainNext: hop2}: statRTT(t0, 10*time.Millisecond, "."),
+	})
+	exactHost.relayState.InsertRelayTo(r1)
+
+	gotExact := buildLinkEntries([]*HostInfo{exactHost}, t0, maxAge)
+	require.Len(t, gotExact, 2)
+	assert.True(t, gotExact[0].Active)
+	assert.Nil(t, gotExact[0].ChainNext)
+	assert.False(t, gotExact[1].Active)
+	assert.NotNil(t, gotExact[1].ChainNext)
+}

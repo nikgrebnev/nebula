@@ -31,12 +31,33 @@ func buildLinkEntriesGated(hosts []*HostInfo, now time.Time, maxAge time.Duratio
 	for _, h := range sorted {
 		snaps := h.pathSnapshots(now)
 		cur, haveCur := h.currentPathKey()
+		exact := false
+		if haveCur {
+			for _, s := range snaps {
+				if s.key == cur {
+					exact = true
+					break
+				}
+			}
+		}
+		matchedFallback := false
 		for _, s := range snaps {
 			if !s.haveTypical || s.age > maxAge {
 				continue
 			}
+			isCur := false
+			if haveCur {
+				if exact {
+					isCur = s.key == cur
+				} else if !matchedFallback && cur.relay.IsValid() && !cur.chainNext.IsValid() && s.key.relay == cur.relay {
+					// Mirror statFor: an unpinned chain tunnel's currentPathKey
+					// knows only the first relay, not chainNext.
+					isCur = true
+					matchedFallback = true
+				}
+			}
 			e := linkEntryFor(h, s)
-			e.Active = haveCur && s.key == cur
+			e.Active = isCur
 			if br, bok := h.bulkResultFor(s.key); bok && now.Sub(br.At) <= bulkProbeBlockTTL {
 				e.BulkState = bulkStateCode(br.State)
 			}

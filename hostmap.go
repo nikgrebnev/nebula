@@ -211,11 +211,9 @@ func (rs *RelayState) CopyRelayIps() []netip.Addr {
 func (rs *RelayState) CopyForwardingPeers() []netip.Addr {
 	rs.RLock()
 	defer rs.RUnlock()
-	out := make([]netip.Addr, 0, len(rs.relayForByAddr))
-	for addr, r := range rs.relayForByAddr {
-		if r.Type == ForwardingType {
-			out = append(out, addr)
-		}
+	out := make([]netip.Addr, 0, len(rs.forwardingByAddr))
+	for addr := range rs.forwardingByAddr {
+		out = append(out, addr)
 	}
 	return out
 }

@@ -589,6 +589,7 @@ func (f *Interface) RegisterConfigChangeCallbacks(c *config.C) {
 	c.RegisterReloadCallback(f.reloadFirewall)
 	for _, reload := range []func(*config.C){
 		f.reloadSendRecvError, f.reloadAcceptRecvError, f.reloadDisconnectInvalid, f.reloadMisc,
+		warnUplinksReload(f.l),
 	} {
 		c.RegisterReloadCallback(func(c *config.C, _ *config.Reload) { reload(c) })
 	}

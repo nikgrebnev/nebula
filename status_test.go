@@ -81,20 +81,29 @@ func Test_StatusReport_SurvivesJson(t *testing.T) {
 }
 
 func Test_RelayState_ForwardingIsNotTheSameAsUsingARelay(t *testing.T) {
+	// Forwarding halves and terminal relays live in separate address maps so
+	// they never overwrite each other even when sharing the same PeerAddr, and
+	// CopyForwardingPeers counts only relays we actually forward.
 	carried := netip.MustParseAddr("10.0.0.31")
 	viaMe := netip.MustParseAddr("10.0.0.32")
 	toMe := netip.MustParseAddr("10.0.0.11")
 
-	rs := &RelayState{relayForByAddr: map[netip.Addr]*Relay{
-		carried: {Type: ForwardingType, PeerAddr: carried, State: Established},
-		viaMe:   {Type: ForwardingType, PeerAddr: viaMe, State: Established},
-		toMe:    {Type: TerminalType, PeerAddr: toMe, State: Established},
-	}}
+	rs := &RelayState{
+		relayForByAddr: map[netip.Addr]*Relay{},
+		relayForByIdx:  map[uint32]*Relay{},
+	}
+	rs.InsertRelay(carried, 1, &Relay{Type: ForwardingType, LocalIndex: 1, PeerAddr: carried, State: Established})
+	rs.InsertRelay(viaMe, 2, &Relay{Type: ForwardingType, LocalIndex: 2, PeerAddr: viaMe, State: Established})
+	rs.InsertRelay(toMe, 3, &Relay{Type: TerminalType, LocalIndex: 3, PeerAddr: toMe, State: Established})
+	// Same PeerAddr as carried, but TerminalType: both must coexist cleanly.
+	rs.InsertRelay(carried, 4, &Relay{Type: TerminalType, LocalIndex: 4, PeerAddr: carried, State: Established})
 
 	fwd := rs.CopyForwardingPeers()
 	assert.Len(t, fwd, 2, "only forwarded peers count as traffic this host carries")
+	assert.ElementsMatch(t, []netip.Addr{carried, viaMe}, fwd)
 	assert.NotContains(t, fwd, toMe, "being the far end of a relay is not forwarding it")
-	assert.Len(t, rs.CopyRelayForIps(), 3, "the mixed list still holds all three")
+	assert.Len(t, rs.CopyRelayForIps(), 3, "deduplicated union holds all three distinct peers")
+	assert.Len(t, rs.CopyAllRelayFor(), 4, "all four distinct relay records coexist")
 }
 
 func Test_StatusReport_CarriesPathNumbers(t *testing.T) {

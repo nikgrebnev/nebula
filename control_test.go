@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/test"
@@ -274,4 +275,45 @@ func TestRelayManager_HandleControlMsg_NilRelayAddrs(t *testing.T) {
 			}
 		})
 	}
+}
+
+func Test_ControlPathStats_MatchedFallback(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	r1 := netip.MustParseAddr("10.0.0.3")
+	hop2 := netip.MustParseAddr("10.0.0.4")
+	hop3 := netip.MustParseAddr("10.0.0.5")
+
+	// Unpinned relay-only peer: currentPathKey returns {relay: r1} without chainNext.
+	hi := hostWithStats("10.0.0.9", map[pathKey]pathStat{
+		{}:                            statRTT(t0, 50*time.Millisecond, "."),
+		{relay: r1, chainNext: hop2}: statRTT(t0, 10*time.Millisecond, "."),
+		{relay: r1, chainNext: hop3}: statRTT(t0, 12*time.Millisecond, "."),
+	})
+	hi.relayState.InsertRelayTo(r1)
+
+	stats := controlPathStats(hi, t0)
+	require.Len(t, stats, 3)
+	currentCount := 0
+	for _, ps := range stats {
+		if ps.Current {
+			currentCount++
+			assert.Equal(t, r1, ps.Via)
+			assert.True(t, ps.Chain.IsValid())
+		}
+	}
+	assert.Equal(t, 1, currentCount, "exactly one snapshot sharing cur.relay should be marked current")
+
+	// When an exact {relay: r1} snapshot exists, only that exact path is current.
+	exactHi := hostWithStats("10.0.0.10", map[pathKey]pathStat{
+		{relay: r1}:                  statRTT(t0, 15*time.Millisecond, "."),
+		{relay: r1, chainNext: hop2}: statRTT(t0, 10*time.Millisecond, "."),
+	})
+	exactHi.relayState.InsertRelayTo(r1)
+
+	exactStats := controlPathStats(exactHi, t0)
+	require.Len(t, exactStats, 2)
+	assert.True(t, exactStats[0].Current)
+	assert.False(t, exactStats[0].Chain.IsValid())
+	assert.False(t, exactStats[1].Current)
+	assert.True(t, exactStats[1].Chain.IsValid())
 }

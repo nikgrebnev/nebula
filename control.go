@@ -607,13 +607,34 @@ func controlPathStats(h *HostInfo, now time.Time) []ControlPathStat {
 		return nil
 	}
 	cur, haveCur := h.currentPathKey()
+	exact := false
+	if haveCur {
+		for _, sn := range snaps {
+			if sn.key == cur {
+				exact = true
+				break
+			}
+		}
+	}
 	out := make([]ControlPathStat, 0, len(snaps))
+	matchedFallback := false
 	for _, sn := range snaps {
+		isCur := false
+		if haveCur {
+			if exact {
+				isCur = sn.key == cur
+			} else if !matchedFallback && cur.relay.IsValid() && !cur.chainNext.IsValid() && sn.key.relay == cur.relay {
+				// Mirror statFor: an unpinned chain tunnel's currentPathKey
+				// knows only the first relay, not chainNext.
+				isCur = true
+				matchedFallback = true
+			}
+		}
 		ps := ControlPathStat{
 			Via:     sn.key.relay,
 			Chain:   sn.key.chainNext,
 			Uplink:  sn.key.uplink,
-			Current: haveCur && sn.key == cur,
+			Current: isCur,
 			RttMs:   roundTenth(float64(sn.typical) / float64(time.Millisecond)),
 			HaveRtt: sn.haveTypical,
 			LossPct: roundTenth(sn.loss * 100),

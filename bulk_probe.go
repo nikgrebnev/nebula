@@ -61,6 +61,10 @@ const (
 	// bulkTestCooldown rate-limits on-demand RunBulkTest calls to prevent
 	// repeated traffic bursts.
 	bulkTestCooldown = 30 * time.Second
+
+	// bulkHandshakeGrace is how long an on-demand sweep waits once for newly
+	// handshaken idle peers from the link map to finish establishing tunnels.
+	bulkHandshakeGrace = 600 * time.Millisecond
 )
 
 var (
@@ -687,6 +691,23 @@ func (c *Control) RunBulkTest(ctx context.Context) (BulkTestReport, time.Duratio
 		targets = append(targets, a)
 	}
 	slices.SortFunc(targets, func(a, b netip.Addr) int { return a.Compare(b) })
+
+	// Wake any idle on-demand peers from the link map in parallel before testing.
+	woke := false
+	for _, a := range targets {
+		if c.f.handshakeManager != nil && c.f.hostMap.QueryVpnAddr(a) == nil {
+			c.f.Handshake(a)
+			woke = true
+		}
+	}
+	if woke {
+		t := time.NewTimer(bulkHandshakeGrace)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+		case <-t.C:
+		}
+	}
 
 	rep := BulkTestReport{
 		Origin:    selfAddr.String(),

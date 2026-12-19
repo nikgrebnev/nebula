@@ -9,6 +9,7 @@ import (
 	"github.com/slackhq/nebula/config"
 	"github.com/slackhq/nebula/header"
 	"github.com/slackhq/nebula/test"
+	"github.com/slackhq/nebula/udp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -246,4 +247,39 @@ func Test_BulkProbe_ControlAndConfigReload(t *testing.T) {
 	ctrl.bulkMu.Unlock()
 	_, _, err = ctrl.RunBulkTest(context.Background())
 	assert.ErrorIs(t, err, errBulkTestInProgress)
+}
+
+func Test_RunBulkTest_WakesIdleLinkMapPeers(t *testing.T) {
+	l := test.NewLogger()
+	c := config.NewC(l)
+	require.NoError(t, c.LoadString("timers:\n  path_probe_interval: 30s\n"))
+	hm := newHostMap(l)
+	lh := newTestLighthouse()
+	lh.linkMap = newLinkMap()
+
+	self := netip.MustParseAddr("10.0.0.1")
+	idlePeer := netip.MustParseAddr("10.0.0.25")
+	lh.linkMap.apply(idlePeer, 1, 0, nil, time.Now())
+
+	cm, err := newConnectionManagerFromConfig(l, c, hm, nil)
+	require.NoError(t, err)
+	hsm := NewHandshakeManager(l, hm, lh, &udp.NoopConn{}, defaultHandshakeConfig)
+
+	ctrl := &Control{
+		f: &Interface{
+			myVpnAddrs:        []netip.Addr{self},
+			hostMap:           hm,
+			lightHouse:        lh,
+			connectionManager: cm,
+			handshakeManager:  hsm,
+		},
+	}
+
+	rep, _, err := ctrl.RunBulkTest(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, hsm.queryVpnIp(idlePeer), "idle link-map peer should have a handshake started")
+	require.Len(t, rep.Results, 1)
+	assert.Equal(t, idlePeer.String(), rep.Results[0].Peer)
+	assert.Equal(t, "no_tunnel", rep.Results[0].State)
+	assert.Equal(t, 1, rep.Summary.NoTunnel)
 }
