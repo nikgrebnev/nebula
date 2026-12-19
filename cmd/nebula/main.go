@@ -3,6 +3,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"log/slog"
 	"os"
 	"runtime/debug"
 	"strings"
@@ -41,6 +42,7 @@ func main() {
 
 	configPath := flag.String("config", "", "Path to either a file or directory to load configuration from")
 	configTest := flag.Bool("test", false, "Test the config and print the end result. Non zero exit indicates a faulty config")
+	vpnRestore := flag.Bool("vpn-restore", false, "Restore host routing, PF killswitch, DNS, and remove persisted vpn_panel Always-On state, then exit")
 	printVersion := flag.Bool("version", false, "Print version")
 	printUsage := flag.Bool("help", false, "Print command line usage")
 
@@ -60,6 +62,10 @@ func main() {
 	if *printUsage {
 		flag.Usage()
 		os.Exit(0)
+	}
+
+	if *vpnRestore {
+		os.Exit(runVpnRestore(*configPath))
 	}
 
 	if *configPath == "" {
@@ -123,4 +129,38 @@ func main() {
 	}
 
 	os.Exit(0)
+}
+
+func runVpnRestore(configPath string) int {
+	l := logging.NewLogger(os.Stdout)
+	return runVpnRestoreWith(l, configPath, config.DefaultPath, nebula.RestoreVpnPanelState)
+}
+
+func runVpnRestoreWith(
+	l *slog.Logger,
+	configPath string,
+	defaultPathFn func() (string, error),
+	restoreFn func(*slog.Logger, string) error,
+) int {
+	if configPath == "" && defaultPathFn != nil {
+		if p, err := defaultPathFn(); err == nil {
+			configPath = p
+		}
+	}
+	stateDir := ""
+	if configPath != "" {
+		c := config.NewC(l)
+		if err := c.Load(configPath); err != nil {
+			l.Warn("Failed to load config during -vpn-restore; falling back to default vpn_panel state_dir",
+				"config", configPath, "error", err)
+		} else {
+			stateDir = strings.TrimSpace(c.GetString("vpn_panel.state_dir", ""))
+		}
+	}
+	if err := restoreFn(l, stateDir); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to restore vpn_panel state: %s\n", err)
+		return 1
+	}
+	l.Info("Restored vpn_panel OS state and cleared Always-On desired state")
+	return 0
 }

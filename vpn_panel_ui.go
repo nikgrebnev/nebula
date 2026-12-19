@@ -1,0 +1,641 @@
+package nebula
+
+import "strings"
+
+const vpnPanelTokenPlaceholder = "__NEBULA_VPN_PANEL_TOKEN__"
+
+func renderVpnPanelHTML(csrfToken string) string {
+	return strings.Replace(vpnPanelUIHTML, vpnPanelTokenPlaceholder, csrfToken, 1)
+}
+
+const vpnPanelUIHTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="nebula-token" content="__NEBULA_VPN_PANEL_TOKEN__">
+<title>Nebula VPN — Local Control Panel</title>
+<style>
+:root{--bg:#0f1419;--panel:#171f27;--panel2:#121920;--line:#26323e;--txt:#e6edf3;--muted:#8b949e;--ok:#2ea043;--warn:#d29922;--bad:#f85149;--accent:#58a6ff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--txt);font:13px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+header{position:sticky;top:0;z-index:10;display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:12px 16px;background:var(--panel);border-bottom:1px solid var(--line)}
+header h1{margin:0;font-size:15px;font-weight:600;white-space:nowrap}
+.pill{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:12px;font-size:12px;background:#222d38;color:var(--txt);white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.pill.ok{background:rgba(46,160,67,.22);color:#7ee787}
+.pill.warn{background:rgba(210,153,34,.22);color:#f2cc60}
+.pill.bad{background:rgba(248,81,73,.25);color:#ff7b72}
+.pill.info{background:rgba(88,166,255,.2);color:#a5d6ff}
+.spacer{margin-left:auto}
+.top-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;max-width:100%}
+button,input,select,textarea{background:#202b36;color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:5px 10px;font:inherit;max-width:100%}
+button{cursor:pointer;font-weight:500}
+button:hover:not(:disabled){border-color:var(--accent)}
+button:disabled{opacity:.5;cursor:not-allowed}
+button.primary{background:rgba(88,166,255,.22);border-color:var(--accent);color:#fff}
+button.on{background:rgba(46,160,67,.3);border-color:var(--ok);color:#aff5b4;font-weight:600}
+button.warn{background:rgba(210,153,34,.22);border-color:var(--warn);color:#f2cc60;font-weight:600}
+button.danger{background:rgba(248,81,73,.22);border-color:var(--bad);color:#ffa198}
+button.sm{padding:2px 7px;font-size:12px}
+#toast{position:fixed;right:18px;bottom:18px;z-index:50;max-width:min(420px,calc(100vw - 36px));padding:10px 14px;border-radius:8px;border:1px solid var(--line);background:var(--panel);display:none;box-shadow:0 8px 24px rgba(0,0,0,.45)}
+#toast.err{border-color:var(--bad);color:#ffa198}
+#toast.warn{border-color:var(--warn);color:#f2cc60}
+#toast.ok{border-color:var(--ok);color:#aff5b4}
+main{display:grid;grid-template-columns:repeat(12,1fr);gap:14px;padding:16px;max-width:1520px;margin:0 auto}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;display:flex;flex-direction:column;gap:10px;min-width:0}
+.span-7{grid-column:span 7}.span-5{grid-column:span 5}.span-6{grid-column:span 6}.span-12{grid-column:span 12}
+@media(max-width:1080px){.span-7,.span-5,.span-6{grid-column:span 12}}
+.card h2{margin:0;font-size:14px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.sub{font-size:12px;color:var(--muted)}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.scroll{overflow:auto;max-height:320px;border:1px solid var(--line);border-radius:6px;background:var(--panel2);max-width:100%}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+th,td{padding:5px 8px;border-bottom:1px solid #1e2832;text-align:left;white-space:nowrap}
+th{position:sticky;top:0;background:#161e26;color:var(--muted);font-weight:600;font-size:12px}
+tr.active-row{background:rgba(46,160,67,.12)}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;min-width:0}
+.field{display:flex;flex-direction:column;gap:4px;flex:1;min-width:min(180px,100%)}
+.field label{font-size:12px;color:var(--muted)}
+textarea{min-height:60px;resize:vertical;width:100%}
+.check{display:inline-flex;align-items:center;gap:6px;cursor:pointer;user-select:none}
+.check input{margin:0}
+.queue-item{display:flex;align-items:center;gap:6px;padding:5px 8px;background:var(--panel2);border:1px solid var(--line);border-radius:6px;min-width:0}
+.queue-list{display:flex;flex-direction:column;gap:6px}
+.tabs{display:flex;gap:6px;flex-wrap:wrap}
+.tabs button.active{background:rgba(88,166,255,.22);border-color:var(--accent);color:#fff}
+.kpi{display:flex;flex-wrap:wrap;gap:8px}
+.empty{padding:14px;text-align:center;color:var(--muted)}
+</style>
+</head>
+<body>
+<header>
+  <h1>Nebula VPN</h1>
+  <button id="vpnToggleBtn" class="primary" type="button">VPN: OFF</button>
+  <button id="ksToggleBtn" type="button" title="Toggle fail-closed PF Killswitch">Killswitch: OFF</button>
+  <span id="activeExitBadge" class="pill info">Active exit: —</span>
+  <span id="gwBadge" class="pill">Physical GW: —</span>
+  <div class="spacer"></div>
+  <div class="top-actions">
+    <span id="extIpRes" class="pill mono">External IP: —</span>
+    <button id="extIpBtn" type="button">Check external IP</button>
+    <span id="stamp" class="sub">loading…</span>
+  </div>
+</header>
+
+<main>
+  <section class="card span-7">
+    <h2>
+      <span>1. Exit Nodes &amp; Active-Standby Queue</span>
+      <span id="switchMeta" class="sub"></span>
+    </h2>
+    <div class="sub">Strictly one active exit node (no ECMP); remaining queued exits act as warm standby.</div>
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>Node</th>
+            <th>VPN IP</th>
+            <th>Path</th>
+            <th>RTT</th>
+            <th>Loss</th>
+            <th>Bulk</th>
+            <th>Status</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody id="availExitsBody"><tr><td colspan="8" class="empty">No exit_nat nodes discovered</td></tr></tbody>
+      </table>
+    </div>
+    <div class="row" style="align-items:flex-start">
+      <div style="flex:1;min-width:min(260px,100%)">
+        <div class="sub" style="margin-bottom:6px">Priority queue (top = primary):</div>
+        <div id="queueList" class="queue-list"></div>
+        <div class="row" style="margin-top:8px">
+          <input id="customExitIp" class="mono" placeholder="192.168.110.3" style="flex:1;min-width:120px">
+          <button id="addCustomExitBtn" type="button">+ Add IP</button>
+        </div>
+      </div>
+      <div style="min-width:min(220px,100%);display:flex;flex-direction:column;gap:8px">
+        <label class="check"><input type="checkbox" id="autoFailover"> <span>Auto-failover</span></label>
+        <label class="check"><input type="checkbox" id="autoFailback"> <span>Auto-failback</span></label>
+        <button id="saveExitsBtn" class="primary" type="button">Apply queue</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="card span-5">
+    <h2>
+      <span>2. Protection &amp; Host OS Settings</span>
+      <span id="osCapBadge" class="pill">OS: —</span>
+    </h2>
+    <label class="check"><input type="checkbox" id="optAlwaysOn"> <span>Always-On (preserve Killswitch across restarts)</span></label>
+    <label class="check"><input type="checkbox" id="optKillswitch"> <span>Block non-Nebula traffic (PF Killswitch)</span></label>
+    <label class="check"><input type="checkbox" id="optBlockIPv6"> <span>Block IPv6</span></label>
+    <label class="check"><input type="checkbox" id="optManageDNS"> <span>Route DNS through VPN</span></label>
+    <div class="field">
+      <label for="optDNS">DNS servers (comma or newline separated)</label>
+      <input id="optDNS" class="mono" placeholder="1.1.1.1, 8.8.8.8">
+    </div>
+    <div class="field">
+      <label for="optBypass">Bypass CIDRs — subnets bypassing VPN (comma or newline separated)</label>
+      <textarea id="optBypass" class="mono" placeholder="192.168.0.0/24, 172.20.0.0/16"></textarea>
+    </div>
+    <div class="row">
+      <button id="saveProtectBtn" class="primary" type="button">Apply protection</button>
+      <span id="osDetail" class="sub"></span>
+    </div>
+    <div class="sub"><span>Emergency reset for Always-On Killswitch:</span> <span class="mono">sudo nebula -vpn-restore</span></div>
+  </section>
+
+  <section class="card span-6">
+    <h2><span>3. Split Routing</span><span class="sub">Overrides default VPN mode by longest-prefix match (LPM)</span></h2>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>CIDR</th><th>Route</th><th>Comment</th><th></th></tr></thead>
+        <tbody id="splitBody"><tr><td colspan="4" class="empty">No rules</td></tr></tbody>
+      </table>
+    </div>
+    <div class="row">
+      <input id="splitCidr" class="mono" placeholder="203.0.113.0/24" style="width:150px">
+      <select id="splitMode">
+        <option value="exit">Via exit_nat</option>
+        <option value="direct">Direct (bypass VPN)</option>
+      </select>
+      <input id="splitVia" class="mono" placeholder="exit_nat IP" style="width:140px">
+      <input id="splitComment" placeholder="Comment" style="flex:1;min-width:120px">
+      <button id="addSplitBtn" class="primary" type="button">Add</button>
+    </div>
+  </section>
+
+  <section class="card span-6">
+    <h2><span>4. Channel Telemetry</span><span id="selfMeta" class="sub mono"></span></h2>
+    <div class="kpi" id="peerSummary"></div>
+    <div class="sub">Uplinks (listen.uplinks):</div>
+    <div class="scroll" style="max-height:130px">
+      <table>
+        <thead><tr><th>#</th><th>Name</th><th>Local</th><th>Mark</th><th>Observed</th></tr></thead>
+        <tbody id="uplinksBody"><tr><td colspan="5" class="empty">Single socket (uplinks not configured)</td></tr></tbody>
+      </table>
+    </div>
+    <div class="sub">Lighthouses:</div>
+    <div class="scroll" style="max-height:130px">
+      <table>
+        <thead><tr><th>VPN IP</th><th>Source</th><th>State</th><th>Addresses</th></tr></thead>
+        <tbody id="lhBody"><tr><td colspan="4" class="empty">No lighthouse data</td></tr></tbody>
+      </table>
+    </div>
+    <div id="localExitNatBox" class="sub" style="display:none"></div>
+  </section>
+
+  <section class="card span-12">
+    <h2>
+      <span>5. Direct Hosts</span>
+      <div class="tabs">
+        <button id="tabDirect" class="active" type="button">Direct Nebula peers</button>
+        <button id="tabRelayed" type="button">Relayed peers</button>
+        <button id="tabBypass" type="button">Bypass subnets &amp; underlay</button>
+      </div>
+    </h2>
+    <div id="paneDirect" class="scroll">
+      <table>
+        <thead><tr><th>Name</th><th>VPN IP</th><th>Remote (underlay)</th><th>Uplink</th><th>RTT</th><th>Loss</th><th>Bulk</th></tr></thead>
+        <tbody id="directPeersBody"><tr><td colspan="7" class="empty">No direct peers</td></tr></tbody>
+      </table>
+    </div>
+    <div id="paneRelayed" class="scroll" style="display:none">
+      <table>
+        <thead><tr><th>Name</th><th>VPN IP</th><th>Relay / chain</th><th>RTT</th><th>Loss</th><th>Bulk</th></tr></thead>
+        <tbody id="relayedPeersBody"><tr><td colspan="6" class="empty">No relayed peers</td></tr></tbody>
+      </table>
+    </div>
+    <div id="paneBypass" class="scroll" style="display:none">
+      <table>
+        <thead><tr><th>CIDR / IP</th><th>Source</th><th>Note</th></tr></thead>
+        <tbody id="bypassRoutesBody"><tr><td colspan="3" class="empty">Empty</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<div id="toast"></div>
+
+<script>
+(() => {
+  const token = document.querySelector('meta[name="nebula-token"]').content;
+  let state = null;
+  let draftExits = [];
+  let queueDirty = false;
+  let protectDirty = false;
+  let activeTab = 'direct';
+
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+  function toast(msg, kind) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.className = kind || '';
+    el.style.display = 'block';
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => { el.style.display = 'none'; }, 4500);
+  }
+
+  async function api(method, path, body) {
+    const opts = { method, headers: { 'X-Nebula-Token': token } };
+    if (body !== undefined) {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(body);
+    }
+    const resp = await fetch(path, opts);
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || ('HTTP ' + resp.status));
+    return data;
+  }
+
+  function splitList(text) {
+    return text.split(/[\s,;]+/).map(s => s.trim()).filter(Boolean);
+  }
+
+  function isEditing(ids) {
+    const a = document.activeElement;
+    return a && ids.includes(a.id);
+  }
+
+  function renderHeader(s) {
+    const on = !!(s.exitClient && s.exitClient.defaultEnabled);
+    const btn = $('vpnToggleBtn');
+    btn.textContent = on ? 'VPN: ON' : 'VPN: OFF';
+    btn.className = on ? 'on' : 'primary';
+
+    const ksBtn = $('ksToggleBtn');
+    const os = s.osStatus || {};
+    const ksOn = !!os.killswitchActive;
+    ksBtn.textContent = ksOn ? 'Killswitch: ACTIVE' : (s.killswitch ? 'Killswitch: ON' : 'Killswitch: OFF');
+    ksBtn.className = ksOn ? 'on' : (s.killswitch ? 'warn' : '');
+    ksBtn.disabled = !os.killswitchSupported;
+
+    const active = (s.exitClient && s.exitClient.activeExit) || '—';
+    const actBadge = $('activeExitBadge');
+    actBadge.textContent = 'Active exit: ' + active;
+    actBadge.className = 'pill ' + (on && active !== '—' ? 'ok' : 'info');
+
+    const gw = os.activeGW || '—';
+    const ifc = os.activeIface ? ' (' + os.activeIface + ')' : '';
+    $('gwBadge').textContent = 'Physical GW: ' + gw + ifc;
+
+    const selfBits = [s.selfName, s.self, s.tunDev].filter(Boolean);
+    $('selfMeta').textContent = selfBits.join(' • ');
+  }
+
+  function renderExits(s) {
+    const ec = s.exitClient || {};
+    const meta = [];
+    if (ec.lastSwitchReason) meta.push('Last switch: ' + ec.lastSwitchReason);
+    if (ec.lastSwitchAt) meta.push(ec.lastSwitchAt);
+    $('switchMeta').textContent = meta.join(' • ');
+
+    const rows = ec.availableExits || [];
+    const tbody = $('availExitsBody');
+    if (!rows.length) {
+      tbody.innerHTML = '<tr><td colspan="8" class="empty">No exit_nat nodes discovered</td></tr>';
+    } else {
+      tbody.innerHTML = rows.map(r => {
+        const path = r.direct ? ('direct' + (r.uplink ? ' u' + r.uplink : '')) : (r.via ? 'relay ' + r.via : (r.hasTunnel ? 'tunnel' : 'cold'));
+        const rtt = r.rttMs ? r.rttMs + ' ms' : '—';
+        const loss = r.hasTunnel ? (r.lossPct + '%') : '—';
+        const bulk = r.bulkState || '—';
+        const tags = [];
+        if (r.active) tags.push('<span class="pill ok">active</span>');
+        if (!r.healthy) tags.push('<span class="pill bad">unhealthy</span>');
+        if (r.lowMtu) tags.push('<span class="pill warn">lowMTU</span>');
+        if (r.discovered) tags.push('<span class="pill info">map</span>');
+        return '<tr class="' + (r.active ? 'active-row' : '') + '">' +
+          '<td>' + esc(r.name || '—') + '</td>' +
+          '<td class="mono">' + esc(r.vpnIp) + '</td>' +
+          '<td class="mono">' + esc(path) + '</td>' +
+          '<td class="mono">' + esc(rtt) + '</td>' +
+          '<td class="mono">' + esc(loss) + '</td>' +
+          '<td class="mono">' + esc(bulk) + '</td>' +
+          '<td>' + (tags.join(' ') || '<span class="sub">ready</span>') + '</td>' +
+          '<td><button class="sm primary" type="button" data-sel="' + esc(r.vpnIp) + '">Select</button> ' +
+          '<button class="sm" type="button" data-enq="' + esc(r.vpnIp) + '">+ Queue</button></td></tr>';
+      }).join('');
+    }
+
+    if (!queueDirty) {
+      draftExits = (ec.exits || []).slice();
+      $('autoFailover').checked = !!ec.autoFailover;
+      $('autoFailback').checked = !!ec.autoFailback;
+    }
+    renderQueue();
+  }
+
+  function renderQueue() {
+    const box = $('queueList');
+    if (!draftExits.length) {
+      box.innerHTML = '<div class="sub">Queue is empty — add a node from the table or by IP.</div>';
+      return;
+    }
+    box.innerHTML = draftExits.map((ip, i) =>
+      '<div class="queue-item">' +
+      '<span class="pill">' + (i === 0 ? 'Primary' : 'Standby #' + i) + '</span>' +
+      '<span class="mono" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis">' + esc(ip) + '</span>' +
+      '<button class="sm" type="button" data-up="' + i + '"' + (i === 0 ? ' disabled' : '') + '>↑</button>' +
+      '<button class="sm" type="button" data-dn="' + i + '"' + (i === draftExits.length - 1 ? ' disabled' : '') + '>↓</button>' +
+      '<button class="sm danger" type="button" data-rm="' + i + '">×</button>' +
+      '</div>'
+    ).join('');
+  }
+
+  function renderProtect(s) {
+    const os = s.osStatus || {};
+    const cap = $('osCapBadge');
+    cap.textContent = os.supported ? 'OS: macOS PF/DNS' : 'OS: userspace only (no PF/DNS)';
+    cap.className = 'pill ' + (os.supported ? 'ok' : 'warn');
+
+    $('optKillswitch').disabled = !os.killswitchSupported;
+    $('optManageDNS').disabled = !os.dnsSupported;
+
+    const details = [];
+    if (os.activeService) details.push(os.activeService);
+    if (os.dnsActive && os.appliedDNS && os.appliedDNS.length) details.push('DNS: ' + os.appliedDNS.join(', '));
+    if (os.lastError) details.push('Error: ' + os.lastError);
+    $('osDetail').textContent = details.join(' • ');
+
+    if (!protectDirty && !isEditing(['optAlwaysOn', 'optDNS', 'optBypass', 'optKillswitch', 'optBlockIPv6', 'optManageDNS'])) {
+      $('optAlwaysOn').checked = !!s.alwaysOn;
+      $('optKillswitch').checked = !!s.killswitch;
+      $('optBlockIPv6').checked = !!s.blockIPv6;
+      $('optManageDNS').checked = !!s.manageDNS;
+      $('optDNS').value = (s.dnsServers || []).join(', ');
+      $('optBypass').value = (s.bypassCIDRs || []).join(', ');
+    }
+  }
+
+  function renderSplit(s) {
+    const list = s.splitRoutes || [];
+    const tbody = $('splitBody');
+    if (!list.length) {
+      tbody.innerHTML = '<tr><td colspan="4" class="empty">No rules</td></tr>';
+    } else {
+      tbody.innerHTML = list.map((r, i) =>
+        '<tr>' +
+        '<td class="mono">' + esc(r.cidr) + '</td>' +
+        '<td>' + (r.direct ? '<span class="pill warn">Direct (bypass)</span>' : '<span class="pill info mono">exit ' + esc(r.via) + '</span>') + '</td>' +
+        '<td>' + esc(r.comment || '') + '</td>' +
+        '<td><button class="sm danger" type="button" data-del-split="' + i + '">Delete</button></td>' +
+        '</tr>'
+      ).join('');
+    }
+    if (!isEditing(['splitVia']) && !$('splitVia').value) {
+      $('splitVia').placeholder = (s.exitClient && s.exitClient.activeExit) ? s.exitClient.activeExit : 'exit_nat IP';
+    }
+  }
+
+  function renderChannels(s) {
+    const ps = s.peerSummary || {};
+    $('peerSummary').innerHTML =
+      '<span class="pill">Total peers: ' + (ps.total || 0) + '</span>' +
+      '<span class="pill ok">Direct: ' + (ps.direct || 0) + '</span>' +
+      '<span class="pill info">Relayed: ' + (ps.relayed || 0) + '</span>' +
+      '<span class="pill ' + (ps.lossy ? 'warn' : '') + '">Lossy: ' + (ps.lossy || 0) + '</span>' +
+      '<span class="pill ' + (ps.bulkCut ? 'bad' : '') + '">Bulk cut: ' + (ps.bulkCut || 0) + '</span>';
+
+    const ups = s.uplinks || [];
+    $('uplinksBody').innerHTML = ups.length ? ups.map(u =>
+      '<tr><td class="mono">' + u.index + '</td><td>' + esc(u.name) + '</td><td class="mono">' + esc(u.local) + '</td><td class="mono">' + esc(u.mark || '—') + '</td><td class="mono">' + esc((u.observed || []).join(', ') || '—') + '</td></tr>'
+    ).join('') : '<tr><td colspan="5" class="empty">Single socket (uplinks not configured)</td></tr>';
+
+    const lhs = s.lighthouses || [];
+    $('lhBody').innerHTML = lhs.length ? lhs.map(l =>
+      '<tr><td class="mono">' + esc(l.vpn) + '</td><td>' + esc(l.source) + '</td><td>' + esc(l.state) + '</td><td class="mono">' + esc((l.addrs || []).join(', ') || '—') + '</td></tr>'
+    ).join('') : '<tr><td colspan="4" class="empty">No lighthouse data</td></tr>';
+
+    const natBox = $('localExitNatBox');
+    if (s.localExitNat && s.localExitNat.enabled) {
+      const n = s.localExitNat;
+      natBox.style.display = 'block';
+      natBox.textContent = 'Local exit_nat: MTU ' + n.mtu + ' • TCP: ' + n.tcpActive + ' • UDP: ' + n.udpActive + ' • RX/TX: ' + n.rxPackets + '/' + n.txPackets;
+    } else {
+      natBox.style.display = 'none';
+    }
+  }
+
+  function renderDirectHosts(s) {
+    const dp = s.directPeers || [];
+    $('directPeersBody').innerHTML = dp.length ? dp.map(p =>
+      '<tr><td>' + esc(p.name || '—') + '</td><td class="mono">' + esc(p.vpnIP) + '</td><td class="mono">' + esc(p.remote || '—') + '</td><td class="mono">' + (p.uplink || 0) + '</td><td class="mono">' + (p.rttMs != null ? p.rttMs + ' ms' : '—') + '</td><td class="mono">' + (p.lossPct != null ? p.lossPct + '%' : '—') + '</td><td class="mono">' + esc(p.bulk || '—') + '</td></tr>'
+    ).join('') : '<tr><td colspan="7" class="empty">No direct peers</td></tr>';
+
+    const rp = s.relayedPeers || [];
+    $('relayedPeersBody').innerHTML = rp.length ? rp.map(p =>
+      '<tr><td>' + esc(p.name || '—') + '</td><td class="mono">' + esc(p.vpnIP) + '</td><td class="mono">' + esc((p.via || '—') + (p.chain ? ' → ' + p.chain : '')) + '</td><td class="mono">' + (p.rttMs != null ? p.rttMs + ' ms' : '—') + '</td><td class="mono">' + (p.lossPct != null ? p.lossPct + '%' : '—') + '</td><td class="mono">' + esc(p.bulk || '—') + '</td></tr>'
+    ).join('') : '<tr><td colspan="6" class="empty">No relayed peers</td></tr>';
+
+    const srcName = { bypass: 'Bypass', split_direct: 'Split direct', underlay_peer: 'Nebula underlay peer' };
+    const br = s.directBypassRoutes || [];
+    $('bypassRoutesBody').innerHTML = br.length ? br.map(r =>
+      '<tr><td class="mono">' + esc(r.cidr) + '</td><td>' + esc(srcName[r.source] || r.source) + '</td><td>' + esc(r.comment || '—') + '</td></tr>'
+    ).join('') : '<tr><td colspan="3" class="empty">Empty</td></tr>';
+  }
+
+  function renderState(s) {
+    renderHeader(s);
+    renderExits(s);
+    renderProtect(s);
+    renderSplit(s);
+    renderChannels(s);
+    renderDirectHosts(s);
+  }
+
+  function renderAll(s) {
+    state = s;
+    renderState(s);
+    $('stamp').textContent = 'updated ' + new Date().toLocaleTimeString();
+  }
+
+  async function refresh() {
+    try {
+      const s = await api('GET', '/api/state');
+      renderAll(s);
+    } catch (e) {
+      $('stamp').textContent = 'error: ' + e.message;
+    }
+  }
+
+  $('vpnToggleBtn').onclick = async () => {
+    if (!state) return;
+    const nextOn = !(state.exitClient && state.exitClient.defaultEnabled);
+    const payload = { defaultEnabled: nextOn };
+    let submittedProtect = false;
+    if (nextOn && protectDirty) {
+      payload.alwaysOn = $('optAlwaysOn').checked;
+      payload.killswitch = $('optKillswitch').checked;
+      payload.blockIPv6 = $('optBlockIPv6').checked;
+      payload.manageDNS = $('optManageDNS').checked;
+      payload.dnsServers = splitList($('optDNS').value);
+      payload.bypassCIDRs = splitList($('optBypass').value);
+      submittedProtect = true;
+    }
+    try {
+      const s = await api('POST', '/api/vpn', payload);
+      if (submittedProtect) protectDirty = false;
+      renderAll(s);
+      if (nextOn) {
+        toast('VPN enabled', 'ok');
+      } else if (s.killswitch) {
+        toast('VPN disabled — Killswitch stays active until turned off explicitly', 'warn');
+      } else {
+        toast('VPN disabled', 'ok');
+      }
+    } catch (e) { toast(e.message, 'err'); }
+  };
+
+  $('ksToggleBtn').onclick = async () => {
+    if (!state) return;
+    const nextKS = !state.killswitch;
+    try {
+      const s = await api('POST', '/api/vpn', { killswitch: nextKS });
+      if (protectDirty) {
+        $('optKillswitch').checked = !!s.killswitch;
+      }
+      renderAll(s);
+      toast(nextKS ? 'Killswitch enabled' : 'Killswitch disabled', 'ok');
+    } catch (e) { toast(e.message, 'err'); }
+  };
+
+  $('extIpBtn').onclick = async () => {
+    const btn = $('extIpBtn');
+    btn.disabled = true;
+    $('extIpRes').textContent = 'Checking…';
+    try {
+      const r = await api('POST', '/api/external-ip', {});
+      $('extIpRes').textContent = r.ip ? ('External IP: ' + r.ip + ' (' + r.elapsedMs + ' ms)') : ('Error: ' + (r.error || '?'));
+    } catch (e) {
+      $('extIpRes').textContent = 'Error: ' + e.message;
+    } finally { btn.disabled = false; }
+  };
+
+  $('availExitsBody').onclick = async e => {
+    const sel = e.target.getAttribute('data-sel');
+    if (sel) {
+      try {
+        const s = await api('POST', '/api/exit/select', { exit: sel });
+        queueDirty = false;
+        renderAll(s);
+        toast('Active exit: ' + sel, 'ok');
+      } catch (err) { toast(err.message, 'err'); }
+      return;
+    }
+    const enq = e.target.getAttribute('data-enq');
+    if (enq && !draftExits.includes(enq)) {
+      draftExits.push(enq);
+      queueDirty = true;
+      renderQueue();
+    }
+  };
+
+  $('queueList').onclick = e => {
+    const up = e.target.getAttribute('data-up');
+    const dn = e.target.getAttribute('data-dn');
+    const rm = e.target.getAttribute('data-rm');
+    if (up != null) { const i = +up; [draftExits[i-1], draftExits[i]] = [draftExits[i], draftExits[i-1]]; queueDirty = true; renderQueue(); }
+    if (dn != null) { const i = +dn; [draftExits[i], draftExits[i+1]] = [draftExits[i+1], draftExits[i]]; queueDirty = true; renderQueue(); }
+    if (rm != null) { draftExits.splice(+rm, 1); queueDirty = true; renderQueue(); }
+  };
+
+  $('addCustomExitBtn').onclick = () => {
+    const ip = $('customExitIp').value.trim();
+    if (!ip) return;
+    if (!draftExits.includes(ip)) draftExits.push(ip);
+    $('customExitIp').value = '';
+    queueDirty = true;
+    renderQueue();
+  };
+
+  $('autoFailover').onchange = $('autoFailback').onchange = () => { queueDirty = true; };
+
+  $('saveExitsBtn').onclick = async () => {
+    try {
+      const s = await api('POST', '/api/vpn', {
+        exits: draftExits,
+        autoFailover: $('autoFailover').checked,
+        autoFailback: $('autoFailback').checked
+      });
+      queueDirty = false;
+      renderAll(s);
+      toast('Active-Standby queue applied', 'ok');
+    } catch (e) { toast(e.message, 'err'); }
+  };
+
+  ['optAlwaysOn','optKillswitch','optBlockIPv6','optManageDNS','optDNS','optBypass'].forEach(id => {
+    $(id).oninput = $(id).onchange = () => { protectDirty = true; };
+  });
+
+  $('saveProtectBtn').onclick = async () => {
+    try {
+      const s = await api('POST', '/api/vpn', {
+        alwaysOn: $('optAlwaysOn').checked,
+        killswitch: $('optKillswitch').checked,
+        blockIPv6: $('optBlockIPv6').checked,
+        manageDNS: $('optManageDNS').checked,
+        dnsServers: splitList($('optDNS').value),
+        bypassCIDRs: splitList($('optBypass').value)
+      });
+      protectDirty = false;
+      renderAll(s);
+      toast('Protection settings applied', 'ok');
+    } catch (e) { toast(e.message, 'err'); }
+  };
+
+  $('splitMode').onchange = () => {
+    $('splitVia').style.display = $('splitMode').value === 'direct' ? 'none' : '';
+  };
+
+  $('addSplitBtn').onclick = async () => {
+    if (!state) return;
+    const cidr = $('splitCidr').value.trim();
+    const direct = $('splitMode').value === 'direct';
+    const via = direct ? '' : ($('splitVia').value.trim() || (state.exitClient && state.exitClient.activeExit) || '');
+    const comment = $('splitComment').value.trim();
+    const next = (state.splitRoutes || []).map(r => ({ cidr: r.cidr, via: r.via || '', direct: !!r.direct, comment: r.comment || '' }));
+    next.push({ cidr, via, direct, comment });
+    try {
+      const s = await api('POST', '/api/split', { splitRoutes: next });
+      $('splitCidr').value = ''; $('splitComment').value = '';
+      renderAll(s);
+      toast('Split route added', 'ok');
+    } catch (e) { toast(e.message, 'err'); }
+  };
+
+  $('splitBody').onclick = async e => {
+    const idx = e.target.getAttribute('data-del-split');
+    if (idx == null || !state) return;
+    const next = (state.splitRoutes || []).filter((_, i) => i !== +idx).map(r => ({ cidr: r.cidr, via: r.via || '', direct: !!r.direct, comment: r.comment || '' }));
+    try {
+      const s = await api('POST', '/api/split', { splitRoutes: next });
+      renderAll(s);
+      toast('Split route removed', 'ok');
+    } catch (err) { toast(err.message, 'err'); }
+  };
+
+  function setTab(tName) {
+    activeTab = tName;
+    $('tabDirect').className = tName === 'direct' ? 'active' : '';
+    $('tabRelayed').className = tName === 'relayed' ? 'active' : '';
+    $('tabBypass').className = tName === 'bypass' ? 'active' : '';
+    $('paneDirect').style.display = tName === 'direct' ? '' : 'none';
+    $('paneRelayed').style.display = tName === 'relayed' ? '' : 'none';
+    $('paneBypass').style.display = tName === 'bypass' ? '' : 'none';
+  }
+  $('tabDirect').onclick = () => setTab('direct');
+  $('tabRelayed').onclick = () => setTab('relayed');
+  $('tabBypass').onclick = () => setTab('bypass');
+
+  refresh();
+  setInterval(refresh, 3000);
+})();
+</script>
+</body>
+</html>
+`

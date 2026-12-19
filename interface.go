@@ -84,6 +84,7 @@ type Interface struct {
 	dnsServer             *dnsServer
 	exitNat               *exitNat
 	exitClient            *exitClient
+	vpnPanel              *vpnPanel
 	createTime            time.Time
 	lightHouse            *LightHouse
 	myBroadcastAddrsTable *bart.Lite
@@ -868,6 +869,12 @@ func (f *Interface) Close() error {
 		}
 		for _, closeFn := range deferred {
 			closeFn()
+		}
+	}
+
+	if f.vpnPanel != nil {
+		if err := f.vpnPanel.Close(); err != nil {
+			errs = append(errs, err)
 		}
 	}
 

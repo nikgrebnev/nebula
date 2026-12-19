@@ -57,6 +57,8 @@ type Control struct {
 	sshStart               func()
 	statsStart             func()
 	statusStart            func()
+	vpnPanelStart          func()
+	vpnPanelClose          func()
 	dnsStart               func()
 	hostDNSStart           func()
 	hostDNSRestore         func()
@@ -149,6 +151,9 @@ func (c *Control) Start() error {
 	if c.statusStart != nil {
 		go c.statusStart()
 	}
+	if c.vpnPanelStart != nil {
+		go c.vpnPanelStart()
+	}
 	if c.dnsStart != nil {
 		go c.dnsStart()
 	}
@@ -203,6 +208,7 @@ func (c *Control) Stop() {
 
 	case StateReady:
 		// Never started
+		c.closeVpnPanel()
 		c.restoreHostDNS()
 		c.cancel()
 		c.state = StateStopped
@@ -221,7 +227,8 @@ func (c *Control) Stop() {
 	c.state = StateStopping
 	c.stateLock.Unlock()
 
-	// Restore the host's DNS before anything else comes down.
+	// Restore host VPN routes/PF/DNS before anything else comes down.
+	c.closeVpnPanel()
 	c.restoreHostDNS()
 
 	// Closing tunnels can be slow with a large hostmap, don't hold the lock for it
@@ -240,6 +247,13 @@ func (c *Control) Stop() {
 func (c *Control) restoreHostDNS() {
 	if c.hostDNSRestore != nil {
 		c.hostDNSRestore()
+	}
+}
+
+// closeVpnPanel stops the local VPN control panel and restores host routes/PF/DNS.
+func (c *Control) closeVpnPanel() {
+	if c.vpnPanelClose != nil {
+		c.vpnPanelClose()
 	}
 }
 
@@ -283,6 +297,11 @@ func (c *Control) RebindUDPServer() {
 
 	// Let the main interface know that we rebound so that underlying tunnels know to trigger punches from their remotes
 	c.f.rebindEpoch.Add(1)
+
+	// Refresh host underlay routes and PF killswitch in-place if the VPN panel is active.
+	if c.f.vpnPanel != nil {
+		c.f.vpnPanel.OnNetworkChange()
+	}
 }
 
 // ControlDetour describes one detour computed from this host's local link map:

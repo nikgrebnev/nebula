@@ -26,4 +26,11 @@ const (
 	QueryLighthouse       Name = "query-lighthouse"
 	Reload                Name = "reload"
 	Version               Name = "version"
+	VpnExit               Name = "vpn-exit"
+	VpnExternalIP         Name = "vpn-external-ip"
+	VpnOff                Name = "vpn-off"
+	VpnOn                 Name = "vpn-on"
+	VpnSplitAdd           Name = "vpn-split-add"
+	VpnSplitDel           Name = "vpn-split-del"
+	VpnStatus             Name = "vpn-status"
 )

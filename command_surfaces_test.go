@@ -97,5 +97,12 @@ func TestLocalSocketSurface(t *testing.T) {
 		commands.ChangeRemote,
 		commands.CloseTunnel,
 		commands.CreateTunnel,
+		commands.VpnExit,
+		commands.VpnExternalIP,
+		commands.VpnOff,
+		commands.VpnOn,
+		commands.VpnSplitAdd,
+		commands.VpnSplitDel,
+		commands.VpnStatus,
 	}, served)
 }

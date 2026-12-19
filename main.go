@@ -336,6 +336,24 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		return nil, util.ContextualizeIfNeeded("Failed to configure exit_client", err)
 	}
 
+	vpnPanelCfg, err := parseVpnPanelConfig(c)
+	if err != nil {
+		return nil, util.ContextualizeIfNeeded("Failed to configure vpn_panel", err)
+	}
+	var vpnOS vpnOSDriver
+	vpnStartupRecovered := false
+	if !configTest && vpnPanelCfg.Enabled {
+		vpnOS = newVpnOSDriver(l, vpnPanelCfg.StateDir)
+		// Skip destructive crash recovery when Always-On desired state is active
+		// so an existing PF killswitch stays fail-closed across daemon restarts.
+		if !hasActiveAlwaysOnDesiredStateLogged(l, vpnPanelCfg.StateDir) {
+			if err := vpnOS.Recover(); err != nil {
+				l.Warn("Failed to recover leftover vpn_panel OS state", "error", err)
+			}
+			vpnStartupRecovered = true
+		}
+	}
+
 	var ifce *Interface
 	var emitStats func()
 	if !configTest {
@@ -379,6 +397,7 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 				// TODO: consider making responder caps reloadable (with proper shrink/drain handling).
 				"handshakes.max_pending_responders", "handshakes.max_responders_per_peer",
 				"tun.drop_local_broadcast", "tun.drop_multicast", "exit_nat.enabled",
+				"vpn_panel.enabled", "vpn_panel.listen", "vpn_panel.state_dir",
 			)
 			r.RestartRequiredIfChanged(osStartupOnlyKeys...)
 		})
@@ -474,6 +493,44 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		return nil, util.ContextualizeIfNeeded("Failed to start status listener", err)
 	}
 	ctrl.statusStart = status.Start
+
+	if vpnPanelCfg.Enabled {
+		panel, err := newVpnPanelFromConfig(ctx, l, c, ctrl, vpnPanelCfg, vpnOS)
+		if err != nil {
+			return nil, util.ContextualizeIfNeeded("Failed to start vpn_panel", err)
+		}
+		panel.startupRecovered = vpnStartupRecovered
+		panel.onNetworkReapplied = func() {
+			ctrl.stateLock.Lock()
+			defer ctrl.stateLock.Unlock()
+			if ctrl.state != StateStarted {
+				return
+			}
+			if ifce.outside != nil {
+				if err := ifce.outside.Rebind(); err != nil {
+					l.Error("Failed to rebind udp socket after vpn_panel network refresh", "error", err)
+				}
+			}
+			for k := 1; k < len(ifce.uplinks); k++ {
+				if ifce.uplinks[k].Conn != nil {
+					if err := ifce.uplinks[k].Conn.Rebind(); err != nil {
+						l.Error("Failed to rebind uplink udp socket after vpn_panel network refresh", "uplink", k, "error", err)
+					}
+				}
+			}
+			if ifce.lightHouse != nil {
+				ifce.lightHouse.SendUpdate()
+			}
+			ifce.rebindEpoch.Add(1)
+		}
+		ifce.vpnPanel = panel
+		ctrl.vpnPanelStart = panel.Start
+		ctrl.vpnPanelClose = func() {
+			if err := panel.Close(); err != nil {
+				l.Error("Failed to close vpn_panel", "error", err)
+			}
+		}
+	}
 
 	return ctrl, nil
 }

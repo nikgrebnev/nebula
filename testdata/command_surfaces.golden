@@ -148,3 +148,89 @@ version
     	outputs as json
   -pretty
     	pretty prints json, assumes -json
+vpn-exit
+  short: Switches the active exit node immediately
+  help: Usage: vpn-exit <vpn_ip>. Switches active exit in userspace without disturbing host routes, PF killswitch, or DNS.
+  flags:
+  -json
+    	outputs as json
+  -pretty
+    	pretty prints json, assumes -json
+vpn-external-ip
+  short: Checks current external egress IP address
+  help: 
+  flags:
+  -json
+    	outputs as json
+  -pretty
+    	pretty prints json, assumes -json
+vpn-off
+  short: Disables VPN default exit routing and host protection
+  help: Clears default VPN exit, killswitch, always-on, IPv6 block, and managed DNS while preserving split routes unless -clear-split is set.
+  flags:
+  -clear-split
+    	Also clear configured split routes
+  -json
+    	outputs as json
+  -pretty
+    	pretty prints json, assumes -json
+vpn-on
+  short: Enables VPN default exit routing and optional host protection
+  help: Only explicitly passed flags overwrite existing vpn_panel settings; default exit routing is always enabled.
+  flags:
+  -always-on
+    	Persist desired state and keep killswitch across restarts
+  -auto-failback
+    	Enable automatic failback to higher-priority exits
+  -auto-failover
+    	Enable automatic exit failover
+  -bypass string
+    	Comma-separated bypass CIDRs
+  -dns
+    	Manage host DNS servers while VPN is active
+  -dns-servers string
+    	Comma-separated DNS server IPs
+  -exit string
+    	Active exit VPN IP
+  -exits string
+    	Comma-separated Active-Standby exit VPN IP priority list
+  -ipv6-block
+    	Block outbound IPv6 traffic
+  -killswitch
+    	Enable fail-closed PF killswitch
+  -json
+    	outputs as json
+  -pretty
+    	pretty prints json, assumes -json
+vpn-split-add
+  short: Adds or updates a split-routing CIDR rule
+  help: Upserts a split route by normalized CIDR and applies immediately to exit_client, host OS routes, and desired.json.
+  flags:
+  -cidr string
+    	Destination CIDR to match (required)
+  -comment string
+    	Optional description for the split route
+  -direct
+    	Bypass VPN and route directly via physical gateway
+  -via string
+    	Exit node VPN IP for matching destinations
+  -json
+    	outputs as json
+  -pretty
+    	pretty prints json, assumes -json
+vpn-split-del
+  short: Deletes a split-routing CIDR rule
+  help: Usage: vpn-split-del <cidr>. Removes the matching CIDR from split routes and updates host OS routes.
+  flags:
+  -json
+    	outputs as json
+  -pretty
+    	pretty prints json, assumes -json
+vpn-status
+  short: Prints VPN control panel and exit client status
+  help: 
+  flags:
+  -json
+    	outputs as json
+  -pretty
+    	pretty prints json, assumes -json

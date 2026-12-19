@@ -19,6 +19,7 @@ You can also join the NebulaOSS Slack group [here](https://join.slack.com/t/nebu
 In-tree guides for additional features in this branch:
 
 - [Userspace Exit NAT (`exit_nat`)](docs/exit-nat.md) — embedded gVisor L3/L4 NAT exit gateway, default-exit vs LAN-only gateway modes, MTU/MSS handling, and observability.
+- [Local Web Control Panel (`vpn_panel`) & CLI (`nebula ctl vpn-*`)](docs/vpn-panel.md) — Active-Standby `exit_client` control, split routing, fail-closed macOS PF killswitch & interface switching, Always-On restart, and HTTP JSON API.
 - [Fragmented Handshakes](docs/fragmented-handshakes.md) — wire format and operational guide for fragmented Nebula handshakes over constrained-MTU paths.
 
 ## Supported Platforms

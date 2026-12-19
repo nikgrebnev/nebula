@@ -256,6 +256,8 @@ func attachCommands(l *slog.Logger, c *config.C, reg *commands.Registry, f *Inte
 		// No Text on purpose; see print-tunnel.
 		JSONOnly: true,
 	})
+
+	attachVpnCommands(reg, f)
 }
 
 // runListHostMap computes the hostmap listing. Presentation is Render's job.

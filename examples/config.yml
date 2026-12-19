@@ -751,6 +751,38 @@ logging:
   #    via: 10.42.0.11
   #    comment: pin prefix to secondary exit
 
+# Local web control panel for managing exit_client Active-Standby routing,
+# split routing, channel telemetry, and macOS PF killswitch/DNS integration.
+# Off by default. See docs/vpn-panel.md for the security model, HTTP JSON API,
+# CLI commands, and macOS Always-On details.
+# `enabled`, `listen`, and `state_dir` require restart; `always_on`, `dns`,
+# and `bypass_cidrs` are live-reloadable.
+#vpn_panel:
+  # Enable the local HTTP control panel. Default: false.
+  #enabled: false
+
+  # Keep PF killswitch fail-closed across daemon restarts and automatically restore
+  # persisted panel state (<state_dir>/desired.json) on startup. Escape hatch:
+  # `sudo nebula -vpn-restore`. Reloadable; default: false.
+  #always_on: false
+
+  # Strictly loopback-only listen address (127.0.0.1, ::1, or localhost).
+  # Non-loopback binds (0.0.0.0, ::, LAN/public IPs) are rejected at startup and -test.
+  #listen: 127.0.0.1:4288
+
+  # Directory for crash-recovery OS state (macOS PF token, saved DNS/routes).
+  #state_dir: /var/run/nebula-vpn-panel
+
+  # DNS servers applied when DNS management is enabled in the panel. Reloadable.
+  #dns:
+  #  - 1.1.1.1
+  #  - 8.8.8.8
+
+  # Subnets always routed directly via the physical gateway (bypassing exit_nat). Reloadable.
+  #bypass_cidrs:
+  #  - 192.168.0.0/24
+  #  - 172.20.0.0/16
+
 # Nebula security group configuration
 firewall:
   # Action to take when a packet is not allowed by the firewall rules.
