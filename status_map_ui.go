@@ -532,6 +532,7 @@ button.primary:disabled{opacity:.55;cursor:wait}
     if(r.amRelay) flags.push("amRelay");
     if(r.chainReady) flags.push("chainReady");
     if(r.lowMtu) flags.push("lowMtu");
+    if(r.exitNat) flags.push("exitNat");
     const directs = (r.entries || []).filter(e=>e.via==="direct" && !e.chain && e.lossPct < 100);
     const lossy = directs.filter(e=>e.lossPct >= 5);
     const hc = [0, 0, 0, 0];
@@ -612,7 +613,7 @@ button.primary:disabled{opacity:.55;cursor:wait}
     for(let ri = 0; ri < rows.length; ri++){
       const r = rows[ri];
       const tr = el("tr");
-      const tag = (r.chainReady ? "C" : "") + (r.lowMtu ? "L" : "") + (r.amRelay ? "R" : "");
+      const tag = (r.chainReady ? "C" : "") + (r.lowMtu ? "L" : "") + (r.amRelay ? "R" : "") + (r.exitNat ? "E" : "");
       const rnm = nodeName(r.origin);
       tr.appendChild(el("th", {title:r.origin + (rnm ? " (" + rnm + ")" : "") + " age=" + r.ageS + "s"}, shortIp(r.origin) + (rnm ? " " + rnm : "") + (tag ? " [" + tag + "]" : "")));
       const rowCells = [];

@@ -169,6 +169,8 @@ type statusReport struct {
 	Lighthouses  []ControlLighthouse `json:"lighthouses,omitempty"`
 	Detours      []ControlDetour     `json:"detours,omitempty"`
 	Uplinks      []statusUplink      `json:"uplinks,omitempty"`
+	ExitNat      *statusExitNat      `json:"exitNat,omitempty"`
+	ExitClient   *statusExitClient   `json:"exitClient,omitempty"`
 }
 
 // statusUplink describes one listen.uplinks socket for /status.json.
@@ -277,6 +279,12 @@ func (s *statusServer) report() statusReport {
 		}
 		if s.ctrl.f.connectionManager != nil {
 			rep.BulkGate = s.ctrl.f.connectionManager.bulkProbeGate.Load()
+		}
+		if s.ctrl.f.exitNat != nil {
+			rep.ExitNat = s.ctrl.f.exitNat.Status()
+		}
+		if s.ctrl.f.exitClient != nil {
+			rep.ExitClient = s.ctrl.f.exitClient.Status(time.Now())
 		}
 	}
 	return rep

@@ -57,6 +57,8 @@ type Control struct {
 	sshStart               func()
 	statsStart             func()
 	statusStart            func()
+	vpnPanelStart          func()
+	vpnPanelClose          func()
 	dnsStart               func()
 	hostDNSStart           func()
 	hostDNSRestore         func()
@@ -65,6 +67,7 @@ type Control struct {
 	connectionManagerStart func(context.Context)
 	linkReportStart        func(context.Context)
 	mapPushStart           func(context.Context)
+	exitClientStart        func(context.Context)
 
 	bulkMu         sync.Mutex
 	bulkRunning    bool
@@ -148,6 +151,9 @@ func (c *Control) Start() error {
 	if c.statusStart != nil {
 		go c.statusStart()
 	}
+	if c.vpnPanelStart != nil {
+		go c.vpnPanelStart()
+	}
 	if c.dnsStart != nil {
 		go c.dnsStart()
 	}
@@ -168,6 +174,9 @@ func (c *Control) Start() error {
 	}
 	if c.lighthouseStart != nil {
 		c.lighthouseStart()
+	}
+	if c.exitClientStart != nil {
+		c.exitClientStart(c.ctx)
 	}
 
 	c.f.triggerShutdown = func() { go c.Stop() }
@@ -199,6 +208,7 @@ func (c *Control) Stop() {
 
 	case StateReady:
 		// Never started
+		c.closeVpnPanel()
 		c.restoreHostDNS()
 		c.cancel()
 		c.state = StateStopped
@@ -217,7 +227,8 @@ func (c *Control) Stop() {
 	c.state = StateStopping
 	c.stateLock.Unlock()
 
-	// Restore the host's DNS before anything else comes down.
+	// Restore host VPN routes/PF/DNS before anything else comes down.
+	c.closeVpnPanel()
 	c.restoreHostDNS()
 
 	// Closing tunnels can be slow with a large hostmap, don't hold the lock for it
@@ -236,6 +247,13 @@ func (c *Control) Stop() {
 func (c *Control) restoreHostDNS() {
 	if c.hostDNSRestore != nil {
 		c.hostDNSRestore()
+	}
+}
+
+// closeVpnPanel stops the local VPN control panel and restores host routes/PF/DNS.
+func (c *Control) closeVpnPanel() {
+	if c.vpnPanelClose != nil {
+		c.vpnPanelClose()
 	}
 }
 

@@ -183,3 +183,50 @@ func (lh *LightHouse) chainListed(target, relay, next netip.Addr, now time.Time)
 	}
 	return false
 }
+
+// exitNatMapNode describes a live mesh node advertising linkFlagExitNat in the
+// local linkMap or nodeMap.
+type exitNatMapNode struct {
+	VPNAddr netip.Addr
+	Name    string
+	LowMTU  bool
+	AmRelay bool
+	AgeS    int
+}
+
+// exitNatNodes returns live rows whose Flags include linkFlagExitNat, sorted by
+// VPN address.
+func (m *linkMap) exitNatNodes(now time.Time) []exitNatMapNode {
+	if m == nil {
+		return nil
+	}
+	rows := m.snapshot(now)
+	var out []exitNatMapNode
+	for _, r := range rows {
+		if r.Flags&linkFlagExitNat == 0 {
+			continue
+		}
+		out = append(out, exitNatMapNode{
+			VPNAddr: r.Origin,
+			Name:    r.Name,
+			LowMTU:  r.Flags&linkFlagLowMTU != 0,
+			AmRelay: r.Flags&linkFlagAmRelay != 0,
+			AgeS:    int(max(now.Sub(r.Updated), 0) / time.Second),
+		})
+	}
+	return out
+}
+
+// exitNatMapNodes returns discovered live nodes advertising linkFlagExitNat from
+// this host's route map (linkMap on a lighthouse, nodeMap on a regular node).
+func (lh *LightHouse) exitNatMapNodes(now time.Time) []exitNatMapNode {
+	if lh == nil {
+		return nil
+	}
+	rm := lh.routeMap()
+	if rm == nil {
+		return nil
+	}
+	rm.expireIfDue(now)
+	return rm.exitNatNodes(now)
+}

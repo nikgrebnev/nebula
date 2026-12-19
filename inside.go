@@ -369,6 +369,15 @@ func (f *Interface) getOrHandshakeConsiderRouting(fwPacket *firewall.Packet, cac
 		return hostinfo, ready
 	}
 
+	if f.exitClient != nil {
+		if gw, handled := f.exitClient.RouteFor(destinationAddr); handled {
+			if !gw.IsValid() {
+				return nil, false
+			}
+			return f.handshakeManager.GetOrHandshake(gw, cacheCallback)
+		}
+	}
+
 	gateways := f.inside.RoutesFor(destinationAddr)
 
 	switch len(gateways) {

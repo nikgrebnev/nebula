@@ -659,6 +659,116 @@ logging:
   # until direct passes a 32KB check. Default false (observe-only). Reloadable.
   #bulk_probe_gate: false
 
+# Userspace Exit NAT (embedded gVisor netstack).
+#
+# IMPORTANT — NOT FOR 10G / HIGH-THROUGHPUT TRANSIT:
+#   exit_nat is a userspace L3/L4 NAT proxy intended for personal or selective
+#   VPN exit traffic (tens to a few hundred Mbps per core) with zero host OS
+#   setup (works in distroless containers without ip_forward, iptables, or
+#   TCPMSS rules). It is NOT intended for 10G or datacenter L3 transit — for
+#   multi-Gbps/10G forwarding, keep exit_nat disabled and use kernel ip_forward
+#   + iptables/nftables MASQUERADE.
+#
+# Prerequisites:
+#   - Sign this node's certificate with -subnets 0.0.0.0/0 (or target prefixes).
+#   - Allow exit traffic in firewall.inbound with local_cidr: 0.0.0.0/0.
+#   See docs/exit-nat.md for full details on MTU/MSS, deny_cidrs, and limits.
+#exit_nat:
+  # Startup-only; requires restart when changed. Default: false.
+  #enabled: false
+
+  # Optional MTU cap (0 = auto from per-route overlay MTU / tun.mtu).
+  # Effective MTU = min(peerRouteMTU, mtu), clamped >= 576 (IPv4) / >= 1280 (IPv6).
+  # Reloadable.
+  #mtu: 0
+
+  # Linux SO_MARK applied to outbound host TCP/UDP sockets (int or 0x hex string).
+  # Warning + no-op on non-Linux platforms. Reloadable.
+  #mark: 0
+
+  # Optional destination allowlist. Empty = own all non-local destinations.
+  # Non-empty = only matching CIDRs use exit_nat; other unsafe_routes pass to TUN.
+  # Reloadable.
+  #allow_cidrs: []
+
+  # Destination denylist. When omitted, defaults to RFC1918 / link-local / CGNAT /
+  # ULA (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10,
+  # fc00::/7, fe80::/10). Set explicitly to [] to allow RFC1918 LAN targets behind
+  # the exit node. Loopback, unspecified, multicast, and this node's own overlay
+  # networks are always unconditionally denied. Reloadable.
+  #deny_cidrs: []
+
+  # Connection/session limits and timeouts (all reloadable).
+  #max_tcp_conns: 4096
+  #max_udp_sessions: 4096
+  #tcp_dial_timeout: 10s
+  #tcp_idle_timeout: 5m
+  #udp_idle_timeout: 2m
+
+  # Proxy ICMPv4 Echo Request/Reply (ping). Reloadable.
+  #icmp_enabled: true
+
+# Client-side Active-Standby exit gateway manager and policy split routing.
+# Strict single-exit forwarding (never ECMP-balanced across multiple exits).
+# Off/neutral by default; all keys are live-reloadable.
+#exit_client:
+  # Route non-overlay traffic through the active exit gateway by default. Default: false.
+  #default_enabled: false
+
+  # Ordered list of exit gateway overlay IPs (highest priority first).
+  # Only one exit is active at any time; remaining entries act as standby.
+  #exits:
+  #  - 10.42.0.10
+  #  - 10.42.0.11
+
+  # Automatically fail over to the next healthy exit when the active exit fails health checks. Default: true.
+  #auto_failover: true
+
+  # Automatically fail back to a higher-priority exit once it recovers.
+  # Default false (sticky standby) prevents flapping.
+  #auto_failback: false
+
+  # Health monitor evaluation interval. Default: 3s.
+  #failover_interval: 3s
+
+  # Consecutive unhealthy (or recovered, for failback) ticks required before switching. Default: 3.
+  #failover_threshold: 3
+
+  # Longest-prefix CIDR rules overriding default exit behavior.
+  # Each entry requires `cidr` and either `direct: true` (bypass default exit) or `via: <exit-ip>`.
+  #split_routes:
+  #  - cidr: 192.168.0.0/16
+  #    direct: true
+  #    comment: keep local LAN direct
+  #  - cidr: 203.0.113.0/24
+  #    via: 10.42.0.11
+  #    comment: pin prefix to secondary exit
+
+# Local web control panel for managing exit_client Active-Standby routing,
+# split routing, channel telemetry, and macOS PF killswitch/DNS integration.
+# Off by default. `enabled`, `listen`, and `state_dir` require restart;
+# `dns` and `bypass_cidrs` are live-reloadable.
+#vpn_panel:
+  # Enable the local HTTP control panel. Default: false.
+  #enabled: false
+
+  # Strictly loopback-only listen address (127.0.0.1, ::1, or localhost).
+  # Non-loopback binds (0.0.0.0, ::, LAN/public IPs) are rejected at startup and -test.
+  #listen: 127.0.0.1:4288
+
+  # Directory for crash-recovery OS state (macOS PF token, saved DNS/routes).
+  #state_dir: /var/run/nebula-vpn-panel
+
+  # DNS servers applied when DNS management is enabled in the panel. Reloadable.
+  #dns:
+  #  - 1.1.1.1
+  #  - 8.8.8.8
+
+  # Subnets always routed directly via the physical gateway (bypassing exit_nat). Reloadable.
+  #bypass_cidrs:
+  #  - 192.168.0.0/24
+  #  - 172.20.0.0/16
+
 # Nebula security group configuration
 firewall:
   # Action to take when a packet is not allowed by the firewall rules.

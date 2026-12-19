@@ -130,10 +130,10 @@ type LightHouse struct {
 // NewLightHouseFromConfig will build a Lighthouse struct from the values provided in the config object
 // addrMap should be nil unless this is during a config reload
 func NewLightHouseFromConfig(ctx context.Context, l *slog.Logger, c *config.C, cs *CertState, pc udp.Conn, p *Punchy) (*LightHouse, error) {
-	return newLightHouseFromConfig(ctx, l, c, cs, pc, p, false)
+	return newLightHouseFromConfig(ctx, l, c, cs, pc, nil, p, false)
 }
 
-func newLightHouseFromConfig(ctx context.Context, l *slog.Logger, c *config.C, cs *CertState, pc udp.Conn, p *Punchy, configTest bool) (*LightHouse, error) {
+func newLightHouseFromConfig(ctx context.Context, l *slog.Logger, c *config.C, cs *CertState, pc udp.Conn, uplinkConns []udp.Conn, p *Punchy, configTest bool) (*LightHouse, error) {
 	amLighthouse := c.GetBool("lighthouse.am_lighthouse", false)
 	nebulaPort, err := lighthouseNebulaPort(c, pc, amLighthouse)
 	if err != nil {
@@ -150,7 +150,7 @@ func newLightHouseFromConfig(ctx context.Context, l *slog.Logger, c *config.C, c
 		addrMap:            make(map[netip.Addr]*RemoteList),
 		nebulaPort:         nebulaPort,
 		punchy:             p,
-		v4Only:             pc != nil && pc.IPv4Only(),
+		v4Only:             allIPv4Only(pc, uplinkConns),
 		updateTrigger:      make(chan struct{}, 1),
 		queryChan:          make(chan netip.Addr, c.GetUint32("handshakes.query_buffer", 1024)),
 		queryDropped:       metrics.GetOrRegisterCounter("lighthouse.query.dropped", nil),
@@ -218,6 +218,26 @@ func lighthouseNebulaPort(c *config.C, pc udp.Conn, amLighthouse bool) (uint32, 
 		nebulaPort = uint32(uPort.Port())
 	}
 	return nebulaPort, nil
+}
+
+// allIPv4Only reports whether every active UDP socket is IPv4-only. When
+// multiple uplinks are configured, a single dual-stack uplink means Nebula can
+// reach and advertise IPv6 remotes.
+func allIPv4Only(pc udp.Conn, uplinkConns []udp.Conn) bool {
+	if len(uplinkConns) > 0 {
+		hasConn := false
+		for _, c := range uplinkConns {
+			if c == nil {
+				continue
+			}
+			hasConn = true
+			if !c.IPv4Only() {
+				return false
+			}
+		}
+		return hasConn
+	}
+	return pc != nil && pc.IPv4Only()
 }
 
 func (lh *LightHouse) GetStaticHostList() map[netip.Addr]struct{} {

@@ -1,0 +1,777 @@
+package nebula
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gaissmai/bart"
+	"github.com/slackhq/nebula/config"
+	"github.com/slackhq/nebula/firewall"
+	"github.com/slackhq/nebula/overlay"
+	"github.com/slackhq/nebula/routing"
+	"github.com/slackhq/nebula/test"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
+)
+
+func TestExitClient_RouteFor(t *testing.T) {
+	exit1 := netip.MustParseAddr("10.42.0.10")
+	exit2 := netip.MustParseAddr("10.42.0.11")
+	exit3 := netip.MustParseAddr("10.42.0.12")
+
+	tests := []struct {
+		name        string
+		cfg         ExitClientConfig
+		dst         netip.Addr
+		wantGW      netip.Addr
+		wantHandled bool
+	}{
+		{
+			name:        "unconfigured is neutral",
+			cfg:         defaultExitClientConfig(),
+			dst:         netip.MustParseAddr("1.1.1.1"),
+			wantGW:      netip.Addr{},
+			wantHandled: false,
+		},
+		{
+			name: "default disabled honors split via only",
+			cfg: ExitClientConfig{
+				DefaultEnabled: false,
+				Exits:          []netip.Addr{exit1},
+				SplitRoutes: []ExitSplitRoute{
+					{CIDR: netip.MustParsePrefix("203.0.113.0/24"), Via: exit2},
+				},
+			},
+			dst:         netip.MustParseAddr("203.0.113.42"),
+			wantGW:      exit2,
+			wantHandled: true,
+		},
+		{
+			name: "default disabled passes through non-matching dst",
+			cfg: ExitClientConfig{
+				DefaultEnabled: false,
+				Exits:          []netip.Addr{exit1},
+				SplitRoutes: []ExitSplitRoute{
+					{CIDR: netip.MustParsePrefix("203.0.113.0/24"), Via: exit2},
+				},
+			},
+			dst:         netip.MustParseAddr("8.8.8.8"),
+			wantGW:      netip.Addr{},
+			wantHandled: false,
+		},
+		{
+			name: "default enabled routes non-matching dst to active exit",
+			cfg: ExitClientConfig{
+				DefaultEnabled: true,
+				Exits:          []netip.Addr{exit1, exit2},
+			},
+			dst:         netip.MustParseAddr("1.1.1.1"),
+			wantGW:      exit1,
+			wantHandled: true,
+		},
+		{
+			name: "split direct overrides default exit",
+			cfg: ExitClientConfig{
+				DefaultEnabled: true,
+				Exits:          []netip.Addr{exit1},
+				SplitRoutes: []ExitSplitRoute{
+					{CIDR: netip.MustParsePrefix("192.168.0.0/16"), Direct: true, Comment: "lan"},
+				},
+			},
+			dst:         netip.MustParseAddr("192.168.50.10"),
+			wantGW:      netip.Addr{},
+			wantHandled: true,
+		},
+		{
+			name: "longest prefix split precedence /8 vs /16 direct vs /24 via",
+			cfg: ExitClientConfig{
+				DefaultEnabled: true,
+				Exits:          []netip.Addr{exit1},
+				SplitRoutes: []ExitSplitRoute{
+					{CIDR: netip.MustParsePrefix("198.51.0.0/16"), Via: exit2},
+					{CIDR: netip.MustParsePrefix("198.51.100.0/24"), Direct: true},
+					{CIDR: netip.MustParsePrefix("198.51.100.128/25"), Via: exit3},
+				},
+			},
+			dst:         netip.MustParseAddr("198.51.100.200"),
+			wantGW:      exit3,
+			wantHandled: true,
+		},
+		{
+			name: "longest prefix /24 direct beats /16 via",
+			cfg: ExitClientConfig{
+				DefaultEnabled: true,
+				Exits:          []netip.Addr{exit1},
+				SplitRoutes: []ExitSplitRoute{
+					{CIDR: netip.MustParsePrefix("198.51.0.0/16"), Via: exit2},
+					{CIDR: netip.MustParsePrefix("198.51.100.0/24"), Direct: true},
+					{CIDR: netip.MustParsePrefix("198.51.100.128/25"), Via: exit3},
+				},
+			},
+			dst:         netip.MustParseAddr("198.51.100.5"),
+			wantGW:      netip.Addr{},
+			wantHandled: true,
+		},
+		{
+			name: "ipv6 split direct overrides ipv6 default exit",
+			cfg: ExitClientConfig{
+				DefaultEnabled: true,
+				Exits:          []netip.Addr{exit1},
+				SplitRoutes: []ExitSplitRoute{
+					{CIDR: netip.MustParsePrefix("2001:db8::/32"), Direct: true},
+				},
+			},
+			dst:         netip.MustParseAddr("2001:db8::1"),
+			wantGW:      netip.Addr{},
+			wantHandled: true,
+		},
+		{
+			name: "ipv4-mapped ipv6 dst unmaps cleanly",
+			cfg: ExitClientConfig{
+				DefaultEnabled: true,
+				Exits:          []netip.Addr{exit1},
+				SplitRoutes: []ExitSplitRoute{
+					{CIDR: netip.MustParsePrefix("203.0.113.0/24"), Via: exit2},
+				},
+			},
+			dst:         netip.MustParseAddr("::ffff:203.0.113.7"),
+			wantGW:      exit2,
+			wantHandled: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ec, err := newExitClient(exitClientOptions{Config: tc.cfg, Logger: test.NewLogger()})
+			require.NoError(t, err)
+			gw, handled := ec.RouteFor(tc.dst)
+			assert.Equal(t, tc.wantHandled, handled)
+			assert.Equal(t, tc.wantGW, gw)
+		})
+	}
+}
+
+func TestExitClient_FailoverAndFailback(t *testing.T) {
+	exitA := netip.MustParseAddr("10.42.0.10")
+	exitB := netip.MustParseAddr("10.42.0.11")
+	exitC := netip.MustParseAddr("10.42.0.12")
+	t0 := time.Unix(1700000000, 0)
+
+	t.Run("loss 100% hysteresis and sticky standby", func(t *testing.T) {
+		var mu sync.Mutex
+		health := map[netip.Addr]exitPeerHealth{
+			exitA: {HasTunnel: true, Reachable: true, LossPct: 100},
+			exitB: {HasTunnel: true, Reachable: true, LossPct: 0, RTTMs: 12},
+		}
+		var changes []ExitClientSnapshot
+
+		ec, err := newExitClient(exitClientOptions{
+			Config: ExitClientConfig{
+				DefaultEnabled:    true,
+				Exits:             []netip.Addr{exitA, exitB},
+				AutoFailover:      true,
+				AutoFailback:      false,
+				FailoverThreshold: 3,
+			},
+			Logger: test.NewLogger(),
+			Probe: func(ip netip.Addr, _ time.Time) exitPeerHealth {
+				mu.Lock()
+				defer mu.Unlock()
+				return health[ip]
+			},
+			OnChange: func(s ExitClientSnapshot) { changes = append(changes, s) },
+		})
+		require.NoError(t, err)
+
+		// Ticks 1 & 2 (< threshold): must NOT switch.
+		ec.evaluateFailover(t0.Add(3 * time.Second))
+		ec.evaluateFailover(t0.Add(6 * time.Second))
+		gw, ok := ec.RouteFor(netip.MustParseAddr("1.1.1.1"))
+		assert.True(t, ok)
+		assert.Equal(t, exitA, gw)
+		assert.Empty(t, changes)
+
+		// Transient recovery resets the unhealthy streak.
+		mu.Lock()
+		health[exitA] = exitPeerHealth{HasTunnel: true, Reachable: true, LossPct: 0}
+		mu.Unlock()
+		ec.evaluateFailover(t0.Add(9 * time.Second))
+
+		// Fail again: needs full 3 consecutive unhealthy ticks.
+		mu.Lock()
+		health[exitA] = exitPeerHealth{HasTunnel: true, Reachable: true, LossPct: 100}
+		mu.Unlock()
+		ec.evaluateFailover(t0.Add(12 * time.Second))
+		ec.evaluateFailover(t0.Add(15 * time.Second))
+		assert.Equal(t, exitA, ec.Snapshot(t0).ActiveExit)
+
+		// 3rd consecutive unhealthy tick switches to exitB.
+		switchTime := t0.Add(18 * time.Second)
+		ec.evaluateFailover(switchTime)
+		snap := ec.Snapshot(switchTime)
+		assert.Equal(t, exitB, snap.ActiveExit)
+		assert.Contains(t, snap.LastSwitchReason, "loss=100%")
+		assert.Equal(t, switchTime, snap.LastSwitchAt)
+		require.Len(t, changes, 1)
+
+		// Primary recovers, but AutoFailback is false (sticky standby).
+		mu.Lock()
+		health[exitA] = exitPeerHealth{HasTunnel: true, Reachable: true, LossPct: 0}
+		mu.Unlock()
+		for i := 1; i <= 5; i++ {
+			ec.evaluateFailover(switchTime.Add(time.Duration(i) * 3 * time.Second))
+		}
+		assert.Equal(t, exitB, ec.Snapshot(switchTime).ActiveExit)
+	})
+
+	t.Run("bulk cut failover and auto failback with hysteresis", func(t *testing.T) {
+		health := map[netip.Addr]exitPeerHealth{
+			exitA: {HasTunnel: true, Reachable: true, BulkState: "cut"},
+			exitB: {HasTunnel: true, Reachable: true, BulkState: "fail"},
+			exitC: {HasTunnel: false}, // cold node is healthy and eligible
+		}
+		ec, err := newExitClient(exitClientOptions{
+			Config: ExitClientConfig{
+				DefaultEnabled:    true,
+				Exits:             []netip.Addr{exitA, exitB, exitC},
+				AutoFailover:      true,
+				AutoFailback:      true,
+				FailoverThreshold: 3,
+			},
+			Logger: test.NewLogger(),
+			Probe:  func(ip netip.Addr, _ time.Time) exitPeerHealth { return health[ip] },
+		})
+		require.NoError(t, err)
+
+		// Failover skips unhealthy exitB (bulk=fail) and picks cold exitC.
+		for i := 1; i <= 3; i++ {
+			ec.evaluateFailover(t0.Add(time.Duration(i) * 3 * time.Second))
+		}
+		snap := ec.Snapshot(t0)
+		assert.Equal(t, exitC, snap.ActiveExit)
+		assert.Contains(t, snap.LastSwitchReason, "bulk=cut")
+
+		// Cold exitC stays active within the cold grace window.
+		for i := 4; i <= 6; i++ {
+			ec.evaluateFailover(t0.Add(time.Duration(i) * 3 * time.Second))
+		}
+		assert.Equal(t, exitC, ec.Snapshot(t0).ActiveExit)
+
+		// Once exitC establishes its tunnel and primary exitA recovers, failback needs 3 healthy ticks.
+		health[exitC] = exitPeerHealth{HasTunnel: true, Reachable: true, BulkState: "ok"}
+		health[exitA] = exitPeerHealth{HasTunnel: true, Reachable: true, BulkState: "ok"}
+		ec.evaluateFailover(t0.Add(21 * time.Second))
+		ec.evaluateFailover(t0.Add(24 * time.Second))
+		assert.Equal(t, exitC, ec.Snapshot(t0).ActiveExit)
+
+		failbackAt := t0.Add(27 * time.Second)
+		ec.evaluateFailover(failbackAt)
+		snap = ec.Snapshot(failbackAt)
+		assert.Equal(t, exitA, snap.ActiveExit)
+		assert.Contains(t, snap.LastSwitchReason, "failback")
+		assert.Equal(t, failbackAt, snap.LastSwitchAt)
+	})
+
+	t.Run("all exits unhealthy stays on active until candidate recovers", func(t *testing.T) {
+		health := map[netip.Addr]exitPeerHealth{
+			exitA: {HasTunnel: true, Reachable: false},
+			exitB: {HasTunnel: true, Reachable: false},
+		}
+		ec, err := newExitClient(exitClientOptions{
+			Config: ExitClientConfig{
+				DefaultEnabled:    true,
+				Exits:             []netip.Addr{exitA, exitB},
+				AutoFailover:      true,
+				FailoverThreshold: 2,
+			},
+			Logger: test.NewLogger(),
+			Probe:  func(ip netip.Addr, _ time.Time) exitPeerHealth { return health[ip] },
+		})
+		require.NoError(t, err)
+
+		ec.evaluateFailover(t0)
+		ec.evaluateFailover(t0.Add(3 * time.Second))
+		assert.Equal(t, exitA, ec.Snapshot(t0).ActiveExit)
+
+		// Once exitB recovers, active has already met threshold and fails over immediately.
+		health[exitB] = exitPeerHealth{HasTunnel: true, Reachable: true}
+		ec.evaluateFailover(t0.Add(6 * time.Second))
+		assert.Equal(t, exitB, ec.Snapshot(t0).ActiveExit)
+		assert.Contains(t, ec.Snapshot(t0).LastSwitchReason, "unreachable")
+	})
+
+	t.Run("cold standby exit fails over past offline standby to next healthy exit", func(t *testing.T) {
+		health := map[netip.Addr]exitPeerHealth{
+			exitA: {HasTunnel: true, Reachable: true, LossPct: 100},
+			exitB: {HasTunnel: false}, // offline standby never establishes a tunnel
+			exitC: {HasTunnel: true, Reachable: true, LossPct: 0, RTTMs: 18},
+		}
+		ec, err := newExitClient(exitClientOptions{
+			Config: ExitClientConfig{
+				DefaultEnabled:    true,
+				Exits:             []netip.Addr{exitA, exitB, exitC},
+				AutoFailover:      true,
+				FailoverInterval:  3 * time.Second,
+				FailoverThreshold: 3,
+			},
+			Logger: test.NewLogger(),
+			Probe:  func(ip netip.Addr, _ time.Time) exitPeerHealth { return health[ip] },
+		})
+		require.NoError(t, err)
+
+		// Failover from unhealthy exitA picks cold standby exitB first.
+		for i := 1; i <= 3; i++ {
+			ec.evaluateFailover(t0.Add(time.Duration(i) * 3 * time.Second))
+		}
+		assert.Equal(t, exitB, ec.Snapshot(t0).ActiveExit)
+
+		// Cold grace is max(15s, 3*3s) = 15s from first cold observation (t0+12s).
+		// During t0+12s..t0+24s (elapsed 0..12s < 15s), exitB remains active.
+		for s := 12; s <= 24; s += 3 {
+			ec.evaluateFailover(t0.Add(time.Duration(s) * time.Second))
+			assert.Equal(t, exitB, ec.Snapshot(t0).ActiveExit)
+		}
+
+		// At t0+27s (elapsed 15s >= coldGrace), exitB is treated as unhealthy;
+		// needs 3 consecutive unhealthy ticks (27s, 30s, 33s) to advance to healthy exitC.
+		ec.evaluateFailover(t0.Add(27 * time.Second))
+		ec.evaluateFailover(t0.Add(30 * time.Second))
+		assert.Equal(t, exitB, ec.Snapshot(t0).ActiveExit)
+
+		switchAt := t0.Add(33 * time.Second)
+		ec.evaluateFailover(switchAt)
+		snap := ec.Snapshot(switchAt)
+		assert.Equal(t, exitC, snap.ActiveExit)
+		assert.Contains(t, snap.LastSwitchReason, "no-tunnel")
+		assert.Equal(t, switchAt, snap.LastSwitchAt)
+
+		// Verify coldSince resets whenever HasTunnel becomes true:
+		// switch back to exitB manually, stay cold for 12s, briefly establish tunnel,
+		// then lose tunnel again -> full 15s grace restarts cleanly.
+		require.NoError(t, ec.SelectActiveExit(exitB))
+		ec.evaluateFailover(t0.Add(40 * time.Second))
+		ec.evaluateFailover(t0.Add(52 * time.Second)) // elapsed 12s < 15s
+		health[exitB] = exitPeerHealth{HasTunnel: true, Reachable: true}
+		ec.evaluateFailover(t0.Add(55 * time.Second)) // resets coldSince
+		health[exitB] = exitPeerHealth{HasTunnel: false}
+		ec.evaluateFailover(t0.Add(58 * time.Second)) // new coldSince = t0+58s
+		ec.evaluateFailover(t0.Add(70 * time.Second)) // elapsed 12s < 15s -> still healthy
+		assert.Equal(t, exitB, ec.Snapshot(t0).ActiveExit)
+	})
+}
+
+func TestExitClient_ConfigureSelectSnapshotAndReload(t *testing.T) {
+	selfIP := netip.MustParseAddr("10.42.0.1")
+	exitA := netip.MustParseAddr("10.42.0.10")
+	exitB := netip.MustParseAddr("10.42.0.11")
+	discC := netip.MustParseAddr("10.42.0.12")
+	now := time.Unix(1700001000, 0)
+
+	ec, err := newExitClient(exitClientOptions{
+		Config: defaultExitClientConfig(),
+		Logger: test.NewLogger(),
+		Now:    func() time.Time { return now },
+		IsSelf: func(ip netip.Addr) bool { return ip == selfIP },
+		MapNodes: func(time.Time) []exitNatMapNode {
+			return []exitNatMapNode{
+				{VPNAddr: selfIP, Name: "self-exit", AgeS: 1},
+				{VPNAddr: exitA, Name: "map-exit-a", LowMTU: true, AmRelay: true, AgeS: 4},
+				{VPNAddr: discC, Name: "exit-c", AgeS: 7},
+			}
+		},
+		Probe: func(ip netip.Addr, _ time.Time) exitPeerHealth {
+			switch ip {
+			case exitA:
+				return exitPeerHealth{HasTunnel: true, Reachable: true, Direct: true, Uplink: 1, RTTMs: 14.5, LossPct: 0, BulkState: "ok", Name: "cert-exit-a"}
+			case exitB:
+				return exitPeerHealth{HasTunnel: true, Reachable: true, Direct: false, Via: netip.MustParseAddr("10.42.0.2"), RTTMs: 28.0, LossPct: 100}
+			default:
+				return exitPeerHealth{}
+			}
+		},
+	})
+	require.NoError(t, err)
+
+	// Unconfigured Status returns nil so /status.json omits exitClient.
+	assert.Nil(t, ec.Status(now))
+
+	// Invalid Configure updates are rejected without mutating state.
+	badCIDR := []ExitSplitRoute{{CIDR: netip.MustParsePrefix("10.0.0.0/8"), Direct: true, Via: exitA}}
+	assert.Error(t, ec.Configure(ExitClientUpdate{SplitRoutes: &badCIDR}))
+	mappedCIDR := []ExitSplitRoute{{CIDR: netip.MustParsePrefix("::ffff:192.168.1.0/120"), Direct: true}}
+	assert.Error(t, ec.Configure(ExitClientUpdate{SplitRoutes: &mappedCIDR}))
+	dupCIDR := []ExitSplitRoute{
+		{CIDR: netip.MustParsePrefix("192.168.1.10/24"), Direct: true},
+		{CIDR: netip.MustParsePrefix("192.168.1.0/24"), Direct: true},
+	}
+	assert.Error(t, ec.Configure(ExitClientUpdate{SplitRoutes: &dupCIDR}))
+	selfExits := []netip.Addr{selfIP}
+	assert.Error(t, ec.Configure(ExitClientUpdate{Exits: &selfExits}))
+	assert.Error(t, ec.SelectActiveExit(netip.Addr{}))
+	assert.Error(t, ec.SelectActiveExit(selfIP))
+
+	// Valid Configure sets exits and split routes atomically.
+	enabled := true
+	exits := []netip.Addr{exitA, exitB}
+	routes := []ExitSplitRoute{{CIDR: netip.MustParsePrefix("192.168.0.0/16"), Direct: true, Comment: "lan"}}
+	require.NoError(t, ec.Configure(ExitClientUpdate{
+		DefaultEnabled: &enabled,
+		Exits:          &exits,
+		SplitRoutes:    &routes,
+	}))
+
+	// Snapshot merges configured exits + mesh-map discovered exits (excluding self).
+	snap := ec.Snapshot(now)
+	assert.True(t, snap.DefaultEnabled)
+	assert.Equal(t, exitA, snap.ActiveExit)
+	require.Len(t, snap.AvailableExits, 3)
+
+	assert.Equal(t, exitA, snap.AvailableExits[0].VPNIP)
+	assert.Equal(t, "cert-exit-a", snap.AvailableExits[0].Name)
+	assert.True(t, snap.AvailableExits[0].Active)
+	assert.True(t, snap.AvailableExits[0].Configured)
+	assert.True(t, snap.AvailableExits[0].Discovered)
+	assert.True(t, snap.AvailableExits[0].LowMTU)
+	assert.True(t, snap.AvailableExits[0].Direct)
+	assert.Equal(t, uint32(1), snap.AvailableExits[0].Uplink)
+	assert.True(t, snap.AvailableExits[0].Healthy)
+
+	assert.Equal(t, exitB, snap.AvailableExits[1].VPNIP)
+	assert.False(t, snap.AvailableExits[1].Healthy)
+	assert.Equal(t, netip.MustParseAddr("10.42.0.2"), snap.AvailableExits[1].Via)
+
+	assert.Equal(t, discC, snap.AvailableExits[2].VPNIP)
+	assert.Equal(t, "exit-c", snap.AvailableExits[2].Name)
+	assert.False(t, snap.AvailableExits[2].Configured)
+	assert.True(t, snap.AvailableExits[2].Discovered)
+	assert.True(t, snap.AvailableExits[2].Healthy)
+
+	// SelectActiveExit can switch directly to a discovered mesh exit.
+	require.NoError(t, ec.SelectActiveExit(discC))
+	snap = ec.Snapshot(now)
+	assert.Equal(t, discC, snap.ActiveExit)
+	assert.Equal(t, "manual", snap.LastSwitchReason)
+	assert.Equal(t, now, snap.LastSwitchAt)
+	assert.Contains(t, snap.Exits, discC)
+
+	// Status JSON integration via statusServer.
+	st := ec.Status(now)
+	require.NotNil(t, st)
+	assert.Equal(t, discC.String(), st.ActiveExit)
+
+	// YAML config parsing and live reload.
+	c := config.NewC(test.NewLogger())
+	require.NoError(t, c.LoadString(`
+exit_client:
+  default_enabled: true
+  exits:
+    - 10.42.0.10
+    - 10.42.0.11
+  auto_failover: true
+  auto_failback: true
+  failover_interval: 5s
+  failover_threshold: 4
+  split_routes:
+    - cidr: 192.168.0.0/16
+      direct: true
+      comment: local
+    - cidr: 203.0.113.0/24
+      via: 10.42.0.11
+`))
+	cfg, err := parseExitClientConfig(c)
+	require.NoError(t, err)
+	assert.True(t, cfg.DefaultEnabled)
+	assert.True(t, cfg.AutoFailback)
+	assert.Equal(t, 5*time.Second, cfg.FailoverInterval)
+	assert.Equal(t, 4, cfg.FailoverThreshold)
+	assert.Len(t, cfg.SplitRoutes, 2)
+
+	c.RegisterReloadCallback(ec.ReloadConfig)
+	res := c.ReloadConfigString(`
+exit_client:
+  default_enabled: false
+  exits:
+    - 10.42.0.10
+  split_routes:
+    - cidr: 198.51.100.0/24
+      via: 10.42.0.10
+`)
+	require.NoError(t, res.Err)
+	assert.False(t, res.Failed)
+	assert.False(t, ec.Snapshot(now).DefaultEnabled)
+	gw, handled := ec.RouteFor(netip.MustParseAddr("198.51.100.5"))
+	assert.True(t, handled)
+	assert.Equal(t, exitA, gw)
+
+	// Invalid reload fails cleanly and preserves existing active rules.
+	badRes := c.ReloadConfigString(`
+exit_client:
+  default_enabled: true
+  split_routes:
+    - cidr: not-a-cidr
+      direct: true
+`)
+	require.NoError(t, badRes.Err)
+	assert.True(t, badRes.Failed)
+	gw, handled = ec.RouteFor(netip.MustParseAddr("198.51.100.5"))
+	assert.True(t, handled)
+	assert.Equal(t, exitA, gw)
+}
+
+func TestExitClient_ProbeInterfacePeerHealth(t *testing.T) {
+	now := time.Unix(1700002000, 0)
+	l := test.NewLogger()
+	hm := newHostMap(l)
+	ifce := &Interface{hostMap: hm}
+
+	coldIP := netip.MustParseAddr("10.42.0.10")
+	h := probeInterfacePeerHealth(ifce, coldIP, now)
+	assert.False(t, h.HasTunnel)
+	assert.True(t, h.isHealthy())
+
+	// Direct healthy peer with uplink 2, RTT 12ms, bulk ok.
+	directIP := netip.MustParseAddr("10.42.0.11")
+	directHI := &HostInfo{
+		vpnAddrs: []netip.Addr{directIP},
+		bulkStats: map[pathKey]bulkResult{
+			{uplink: 2}: {State: "ok", At: now.Add(-10 * time.Second)},
+		},
+	}
+	directHI.remote.Store(&remoteVia{addr: netip.MustParseAddrPort("1.2.3.4:4242"), uplink: 2})
+	directHI.notePathRound(&pathProbeState{
+		started: now.Add(-time.Second),
+		legs:    []probeLeg{{uplink: 2, rtt: 12 * time.Millisecond, got: true}},
+	})
+	hm.Hosts[directIP] = directHI
+
+	h = probeInterfacePeerHealth(ifce, directIP, now)
+	assert.True(t, h.HasTunnel)
+	assert.True(t, h.Reachable)
+	assert.True(t, h.Direct)
+	assert.Equal(t, uint32(2), h.Uplink)
+	assert.Equal(t, 12.0, h.RTTMs)
+	assert.Equal(t, "ok", h.BulkState)
+	assert.True(t, h.isHealthy())
+
+	// Mark pendingDeletion -> unhealthy.
+	directHI.setPendingDeletion(true)
+	h = probeInterfacePeerHealth(ifce, directIP, now)
+	assert.False(t, h.Reachable)
+	assert.False(t, h.isHealthy())
+	directHI.setPendingDeletion(false)
+
+	// Mark bulk cut -> unhealthy.
+	directHI.probeMu.Lock()
+	directHI.bulkStats[pathKey{uplink: 2}] = bulkResult{State: "cut", At: now}
+	directHI.probeMu.Unlock()
+	h = probeInterfacePeerHealth(ifce, directIP, now)
+	assert.Equal(t, "cut", h.BulkState)
+	assert.False(t, h.isHealthy())
+
+	// Peer with no direct remote and no resolved relay -> unreachable / unhealthy.
+	strandedIP := netip.MustParseAddr("10.42.0.12")
+	hm.Hosts[strandedIP] = &HostInfo{vpnAddrs: []netip.Addr{strandedIP}}
+	h = probeInterfacePeerHealth(ifce, strandedIP, now)
+	assert.True(t, h.HasTunnel)
+	assert.False(t, h.Reachable)
+	assert.False(t, h.isHealthy())
+
+	// Peer reachable via an established relay -> healthy.
+	relayIP := netip.MustParseAddr("10.42.0.2")
+	relayedIP := netip.MustParseAddr("10.42.0.13")
+	relayHI := &HostInfo{vpnAddrs: []netip.Addr{relayIP}}
+	relayHI.relayState.InsertRelay(relayedIP, 100, &Relay{
+		Type: TerminalType, State: Established, LocalIndex: 100, PeerAddr: relayedIP,
+	})
+	relayedHI := &HostInfo{vpnAddrs: []netip.Addr{relayedIP}}
+	relayedHI.relayState.InsertRelayTo(relayIP)
+	hm.Hosts[relayIP] = relayHI
+	hm.Hosts[relayedIP] = relayedHI
+
+	h = probeInterfacePeerHealth(ifce, relayedIP, now)
+	assert.True(t, h.HasTunnel)
+	assert.True(t, h.Reachable)
+	assert.False(t, h.Direct)
+	assert.Equal(t, relayIP, h.Via)
+	assert.True(t, h.isHealthy())
+}
+
+type stubRouteDevice struct {
+	overlay.Device
+	routes map[netip.Addr]routing.Gateways
+}
+
+func (d *stubRouteDevice) RoutesFor(ip netip.Addr) routing.Gateways {
+	return d.routes[ip]
+}
+
+func TestExitClient_InsideRoutingHook(t *testing.T) {
+	l := test.NewLogger()
+	hm := newHostMap(l)
+	hs := NewHandshakeManager(l, hm, &LightHouse{amLighthouse: true}, nil, defaultHandshakeConfig)
+
+	meshPeer := netip.MustParseAddr("10.42.0.5")
+	exitActive := netip.MustParseAddr("10.42.0.10")
+	exitSplit := netip.MustParseAddr("10.42.0.11")
+	unsafeGW := netip.MustParseAddr("10.42.0.20")
+
+	meshHI := &HostInfo{vpnAddrs: []netip.Addr{meshPeer}}
+	activeHI := &HostInfo{vpnAddrs: []netip.Addr{exitActive}}
+	splitHI := &HostInfo{vpnAddrs: []netip.Addr{exitSplit}}
+	unsafeHI := &HostInfo{vpnAddrs: []netip.Addr{unsafeGW}}
+	hm.Hosts[meshPeer] = meshHI
+	hm.Hosts[exitActive] = activeHI
+	hm.Hosts[exitSplit] = splitHI
+	hm.Hosts[unsafeGW] = unsafeHI
+
+	vpnTable := new(bart.Lite)
+	vpnTable.Insert(netip.MustParsePrefix("10.42.0.0/16"))
+
+	ec, err := newExitClient(exitClientOptions{
+		Config: ExitClientConfig{
+			DefaultEnabled: true,
+			Exits:          []netip.Addr{exitActive, exitSplit},
+			SplitRoutes: []ExitSplitRoute{
+				{CIDR: netip.MustParsePrefix("192.168.0.0/16"), Direct: true},
+				{CIDR: netip.MustParsePrefix("203.0.113.0/24"), Via: exitSplit},
+			},
+		},
+		Logger: l,
+	})
+	require.NoError(t, err)
+
+	tun := &stubRouteDevice{
+		routes: map[netip.Addr]routing.Gateways{
+			netip.MustParseAddr("192.168.1.5"): {routing.NewGateway(unsafeGW, 1)},
+			netip.MustParseAddr("1.1.1.1"):     {routing.NewGateway(unsafeGW, 1)},
+		},
+	}
+	ifce := &Interface{
+		l:                  l,
+		hostMap:            hm,
+		handshakeManager:   hs,
+		inside:             tun,
+		myVpnNetworksTable: vpnTable,
+		exitClient:         ec,
+	}
+
+	// 1. Mesh peer stays on mesh, never sent to exit.
+	got, ready := ifce.getOrHandshakeConsiderRouting(&firewall.Packet{RemoteAddr: meshPeer}, nil)
+	assert.True(t, ready)
+	assert.Same(t, meshHI, got)
+
+	// 2. Direct split rule returns nil and does NOT fall into default exit or unsafe_routes.
+	got, ready = ifce.getOrHandshakeConsiderRouting(&firewall.Packet{RemoteAddr: netip.MustParseAddr("192.168.1.5")}, nil)
+	assert.Nil(t, got)
+	assert.False(t, ready)
+
+	// 3. Split Via routes directly to split exit.
+	got, ready = ifce.getOrHandshakeConsiderRouting(&firewall.Packet{RemoteAddr: netip.MustParseAddr("203.0.113.9")}, nil)
+	assert.True(t, ready)
+	assert.Same(t, splitHI, got)
+
+	// 4. Default exit routes directly to single active exit (overrides unsafe_routes).
+	got, ready = ifce.getOrHandshakeConsiderRouting(&firewall.Packet{RemoteAddr: netip.MustParseAddr("1.1.1.1")}, nil)
+	assert.True(t, ready)
+	assert.Same(t, activeHI, got)
+
+	// 5. Disabling default exit lets non-split destinations fall through to unsafe_routes.
+	disabled := false
+	require.NoError(t, ec.Configure(ExitClientUpdate{DefaultEnabled: &disabled}))
+	got, ready = ifce.getOrHandshakeConsiderRouting(&firewall.Packet{RemoteAddr: netip.MustParseAddr("1.1.1.1")}, nil)
+	assert.True(t, ready)
+	assert.Same(t, unsafeHI, got)
+}
+
+func TestExitClient_StartCloseNoLeak(t *testing.T) {
+	ignore := goleak.IgnoreCurrent()
+	defer goleak.VerifyNone(t, ignore)
+
+	exitA := netip.MustParseAddr("10.42.0.10")
+	exitB := netip.MustParseAddr("10.42.0.11")
+	var probes atomic.Int32
+	probed := make(chan struct{}, 1)
+
+	ec, err := newExitClient(exitClientOptions{
+		Config: ExitClientConfig{
+			DefaultEnabled:    false,
+			Exits:             []netip.Addr{exitA, exitB},
+			AutoFailover:      true,
+			FailoverInterval:  5 * time.Millisecond,
+			FailoverThreshold: 3,
+		},
+		Logger: test.NewLogger(),
+		Probe: func(netip.Addr, time.Time) exitPeerHealth {
+			if probes.Add(1) == 1 {
+				select {
+				case probed <- struct{}{}:
+				default:
+				}
+			}
+			return exitPeerHealth{HasTunnel: true, Reachable: true}
+		},
+	})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ec.Start(ctx)
+	ec.Start(ctx) // idempotent
+
+	// Enabling default_enabled wakes the idle monitor loop cleanly.
+	enabled := true
+	require.NoError(t, ec.Configure(ExitClientUpdate{DefaultEnabled: &enabled}))
+
+	select {
+	case <-probed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("monitor loop did not wake and probe")
+	}
+
+	require.NoError(t, ec.Close())
+	require.NoError(t, ec.Close()) // idempotent
+}
+
+func TestExitClient_StatusJSONExposure(t *testing.T) {
+	l := test.NewLogger()
+	c := config.NewC(l)
+	hm := newHostMap(l)
+	hm.preferredRanges.Store(new([]netip.Prefix))
+	ec, err := newExitClient(exitClientOptions{Config: defaultExitClientConfig(), Logger: l})
+	require.NoError(t, err)
+
+	s := &statusServer{
+		l:    l,
+		c:    c,
+		ctrl: &Control{f: &Interface{hostMap: hm, exitClient: ec}},
+	}
+	mux := newStatusMux(s)
+
+	// When unconfigured, exitClient is omitted from /status.json.
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/status.json", nil))
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.NotContains(t, w.Body.String(), `"exitClient"`)
+
+	// When configured, exitClient is included.
+	enabled := true
+	exits := []netip.Addr{netip.MustParseAddr("10.42.0.10")}
+	require.NoError(t, ec.Configure(ExitClientUpdate{DefaultEnabled: &enabled, Exits: &exits}))
+
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/status.json", nil))
+	require.Equal(t, http.StatusOK, w.Code)
+	var rep statusReport
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &rep))
+	require.NotNil(t, rep.ExitClient)
+	assert.True(t, rep.ExitClient.DefaultEnabled)
+	assert.Equal(t, "10.42.0.10", rep.ExitClient.ActiveExit)
+}

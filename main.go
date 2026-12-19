@@ -213,7 +213,7 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 	if err != nil {
 		return nil, util.ContextualizeIfNeeded("Failed to initialize connection manager", err)
 	}
-	lightHouse, err := newLightHouseFromConfig(ctx, l, c, pki.getCertState(), udpConns[0], punchy, configTest)
+	lightHouse, err := newLightHouseFromConfig(ctx, l, c, pki.getCertState(), udpConns[0], uplinkConnList(uplinks), punchy, configTest)
 	if err != nil {
 		return nil, util.ContextualizeIfNeeded("Failed to initialize lighthouse handler", err)
 	}
@@ -319,6 +319,35 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		l:                     l,
 	}
 
+	exitNatEnabled, err := parseExitNatBool(c, "exit_nat.enabled", false)
+	if err != nil {
+		return nil, util.ContextualizeIfNeeded("Failed to configure exit_nat", err)
+	}
+	var exitNatPol *exitNatPolicy
+	if exitNatEnabled {
+		exitNatPol, err = parseExitNatPolicy(c)
+		if err != nil {
+			return nil, util.ContextualizeIfNeeded("Failed to configure exit_nat", err)
+		}
+	}
+
+	exitClientCfg, err := parseExitClientConfig(c)
+	if err != nil {
+		return nil, util.ContextualizeIfNeeded("Failed to configure exit_client", err)
+	}
+
+	vpnPanelCfg, err := parseVpnPanelConfig(c)
+	if err != nil {
+		return nil, util.ContextualizeIfNeeded("Failed to configure vpn_panel", err)
+	}
+	var vpnOS vpnOSDriver
+	if !configTest && vpnPanelCfg.Enabled {
+		vpnOS = newVpnOSDriver(l, vpnPanelCfg.StateDir)
+		if err := vpnOS.Recover(); err != nil {
+			l.Warn("Failed to recover leftover vpn_panel OS state", "error", err)
+		}
+	}
+
 	var ifce *Interface
 	var emitStats func()
 	if !configTest {
@@ -330,6 +359,28 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		ifce.writers = udpConns
 		lightHouse.ifce = ifce
 
+		if exitNatPol != nil {
+			ifce.exitNat, err = newExitNatForInterface(ctx, l, c, ifce, exitNatPol)
+			if err != nil {
+				return nil, util.ContextualizeIfNeeded("Failed to start exit_nat", err)
+			}
+			defer func() {
+				if reterr != nil && ifce.exitNat != nil {
+					_ = ifce.exitNat.Close()
+				}
+			}()
+		}
+
+		ifce.exitClient, err = newExitClientForInterface(l, c, ifce, exitClientCfg)
+		if err != nil {
+			return nil, util.ContextualizeIfNeeded("Failed to initialize exit_client", err)
+		}
+		defer func() {
+			if reterr != nil && ifce.exitClient != nil {
+				_ = ifce.exitClient.Close()
+			}
+		}()
+
 		ifce.RegisterConfigChangeCallbacks(c)
 		// These are only read at startup
 		c.RegisterReloadCallback(func(c *config.C, r *config.Reload) {
@@ -339,7 +390,8 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 				"handshakes.try_interval", "handshakes.retries", "handshakes.trigger_buffer", "handshakes.cached_packets",
 				// TODO: consider making responder caps reloadable (with proper shrink/drain handling).
 				"handshakes.max_pending_responders", "handshakes.max_responders_per_peer",
-				"tun.drop_local_broadcast", "tun.drop_multicast",
+				"tun.drop_local_broadcast", "tun.drop_multicast", "exit_nat.enabled",
+				"vpn_panel.enabled", "vpn_panel.listen", "vpn_panel.state_dir",
 			)
 			r.RestartRequiredIfChanged(osStartupOnlyKeys...)
 		})
@@ -383,6 +435,7 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		ifce.myVpnAddrs[0], ifce.relayManager.GetAmRelay, connManager.probeInterval)
 	linkReporter.chainReady = ifce.relayManager.chainReady
 	linkReporter.lowMTU = ifce.relayManager.GetLowMTU
+	linkReporter.exitNat = func() bool { return ifce.exitNat != nil }
 	linkReporter.bulkGate = connManager.bulkProbeGate.Load
 	linkReporter.selfName = func() string {
 		if cs := ifce.pki.getCertState(); cs != nil {
@@ -411,6 +464,7 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		connectionManagerStart: connManager.Start,
 		linkReportStart:        linkReporter.Start,
 		mapPushStart:           lightHouse.StartMapPushWorker,
+		exitClientStart:        ifce.exitClient.Start,
 		hostDNSStart:           hd.Start,
 		hostDNSRestore:         hd.Restore,
 	}
@@ -420,6 +474,20 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		return nil, util.ContextualizeIfNeeded("Failed to start status listener", err)
 	}
 	ctrl.statusStart = status.Start
+
+	if vpnPanelCfg.Enabled {
+		panel, err := newVpnPanelFromConfig(ctx, l, c, ctrl, vpnPanelCfg, vpnOS)
+		if err != nil {
+			return nil, util.ContextualizeIfNeeded("Failed to start vpn_panel", err)
+		}
+		ifce.vpnPanel = panel
+		ctrl.vpnPanelStart = panel.Start
+		ctrl.vpnPanelClose = func() {
+			if err := panel.Close(); err != nil {
+				l.Error("Failed to close vpn_panel", "error", err)
+			}
+		}
+	}
 
 	return ctrl, nil
 }
@@ -524,6 +592,9 @@ func redactSettings(settings map[string]any) map[string]any {
 // uplinkConnList returns the sockets of uplinks in config order for senders
 // that fan out across every uplink (handshake stage 0 and punchy).
 func uplinkConnList(uplinks []UplinkConn) []udp.Conn {
+	if len(uplinks) == 0 {
+		return nil
+	}
 	conns := make([]udp.Conn, len(uplinks))
 	for i, u := range uplinks {
 		conns[i] = u.Conn

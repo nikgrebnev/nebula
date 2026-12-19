@@ -180,6 +180,24 @@ func (i *HostInfo) pathCleanForReturn(k pathKey) bool {
 	return s.outcomes&mask == 0
 }
 
+// allDirectLegsDead reports whether at least one direct leg has been measured
+// for this peer and every measured direct leg missed its latest probe round.
+func (i *HostInfo) allDirectLegsDead() bool {
+	i.probeMu.Lock()
+	defer i.probeMu.Unlock()
+	seen := false
+	for k, s := range i.pathStats {
+		if k.relay.IsValid() || s.rounds == 0 {
+			continue
+		}
+		seen = true
+		if s.outcomes&1 == 0 {
+			return false
+		}
+	}
+	return seen
+}
+
 // pathSnapshot is a lock-free copy of one path's measurements for export.
 type pathSnapshot struct {
 	key         pathKey

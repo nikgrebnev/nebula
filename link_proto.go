@@ -18,6 +18,9 @@ const (
 	// linkFlagLowMTU marks a relay whose underlay MTU cannot carry full-MTU
 	// relayed frames without fragmentation, allowing automatic detours to skip it.
 	linkFlagLowMTU uint32 = 1 << 2
+	// linkFlagExitNat marks a node running userspace exit NAT (exit_nat.enabled)
+	// so peers can discover available exit gateways via the mesh map.
+	linkFlagExitNat uint32 = 1 << 3
 )
 
 // chunkBySize splits items into non-empty runs of at most maxItems whose

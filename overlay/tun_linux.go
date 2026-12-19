@@ -31,6 +31,7 @@ type tun struct {
 	vpnNetworks  []netip.Prefix
 	MaxMTU       int
 	DefaultMTU   int
+	mtuTable     mtuTable
 	TXQueueLen   int
 	deviceIndex  int
 	ioctlFd      uintptr
@@ -300,6 +301,7 @@ func (t *tun) reload(c *config.C, initial bool, r *config.Reload) error {
 	// Teach nebula how to handle the routes before establishing them in the system table
 	oldRoutes := t.Routes.Swap(&routes)
 	t.routeTree.Store(routeTree)
+	t.mtuTable.update(newDefaultMTU, routes)
 	t.routesFromSystemLock.Unlock()
 
 	if !initial {
@@ -383,6 +385,14 @@ func (t *tun) addQueue() error {
 func (t *tun) RoutesFor(ip netip.Addr) routing.Gateways {
 	r, _ := t.routeTree.Load().Lookup(ip)
 	return r
+}
+
+// MTUFor returns the longest-prefix route MTU for ip if > 0, or the default MTU.
+func (t *tun) MTUFor(ip netip.Addr) int {
+	if mtu, ok := t.mtuTable.lookup(ip); ok {
+		return mtu
+	}
+	return t.DefaultMTU
 }
 
 func (t *tun) deviceBytes() (o [16]byte) {

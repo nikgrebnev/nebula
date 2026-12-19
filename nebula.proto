@@ -45,7 +45,7 @@ message NebulaMetaDetails {
   // from. Only HostWhoamiReply carries it.
   V4AddrPort ObservedV4 = 12;
   V6AddrPort ObservedV6 = 13;
-  // Origin capability flags: bit 0 = am_relay, bit 1 = chain_ready, bit 2 = low_mtu.
+  // Origin capability flags: bit 0 = am_relay, bit 1 = chain_ready, bit 2 = low_mtu, bit 3 = exit_nat.
   uint32 Flags = 14;
   // Roster lists known lighthouses and their underlay endpoints, sent by a
   // lighthouse in HostUpdateNotificationAck.

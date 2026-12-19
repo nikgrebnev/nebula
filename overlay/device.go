@@ -26,3 +26,10 @@ type Device interface {
 	// cleanup via Close. Called once, during interface activation.
 	Queues(n int) ([]tio.Queue, error)
 }
+
+// MTUProvider reports the effective overlay MTU for a destination VPN IP.
+// Devices that support per-route MTU overrides implement it so callers can
+// enforce destination-specific MTU limits without racing against reloads.
+type MTUProvider interface {
+	MTUFor(ip netip.Addr) int
+}

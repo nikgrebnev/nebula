@@ -27,6 +27,7 @@ const (
 	tryRehandshake trafficDecision = 5
 	sendTestPacket trafficDecision = 6
 	checkIdleRelay trafficDecision = 7
+	judgeProbe     trafficDecision = 8 // early wakeup during pendingDeletion to judge an emergency path probe
 )
 
 type connectionManager struct {
@@ -340,19 +341,69 @@ func (cm *connectionManager) doTrafficCheck(localIndex uint32, p, nb, out []byte
 		cm.maybeRetryDirectForRelayOnly(hostinfo, nb, out, now)
 	}
 
-	// Only probe active primary tunnels (tryRehandshake, sendTestPacket);
+	// Only probe active primary tunnels (tryRehandshake, sendTestPacket, judgeProbe);
 	// doNothing with a non-nil hostinfo is a dying secondary tunnel marked
 	// pendingDeletion, which must not be kept alive by probe replies.
 	switch decision {
-	case sendTestPacket, tryRehandshake:
+	case sendTestPacket:
 		if hostinfo != nil {
-			cm.maybePathProbe(hostinfo, nb, out, now, decision == sendTestPacket)
+			before, prevUp := judgedPathKey(hostinfo), hostinfoUplink(hostinfo)
+			probeOpen := cm.maybePathProbe(hostinfo, nb, out, now, true)
+			cm.notifyRelayPathSwitch(hostinfo, before, prevUp)
 			cm.maybeRetryDirectForRelayOnly(hostinfo, nb, out, now)
 			cm.maybeBulkProbe(hostinfo, now)
+			cm.schedulePendingDeletionCheck(hostinfo, now, probeOpen)
+		}
+	case tryRehandshake:
+		if hostinfo != nil {
+			cm.maybePathProbe(hostinfo, nb, out, now, false)
+			cm.maybeRetryDirectForRelayOnly(hostinfo, nb, out, now)
+			cm.maybeBulkProbe(hostinfo, now)
+		}
+	case judgeProbe:
+		if hostinfo != nil {
+			before, prevUp := judgedPathKey(hostinfo), hostinfoUplink(hostinfo)
+			cm.maybePathProbe(hostinfo, nb, out, now, true)
+			cm.notifyRelayPathSwitch(hostinfo, before, prevUp)
 		}
 	}
 
 	cm.resetRelayTrafficCheck(hostinfo)
+}
+
+func hostinfoUplink(h *HostInfo) uint8 {
+	_, up := h.GetRemoteVia()
+	return up
+}
+
+func (cm *connectionManager) scheduleTrafficCheck(localIndex uint32, d time.Duration) {
+	if cm.trafficTimer != nil {
+		cm.trafficTimer.Add(localIndex, d)
+	}
+}
+
+func (cm *connectionManager) schedulePendingDeletionCheck(hostinfo *HostInfo, now time.Time, probeOpen bool) {
+	if probeOpen && emergencyProbeWakeup < cm.pendingDeletionInterval {
+		hostinfo.deleteAfter = now.Add(cm.pendingDeletionInterval)
+		cm.scheduleTrafficCheck(hostinfo.localIndexId, emergencyProbeWakeup)
+		return
+	}
+	hostinfo.deleteAfter = time.Time{}
+	cm.scheduleTrafficCheck(hostinfo.localIndexId, cm.pendingDeletionInterval)
+}
+
+// notifyRelayPathSwitch sends an empty TestRequest when a silent tunnel fails
+// over onto or off a relay without changing its direct uplink (direct uplink
+// moves already call notifyUplinkMove inside applyPathChoice), soliciting a
+// 1-RTT reply to clear pendingDeletion before deleteAfter expires.
+func (cm *connectionManager) notifyRelayPathSwitch(hostinfo *HostInfo, before pathKey, prevUp uint8) {
+	after := judgedPathKey(hostinfo)
+	if after == before {
+		return
+	}
+	if after.relay.IsValid() || after.uplink == prevUp {
+		cm.notifyUplinkMove(hostinfo)
+	}
 }
 
 func (cm *connectionManager) resetRelayTrafficCheck(hostinfo *HostInfo) {
@@ -531,6 +582,7 @@ func (cm *connectionManager) makeTrafficDecision(localIndex uint32, now time.Tim
 			)
 		}
 		hostinfo.setPendingDeletion(false)
+		hostinfo.deleteAfter = time.Time{}
 
 		if mainHostInfo {
 			decision = tryRehandshake
@@ -543,7 +595,7 @@ func (cm *connectionManager) makeTrafficDecision(localIndex uint32, now time.Tim
 			}
 		}
 
-		cm.trafficTimer.Add(hostinfo.localIndexId, cm.checkInterval)
+		cm.scheduleTrafficCheck(hostinfo.localIndexId, cm.checkInterval)
 
 		if !outTraffic {
 			// Send a punch packet to keep the NAT state alive
@@ -554,6 +606,16 @@ func (cm *connectionManager) makeTrafficDecision(localIndex uint32, now time.Tim
 	}
 
 	if hostinfo.isPendingDeletion() {
+		if !hostinfo.deleteAfter.IsZero() && now.Before(hostinfo.deleteAfter) {
+			// Early emergency-probe wakeup: judge the probe without deleting
+			// the tunnel before the full pendingDeletionInterval has elapsed.
+			cm.scheduleTrafficCheck(hostinfo.localIndexId, hostinfo.deleteAfter.Sub(now))
+			if mainHostInfo {
+				return judgeProbe, hostinfo, nil
+			}
+			return doNothing, nil, nil
+		}
+		hostinfo.deleteAfter = time.Time{}
 		// We have already sent a test packet and nothing was returned, this hostinfo is dead
 		hostinfo.logger(cm.l).Info("Tunnel status",
 			"tunnelCheck", m{"state": "dead", "method": "active"},
@@ -584,11 +646,12 @@ func (cm *connectionManager) makeTrafficDecision(localIndex uint32, now time.Tim
 
 			// If we aren't sending or receiving traffic then its an unused tunnel and we don't to test the tunnel.
 			// Just maintain NAT state if configured to do so, and still let relay-only
-			// tunnels attempt direct-path recovery with backoff.
+			// or relay-pinned tunnels with dead direct legs attempt direct recovery with backoff.
 			cm.punchy.SendPunch(hostinfo)
-			cm.trafficTimer.Add(hostinfo.localIndexId, cm.checkInterval)
+			cm.scheduleTrafficCheck(hostinfo.localIndexId, cm.checkInterval)
 			if cm.relayDirectRetryInterval.Load() > 0 && cm.pathRecheckInterval.Load() == 0 &&
-				!hostinfo.GetRemote().IsValid() && len(hostinfo.relayState.CopyRelayIps()) > 0 {
+				(!hostinfo.GetRemote().IsValid() || (hostinfo.PinnedRelay().IsValid() && hostinfo.allDirectLegsDead())) &&
+				len(hostinfo.relayState.CopyRelayIps()) > 0 {
 				return checkIdleRelay, hostinfo, nil
 			}
 			return doNothing, nil, nil
@@ -616,7 +679,10 @@ func (cm *connectionManager) makeTrafficDecision(localIndex uint32, now time.Tim
 	}
 
 	hostinfo.setPendingDeletion(true)
-	cm.trafficTimer.Add(hostinfo.localIndexId, cm.pendingDeletionInterval)
+	if decision != sendTestPacket {
+		hostinfo.deleteAfter = time.Time{}
+		cm.scheduleTrafficCheck(hostinfo.localIndexId, cm.pendingDeletionInterval)
+	}
 	return decision, hostinfo, nil
 }
 
@@ -708,15 +774,16 @@ func (cm *connectionManager) isInvalidCertificate(now time.Time, hostinfo *HostI
 
 // maybePathProbe judges a finished probe round, or opens a new round when due
 // (or immediately for emergency failover when an active tunnel goes silent and
-// an alternate path is available).
-func (cm *connectionManager) maybePathProbe(hostinfo *HostInfo, nb, out []byte, now time.Time, silent bool) {
+// an alternate path is available). Reports whether a multi-path probe round is
+// currently open and awaiting replies.
+func (cm *connectionManager) maybePathProbe(hostinfo *HostInfo, nb, out []byte, now time.Time, silent bool) bool {
 	interval := time.Duration(cm.pathProbeInterval.Load())
 	if interval <= 0 || hostinfo.ConnectionState == nil {
-		return
+		return false
 	}
 
 	if cm.judgeInFlightProbe(hostinfo, now, silent) {
-		return
+		return false
 	}
 
 	cm.mapEarlyWarning(hostinfo, now)
@@ -726,11 +793,11 @@ func (cm *connectionManager) maybePathProbe(hostinfo *HostInfo, nb, out []byte, 
 		relays = cm.probeCandidates(hostinfo, now)
 	} else {
 		if !silent || !hostinfo.emergencyProbeCanStart(now, emergencyProbeCooldown) {
-			return
+			return hostinfo.hasInFlightProbe()
 		}
 		relays = cm.probeCandidates(hostinfo, now)
 		if !hasAlternatePath(hostinfo, len(cm.intf.uplinks), relays) || !hostinfo.emergencyProbeDue(now, emergencyProbeCooldown) {
-			return
+			return hostinfo.hasInFlightProbe()
 		}
 	}
 
@@ -744,7 +811,7 @@ func (cm *connectionManager) maybePathProbe(hostinfo *HostInfo, nb, out []byte, 
 			"haveDirectRemote", hostinfo.GetRemote().IsValid(),
 			"relays", relays,
 		)
-		return
+		return false
 	}
 	cm.l.Debug("Path probe sent",
 		"vpnAddrs", hostinfo.vpnAddrs,
@@ -752,6 +819,7 @@ func (cm *connectionManager) maybePathProbe(hostinfo *HostInfo, nb, out []byte, 
 		"legs", len(legs),
 	)
 	cm.sendPathProbeLegs(hostinfo, round, legs, nb, out)
+	return len(legs) > 1
 }
 
 // sendPathProbeLegs transmits one TestRequest per leg of a probe round.
@@ -777,7 +845,13 @@ func (cm *connectionManager) judgeInFlightProbe(hostinfo *HostInfo, now time.Tim
 	if p == nil {
 		return false
 	}
+	before := judgedPathKey(hostinfo)
 	cm.judgePathProbe(hostinfo, p)
+	if silent && judgedPathKey(hostinfo) == before {
+		// Stale pre-drop round kept the currently-silent active path; let
+		// maybePathProbe open a fresh emergency probe (subject to cooldown).
+		return false
+	}
 	return true
 }
 
@@ -1012,6 +1086,14 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 			current.rtt = typ
 		}
 	}
+	if !haveCurrent && best.relay.IsValid() {
+		// On failover from a dead active path, prefer a healthy direct uplink
+		// over a marginally faster relay within path_probe_margin (spread% on
+		// low-RTT links can be sub-millisecond and would otherwise pin a relay).
+		if direct, ok := bestDirectWithinMargin(live, best.rtt+margin); ok {
+			best = direct
+		}
+	}
 	curBulkBlocked := cm.bulkProbeGate.Load() && hostinfo.bulkBlocked(cur, now) && best.key() != cur
 	chainToSingle := haveCurrent && current.isChain() && !best.isChain()
 
@@ -1128,6 +1210,10 @@ func (cm *connectionManager) applyPathChoice(hostinfo *HostInfo, best probeLeg, 
 	from, moved := hostinfo.moveToUplink(best.uplink)
 	hostinfo.pinRelay(netip.Addr{})
 	if pinned.IsValid() {
+		hostinfo.probeMu.Lock()
+		hostinfo.relayDirectTries = 0
+		hostinfo.relayDirectLastAt = time.Time{}
+		hostinfo.probeMu.Unlock()
 		cm.l.Info("Path probe released the pinned relay",
 			"vpnAddrs", hostinfo.vpnAddrs,
 			"wasPinned", pinned,
@@ -1335,14 +1421,22 @@ func (f *Interface) remotesForDirectRecovery(hostinfo *HostInfo) *RemoteList {
 
 // maybeRetryDirectForRelayOnly attempts to upgrade a relay-only tunnel (no
 // direct remote set) back to a direct path with exponential backoff and
-// coordinated UDP hole punching. When timers.rehandshake_interval is configured,
-// full periodic re-handshakes already handle recovery so this path yields.
+// coordinated UDP hole punching. For relay-pinned tunnels whose direct remote
+// is still set but every direct probe leg is dead (e.g. a peer's stateful
+// firewall blocks a failover WAN IP), it dispatches non-disruptive in-tunnel
+// "PNCH" hints over the pinned relay instead of re-handshaking. When
+// timers.rehandshake_interval is configured, full periodic re-handshakes
+// already handle recovery so this path yields.
 func (cm *connectionManager) maybeRetryDirectForRelayOnly(hostinfo *HostInfo, nb, out []byte, now time.Time) {
 	if cm.pathRecheckInterval.Load() > 0 {
 		return
 	}
 	base := time.Duration(cm.relayDirectRetryInterval.Load())
-	if base <= 0 || hostinfo == nil || hostinfo.GetRemote().IsValid() {
+	if base <= 0 || hostinfo == nil {
+		return
+	}
+	if hostinfo.GetRemote().IsValid() {
+		cm.maybePunchDirectForPinnedRelay(hostinfo, base, nb, out, now)
 		return
 	}
 	if cm.intf == nil || cm.intf.handshakeManager == nil || len(hostinfo.vpnAddrs) == 0 {
@@ -1449,4 +1543,64 @@ func (cm *connectionManager) maybeRetryDirectForRelayOnly(hostinfo *HostInfo, nb
 		hh.directOnly.Store(true)
 		hh.pathRecheck.Store(&from)
 	})
+}
+
+// maybePunchDirectForPinnedRelay sends an in-tunnel "PNCH" hint over a pinned
+// relay (with relay_direct_retry_interval backoff) when every measured direct
+// leg is dead. Unlike relay-only recovery, it does not start a handshake while
+// the live tunnel is up: once the peer refreshes remotes and punches our
+// failover WAN IP through its stateful firewall, routine path probes see the
+// direct leg recover and migrate via applyPathChoice.
+func (cm *connectionManager) maybePunchDirectForPinnedRelay(hostinfo *HostInfo, base time.Duration, nb, out []byte, now time.Time) {
+	pinned := hostinfo.PinnedRelay()
+	if !pinned.IsValid() || !hostinfo.relayState.hasRelay(pinned) || cm.intf == nil || len(hostinfo.vpnAddrs) == 0 {
+		return
+	}
+	if !hostinfo.allDirectLegsDead() {
+		return
+	}
+
+	hostinfo.probeMu.Lock()
+	tries := hostinfo.relayDirectTries
+	last := hostinfo.relayDirectLastAt
+	hostinfo.probeMu.Unlock()
+
+	anchor := hostinfo.pathCheckedAt
+	if last.After(anchor) {
+		anchor = last
+	}
+	if anchor.IsZero() {
+		return
+	}
+	wait := relayDirectBackoff(base, tries)
+	if len(cm.intf.myVpnAddrs) > 0 && cm.intf.myVpnAddrs[0].Compare(hostinfo.vpnAddrs[0]) > 0 {
+		wait += relayDirectHighPeerJitter
+	}
+	if now.Sub(anchor) < wait {
+		return
+	}
+
+	hostinfo.probeMu.Lock()
+	if hostinfo.relayDirectTries < 10 {
+		hostinfo.relayDirectTries++
+	}
+	attempt := hostinfo.relayDirectTries
+	hostinfo.relayDirectLastAt = now
+	hostinfo.probeMu.Unlock()
+
+	if hostinfo.ConnectionState != nil && len(nb) > 0 && len(out) > 0 {
+		cm.intf.SendMessageToHostInfo(header.Test, header.TestRequest, hostinfo, directPunchPayload, nb, out)
+	}
+	if cm.punchy != nil {
+		if rl := cm.intf.remotesForDirectRecovery(hostinfo); hasPublicRemoteList(rl) {
+			cm.punchy.PunchPublicRemotes(rl)
+		}
+	}
+
+	cm.l.Info("Requesting direct hole punch over pinned relay",
+		"vpnAddrs", hostinfo.vpnAddrs,
+		"pinnedRelay", pinned,
+		"attempt", attempt,
+		"nextBackoff", relayDirectBackoff(base, attempt),
+	)
 }

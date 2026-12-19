@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/slackhq/nebula/config"
 	"github.com/slackhq/nebula/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -183,4 +184,106 @@ func Test_BuildLinkEntriesGated_BulkStateAndGate(t *testing.T) {
 	require.Len(t, gated, 1)
 	assert.Equal(t, bulkStateCode("cut"), gated[0].BulkState)
 	assert.Equal(t, uint32(1000), gated[0].LossPermille, "bulk_probe_gate must mark cut path 100%% lossy in link reports")
+}
+
+func TestLinkFlagExitNat_EndToEnd(t *testing.T) {
+	t0 := time.Now().Add(-5 * time.Second)
+	l := test.NewLogger()
+
+	exitNode := netip.MustParseAddr("10.128.0.50")
+	clientNode := netip.MustParseAddr("10.128.0.60")
+	lh1Addr := netip.MustParseAddr("10.128.0.11")
+	lh2Addr := netip.MustParseAddr("10.128.0.12")
+
+	// 1. Exit node generates LinkReport with linkFlagExitNat via linkReporter.
+	exitLH := newTestLighthouse()
+	lhs := []netip.Addr{lh1Addr}
+	exitLH.lighthouses.Store(&lhs)
+	exitWriter := &linkTestWriter{}
+	repCfg := config.NewC(l)
+	reporter := newLinkReporterFromConfig(l, repCfg, newHostMap(l), exitLH, exitWriter,
+		exitNode, func() bool { return true }, func() time.Duration { return time.Minute })
+	reporter.lowMTU = func() bool { return true }
+	reporter.exitNat = func() bool { return true }
+	reporter.selfName = func() string { return "eu-exit-1" }
+	reporter.report(t0)
+
+	sentToLH1 := exitWriter.to(lh1Addr)
+	require.Len(t, sentToLH1, 1)
+	assert.Equal(t, linkFlagAmRelay|linkFlagLowMTU|linkFlagExitNat, sentToLH1[0].Details.Flags)
+
+	// 2. Lighthouse 1 ingests LinkReport into linkMap and forwards LinkReportForward to Lighthouse 2.
+	lh1, _, _ := syncLighthouse(t, true, "  sync_with:\n    - 10.128.0.12\n")
+	lh1.myVpnNetworks = []netip.Prefix{netip.PrefixFrom(lh1Addr, 32)}
+	lh1Handler := lh1.NewRequestHandler()
+	lh1FwdWriter := &linkTestWriter{}
+	require.True(t, lh1Handler.handleLinkReport(sentToLH1[0], []netip.Addr{exitNode}, t0))
+	lh1.forwardLinkReport(lh1FwdWriter, sentToLH1[0], exitNode, exitNode, make([]byte, mtu), make([]byte, 12), make([]byte, mtu))
+
+	fwdToLH2 := lh1FwdWriter.to(lh2Addr)
+	require.Len(t, fwdToLH2, 1)
+	assert.Equal(t, NebulaMeta_LinkReportForward, fwdToLH2[0].Type)
+	assert.Equal(t, linkFlagAmRelay|linkFlagLowMTU|linkFlagExitNat, fwdToLH2[0].Details.Flags)
+
+	// 3. Lighthouse 2 ingests LinkReportForward and pushes MapPush to clientNode.
+	lh2, _, _ := syncLighthouse(t, true, "  sync_with:\n    - 10.128.0.11\n")
+	lh2.myVpnNetworks = []netip.Prefix{netip.PrefixFrom(lh2Addr, 32)}
+	lh2Handler := lh2.NewRequestHandler()
+	require.True(t, lh2Handler.handleLinkReportForward(fwdToLH2[0], []netip.Addr{lh1Addr}, t0))
+	// Register clientNode as a reporting node so pushRows sends it exitNode's row.
+	require.True(t, lh2.linkMap.apply(clientNode, 1, 0, nil, t0))
+
+	pushWriter := newMapPushTestWriter(clientNode)
+	lh2.ifce = pushWriter
+	lh2.pushRows(newMapPushWorker(), lh2.linkMap.snapshot(t0), 30*time.Second, t0)
+
+	var pushedToClient []*NebulaMeta
+	for _, s := range pushWriter.sent {
+		if s.to == clientNode {
+			pushedToClient = append(pushedToClient, s.msg)
+		}
+	}
+	require.Len(t, pushedToClient, 1)
+	assert.Equal(t, NebulaMeta_MapPush, pushedToClient[0].Type)
+	assert.Equal(t, linkFlagAmRelay|linkFlagLowMTU|linkFlagExitNat, pushedToClient[0].Details.Flags)
+
+	// 4. Client node applies MapPush into nodeMap and queries exitNatMapNodes + /map.json.
+	clientLH := newTestLighthouse()
+	clientLH.myVpnNetworks = []netip.Prefix{netip.PrefixFrom(clientNode, 32)}
+	clientLHs := []netip.Addr{lh2Addr}
+	clientLH.lighthouses.Store(&clientLHs)
+	clientLH.nodeMap = newNodeLinkMap()
+	clientLH.NewRequestHandler().handleMapPush(pushedToClient[0], []netip.Addr{lh2Addr}, t0)
+
+	now := t0.Add(5 * time.Second)
+	discovered := clientLH.exitNatMapNodes(now)
+	require.Len(t, discovered, 1)
+	assert.Equal(t, exitNode, discovered[0].VPNAddr)
+	assert.Equal(t, "eu-exit-1", discovered[0].Name)
+	assert.True(t, discovered[0].LowMTU)
+	assert.True(t, discovered[0].AmRelay)
+	assert.Equal(t, 5, discovered[0].AgeS)
+
+	s := &statusServer{
+		l:    l,
+		ctrl: &Control{f: &Interface{lightHouse: clientLH}},
+	}
+	mux := newStatusMux(s)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/map.json", nil))
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Body.String(), `"exitNat": true`)
+
+	var rep mapReport
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &rep))
+	require.Len(t, rep.Rows, 1)
+	assert.True(t, rep.Rows[0].ExitNat)
+	assert.Equal(t, "eu-exit-1", rep.Rows[0].Name)
+
+	// Verify /map UI exposes exitNat flag and E badge.
+	uiW := httptest.NewRecorder()
+	mux.ServeHTTP(uiW, httptest.NewRequest(http.MethodGet, "/map", nil))
+	require.Equal(t, http.StatusOK, uiW.Code)
+	assert.Contains(t, uiW.Body.String(), `flags.push("exitNat")`)
+	assert.Contains(t, uiW.Body.String(), `r.exitNat ? "E"`)
 }

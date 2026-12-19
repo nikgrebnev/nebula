@@ -28,6 +28,7 @@ type mapRow struct {
 	AmRelay    bool       `json:"amRelay"`
 	ChainReady bool       `json:"chainReady"`
 	LowMTU     bool       `json:"lowMtu,omitempty"`
+	ExitNat    bool       `json:"exitNat,omitempty"`
 	Entries    []mapEntry `json:"entries"`
 }
 
@@ -64,6 +65,7 @@ func buildMapRow(r linkRowView, now time.Time) mapRow {
 		AmRelay:    r.Flags&linkFlagAmRelay != 0,
 		ChainReady: r.Flags&linkFlagChainReady != 0,
 		LowMTU:     r.Flags&linkFlagLowMTU != 0,
+		ExitNat:    r.Flags&linkFlagExitNat != 0,
 		Entries:    make([]mapEntry, 0, len(r.Entries)),
 	}
 	for _, e := range r.Entries {

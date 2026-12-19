@@ -28,6 +28,7 @@ type tun struct {
 	Device      string
 	vpnNetworks []netip.Prefix
 	DefaultMTU  int
+	mtuTable    mtuTable
 	Routes      atomic.Pointer[[]Route]
 	routeTree   atomic.Pointer[bart.Table[routing.Gateways]]
 	linkAddr    atomic.Pointer[netroute.LinkAddr]
@@ -447,9 +448,16 @@ func (t *tun) reload(c *config.C, initial bool, r *config.Reload) error {
 		return err
 	}
 
+	defaultMTU := t.DefaultMTU
+	if initial && defaultMTU == 0 {
+		defaultMTU = getMTU(t.l, c)
+		t.DefaultMTU = defaultMTU
+	}
+
 	// Teach nebula how to handle the routes before establishing them in the system table
 	oldRoutes := t.Routes.Swap(&routes)
 	t.routeTree.Store(routeTree)
+	t.mtuTable.update(defaultMTU, routes)
 
 	if !initial {
 		// Remove first, if the system removes a wanted route hopefully it will be re-added next
@@ -477,6 +485,14 @@ func (t *tun) RoutesFor(ip netip.Addr) routing.Gateways {
 		return r
 	}
 	return routing.Gateways{}
+}
+
+// MTUFor returns the longest-prefix route MTU for ip if > 0, or the default MTU.
+func (t *tun) MTUFor(ip netip.Addr) int {
+	if mtu, ok := t.mtuTable.lookup(ip); ok {
+		return mtu
+	}
+	return t.DefaultMTU
 }
 
 func fetchRoutes() ([]netroute.Message, error) {
