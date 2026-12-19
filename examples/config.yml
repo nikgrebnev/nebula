@@ -708,6 +708,49 @@ logging:
   # Proxy ICMPv4 Echo Request/Reply (ping). Reloadable.
   #icmp_enabled: true
 
+# Client-side Active-Standby exit gateway manager and policy split routing.
+# Strict single-exit forwarding (never ECMP-balanced across multiple exits).
+# Off/neutral by default; all keys are live-reloadable.
+#exit_client:
+  # Route non-overlay traffic through the active exit gateway by default. Default: false.
+  #default_enabled: false
+
+  # Ordered list of exit gateway overlay IPs (highest priority first).
+  # Only one exit is active at any time; remaining entries act as standby.
+  #exits:
+  #  - 10.42.0.10
+  #  - 10.42.0.11
+
+  # Automatically fail over to the next healthy exit when the active exit fails health checks. Default: true.
+  #auto_failover: true
+
+  # Automatically fail back to a higher-priority exit once it recovers.
+  # Default false (sticky standby) prevents flapping.
+  #auto_failback: false
+
+  # Health monitor evaluation interval. Default: 3s.
+  #failover_interval: 3s
+
+  # Consecutive unhealthy (or recovered, for failback) ticks required before switching. Default: 3.
+  #failover_threshold: 3
+
+  # Periodically send a lightweight keepalive probe to standby exits so their
+  # tunnels and path_probe stats stay warm for fast failover (0 disables). Default: 20s.
+  #standby_warmup_interval: 20s
+
+  # Number of highest-priority standby exits to keep warm (default: 2, capped at 3).
+  #standby_warmup_count: 2
+
+  # Longest-prefix CIDR rules overriding default exit behavior.
+  # Each entry requires `cidr` and either `direct: true` (bypass default exit) or `via: <exit-ip>`.
+  #split_routes:
+  #  - cidr: 192.168.0.0/16
+  #    direct: true
+  #    comment: keep local LAN direct
+  #  - cidr: 203.0.113.0/24
+  #    via: 10.42.0.11
+  #    comment: pin prefix to secondary exit
+
 # Nebula security group configuration
 firewall:
   # Action to take when a packet is not allowed by the firewall rules.

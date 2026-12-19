@@ -65,6 +65,7 @@ type Control struct {
 	connectionManagerStart func(context.Context)
 	linkReportStart        func(context.Context)
 	mapPushStart           func(context.Context)
+	exitClientStart        func(context.Context)
 
 	bulkMu         sync.Mutex
 	bulkRunning    bool
@@ -168,6 +169,9 @@ func (c *Control) Start() error {
 	}
 	if c.lighthouseStart != nil {
 		c.lighthouseStart()
+	}
+	if c.exitClientStart != nil {
+		c.exitClientStart(c.ctx)
 	}
 
 	c.f.triggerShutdown = func() { go c.Stop() }

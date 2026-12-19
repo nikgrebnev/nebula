@@ -331,6 +331,11 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		}
 	}
 
+	exitClientCfg, err := parseExitClientConfig(c)
+	if err != nil {
+		return nil, util.ContextualizeIfNeeded("Failed to configure exit_client", err)
+	}
+
 	var ifce *Interface
 	var emitStats func()
 	if !configTest {
@@ -353,6 +358,16 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 				}
 			}()
 		}
+
+		ifce.exitClient, err = newExitClientForInterface(l, c, ifce, exitClientCfg)
+		if err != nil {
+			return nil, util.ContextualizeIfNeeded("Failed to initialize exit_client", err)
+		}
+		defer func() {
+			if reterr != nil && ifce.exitClient != nil {
+				_ = ifce.exitClient.Close()
+			}
+		}()
 
 		ifce.RegisterConfigChangeCallbacks(c)
 		// These are only read at startup
@@ -449,6 +464,7 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		connectionManagerStart: connManager.Start,
 		linkReportStart:        linkReporter.Start,
 		mapPushStart:           lightHouse.StartMapPushWorker,
+		exitClientStart:        ifce.exitClient.Start,
 		hostDNSStart:           hd.Start,
 		hostDNSRestore:         hd.Restore,
 	}
