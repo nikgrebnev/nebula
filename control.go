@@ -297,6 +297,11 @@ func (c *Control) RebindUDPServer() {
 
 	// Let the main interface know that we rebound so that underlying tunnels know to trigger punches from their remotes
 	c.f.rebindEpoch.Add(1)
+
+	// Refresh host underlay routes and PF killswitch in-place if the VPN panel is active.
+	if c.f.vpnPanel != nil {
+		c.f.vpnPanel.OnNetworkChange()
+	}
 }
 
 // ControlDetour describes one detour computed from this host's local link map:

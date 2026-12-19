@@ -117,6 +117,7 @@ textarea{min-height:60px;resize:vertical;width:100%}
       <span>2. Защита и сетевые настройки ОС</span>
       <span id="osCapBadge" class="pill">ОС: —</span>
     </h2>
+    <label class="check"><input type="checkbox" id="optAlwaysOn"> Always-On (сохранять Killswitch при перезапуске)</label>
     <label class="check"><input type="checkbox" id="optKillswitch"> Запрет выхода мимо Nebula (PF Killswitch)</label>
     <label class="check"><input type="checkbox" id="optBlockIPv6"> Блокировать IPv6</label>
     <label class="check"><input type="checkbox" id="optManageDNS"> Переключать DNS через VPN</label>
@@ -132,6 +133,7 @@ textarea{min-height:60px;resize:vertical;width:100%}
       <button id="saveProtectBtn" class="primary">Применить защиту</button>
       <span id="osDetail" class="sub"></span>
     </div>
+    <div class="sub">Аварийный сброс Always-On Killswitch: <span class="mono">sudo nebula -vpn-restore</span></div>
   </section>
 
   <section class="card span-6">
@@ -347,7 +349,8 @@ textarea{min-height:60px;resize:vertical;width:100%}
     if (os.lastError) details.push('Ошибка: ' + os.lastError);
     $('osDetail').textContent = details.join(' • ');
 
-    if (!protectDirty && !isEditing(['optDNS', 'optBypass', 'optKillswitch', 'optBlockIPv6', 'optManageDNS'])) {
+    if (!protectDirty && !isEditing(['optAlwaysOn', 'optDNS', 'optBypass', 'optKillswitch', 'optBlockIPv6', 'optManageDNS'])) {
+      $('optAlwaysOn').checked = !!s.alwaysOn;
       $('optKillswitch').checked = !!s.killswitch;
       $('optBlockIPv6').checked = !!s.blockIPv6;
       $('optManageDNS').checked = !!s.manageDNS;
@@ -520,13 +523,14 @@ textarea{min-height:60px;resize:vertical;width:100%}
     } catch (e) { toast(e.message, 'err'); }
   };
 
-  ['optKillswitch','optBlockIPv6','optManageDNS','optDNS','optBypass'].forEach(id => {
+  ['optAlwaysOn','optKillswitch','optBlockIPv6','optManageDNS','optDNS','optBypass'].forEach(id => {
     $(id).oninput = $(id).onchange = () => { protectDirty = true; };
   });
 
   $('saveProtectBtn').onclick = async () => {
     try {
       const s = await api('POST', '/api/vpn', {
+        alwaysOn: $('optAlwaysOn').checked,
         killswitch: $('optKillswitch').checked,
         blockIPv6: $('optBlockIPv6').checked,
         manageDNS: $('optManageDNS').checked,

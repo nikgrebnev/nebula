@@ -734,6 +734,13 @@ logging:
   # Consecutive unhealthy (or recovered, for failback) ticks required before switching. Default: 3.
   #failover_threshold: 3
 
+  # Periodically send a lightweight keepalive probe to standby exits so their
+  # tunnels and path_probe stats stay warm for fast failover (0 disables). Default: 20s.
+  #standby_warmup_interval: 20s
+
+  # Number of highest-priority standby exits to keep warm (default: 2, capped at 3).
+  #standby_warmup_count: 2
+
   # Longest-prefix CIDR rules overriding default exit behavior.
   # Each entry requires `cidr` and either `direct: true` (bypass default exit) or `via: <exit-ip>`.
   #split_routes:
@@ -747,10 +754,15 @@ logging:
 # Local web control panel for managing exit_client Active-Standby routing,
 # split routing, channel telemetry, and macOS PF killswitch/DNS integration.
 # Off by default. `enabled`, `listen`, and `state_dir` require restart;
-# `dns` and `bypass_cidrs` are live-reloadable.
+# `always_on`, `dns`, and `bypass_cidrs` are live-reloadable.
 #vpn_panel:
   # Enable the local HTTP control panel. Default: false.
   #enabled: false
+
+  # Keep PF killswitch fail-closed across daemon restarts and automatically restore
+  # persisted panel state (<state_dir>/desired.json) on startup. Escape hatch:
+  # `sudo nebula -vpn-restore`. Reloadable; default: false.
+  #always_on: false
 
   # Strictly loopback-only listen address (127.0.0.1, ::1, or localhost).
   # Non-loopback binds (0.0.0.0, ::, LAN/public IPs) are rejected at startup and -test.

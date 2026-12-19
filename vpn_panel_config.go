@@ -27,9 +27,10 @@ var (
 )
 
 // vpnPanelConfig holds the parsed vpn_panel YAML stanza.
-// Enabled, Listen, and StateDir are startup-only; DNS and BypassCIDRs are reloadable.
+// Enabled, Listen, and StateDir are startup-only; AlwaysOn, DNS, and BypassCIDRs are reloadable.
 type vpnPanelConfig struct {
 	Enabled     bool
+	AlwaysOn    bool
 	Listen      string
 	StateDir    string
 	DNS         []netip.Addr
@@ -47,6 +48,7 @@ func defaultVpnPanelConfig() vpnPanelConfig {
 	}
 	return vpnPanelConfig{
 		Enabled:     false,
+		AlwaysOn:    false,
 		Listen:      defaultVpnPanelListen,
 		StateDir:    defaultVpnPanelStateDir,
 		DNS:         dns,
@@ -63,6 +65,9 @@ func parseVpnPanelConfig(c *config.C) (vpnPanelConfig, error) {
 	}
 	var err error
 	if cfg.Enabled, err = parseExitNatBool(c, "vpn_panel.enabled", false); err != nil {
+		return cfg, err
+	}
+	if cfg.AlwaysOn, err = parseExitNatBool(c, "vpn_panel.always_on", false); err != nil {
 		return cfg, err
 	}
 	cfg.Listen = strings.TrimSpace(c.GetString("vpn_panel.listen", defaultVpnPanelListen))

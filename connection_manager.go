@@ -679,6 +679,9 @@ func (cm *connectionManager) makeTrafficDecision(localIndex uint32, now time.Tim
 	}
 
 	hostinfo.setPendingDeletion(true)
+	if cm.intf != nil && cm.intf.exitClient != nil && len(hostinfo.vpnAddrs) > 0 {
+		cm.intf.exitClient.NotifyPeerDegraded(hostinfo.vpnAddrs[0])
+	}
 	if decision != sendTestPacket {
 		hostinfo.deleteAfter = time.Time{}
 		cm.scheduleTrafficCheck(hostinfo.localIndexId, cm.pendingDeletionInterval)
