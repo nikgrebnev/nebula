@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `hostinfo.no_path.dropped` counts outbound packets dropped because a peer has no direct remote and no resolved relay.
+- `handshakes.cached_packets` configures the pending-tunnel outbound packet queue size per peer while its handshake completes (default `100`; values `<= 0` fall back to `100`).
 - `udp.tx.dropped` now also counts single-packet UDP send failures in `SendVia`, `sendNoMetrics`, and `sendRecvError` (not only batched writes in `flushSendBatch`).
 - `timers.rehandshake_interval` periodically re-handshakes active established tunnels so a faster or recovered direct path can replace a relayed or degraded one (disabled by default; reloadable).
 - `timers.path_probe_interval`, `timers.path_probe_margin`, and `timers.path_probe_spread` actively measure RTT and loss across direct uplinks, 1-hop relays, and 2-hop chains for each active peer, pinning traffic onto the best path using rolling medians, deterministic spread across equivalent relays, and conservative direct-path return hysteresis. Exposes per-path stats in `ControlHostInfo` and metrics (`path.peers_measured`, `path.peers_lossy`). Disabled by default; reloadable.
@@ -32,7 +33,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Separate terminal and forwarding relay address maps in `RelayState` so mutual relay hosts do not collide or drop forwarded traffic when a peer appears in both roles on the same `HostInfo`.
 - Pending handshakes now refresh their cached `RemoteList` from the lighthouse on each broadcast retry so a concurrent tunnel close (`DeleteVpnAddrs`) no longer leaves an in-flight handshake retrying against an orphaned empty remote list.
-- Guard `HostInfo.cachedPackets` updates and replays so queued packets are never lost or mutated concurrently during handshake completion.
 
 ### Removed
 

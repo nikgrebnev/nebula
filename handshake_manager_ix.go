@@ -88,12 +88,16 @@ func (m *ixHandshakeManager) handleIncoming(via ViaSender, packet []byte, h *hea
 }
 
 func (m *ixHandshakeManager) startHandshake(vpnAddr netip.Addr, cacheCb func(*HandshakeHostInfo)) *HostInfo {
+	return m.startHandshakeMode(vpnAddr, cacheCb, false)
+}
+
+func (m *ixHandshakeManager) startHandshakeMode(vpnAddr netip.Addr, cacheCb func(*HandshakeHostInfo), onlyIfNew bool) *HostInfo {
 	hm := m.hm
 	m.Lock()
 
 	if hh, ok := m.vpnIps[vpnAddr]; ok {
 		// We are already trying to handshake with this vpn ip
-		if cacheCb != nil {
+		if cacheCb != nil && !onlyIfNew {
 			cacheCb(&hh.HandshakeHostInfo)
 		}
 		m.Unlock()
@@ -235,7 +239,7 @@ func (m *ixHandshakeManager) handleOutbound(r ixRetry, lighthouseTriggered bool)
 		)
 	}
 
-	if !hh.directOnly {
+	if !hh.directOnly.Load() {
 		hm.f.relayManager.StartRelays(hm.f, vpnIp, &hh.HandshakeHostInfo, func(send func([]byte) error) error {
 			return send(hh.stage0)
 		})
@@ -257,7 +261,7 @@ func (m *ixHandshakeManager) timeoutHandshake(hh *ixOutbound, vpnIp netip.Addr) 
 	if hh.machine != nil {
 		fields = append(fields, "handshake", mLogFields(uint64(hh.machine.MessageIndex()), hh.machine.Subtype()))
 	}
-	if hh.directOnly {
+	if hh.directOnly.Load() {
 		hh.hostinfo.logger(hm.l).Debug("Direct-recovery handshake timed out, keeping existing relay tunnel", fields...)
 	} else {
 		hh.hostinfo.logger(hm.l).Info("Handshake timed out", fields...)
@@ -275,7 +279,7 @@ func (m *ixHandshakeManager) relayEstablished(target, relayAddr netip.Addr, send
 	}
 	hh.Lock()
 	defer hh.Unlock()
-	if m.queryVpnIp(target) != hh || hh.stage0 == nil || hh.directOnly {
+	if m.queryVpnIp(target) != hh || hh.stage0 == nil || hh.directOnly.Load() {
 		return
 	}
 	hh.hostinfo.logger(m.hm.l).Info("Send handshake via new relay", "relay", relayAddr)
@@ -440,7 +444,7 @@ func (m *ixHandshakeManager) continueHandshake(via ViaSender, hh *ixOutbound, pa
 	if m.queryIndex(hh.hostinfo.localIndexId) != hh {
 		return
 	}
-	if hh.directOnly && via.IsRelayed {
+	if hh.directOnly.Load() && via.IsRelayed {
 		return
 	}
 

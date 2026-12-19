@@ -1352,6 +1352,9 @@ func (cm *connectionManager) maybeRetryDirectForRelayOnly(hostinfo *HostInfo, nb
 	if len(relays) == 0 {
 		return
 	}
+	if cm.intf.handshakeManager.hasPendingVpnAddr(hostinfo.vpnAddrs[0]) {
+		return
+	}
 
 	rl := cm.intf.remotesForDirectRecovery(hostinfo)
 	hasPub := hasPublicRemoteList(rl)
@@ -1442,8 +1445,8 @@ func (cm *connectionManager) maybeRetryDirectForRelayOnly(hostinfo *HostInfo, nb
 		"nextBackoff", relayDirectBackoff(base, attempt),
 		"currentPath", from,
 	)
-	cm.intf.handshakeManager.StartHandshake(hostinfo.vpnAddrs[0], func(hh *HandshakeHostInfo) {
-		hh.directOnly = true
+	cm.intf.handshakeManager.startHandshakeIfNew(hostinfo.vpnAddrs[0], func(hh *HandshakeHostInfo) {
+		hh.directOnly.Store(true)
 		hh.pathRecheck.Store(&from)
 	})
 }

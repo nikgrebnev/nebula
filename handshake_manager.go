@@ -156,7 +156,7 @@ type HandshakeHostInfo struct {
 	// peer that already has a live relayed tunnel, so a faster relay reply
 	// cannot short-circuit hole punching and a failed direct probe leaves the
 	// existing relayed tunnel undisturbed.
-	directOnly bool
+	directOnly atomic.Bool
 }
 
 func (hh *HandshakeHostInfo) cachePacket(l *slog.Logger, t header.MessageType, st header.MessageSubType, packet []byte, f packetCallback, m *cachedPacketMetrics) {
@@ -460,6 +460,16 @@ func (hm *HandshakeManager) StartHandshake(vpnAddr netip.Addr, cacheCb func(*Han
 		return hm.kem.startHandshake(vpnAddr, cacheCb)
 	}
 	return hm.ix.startHandshake(vpnAddr, cacheCb)
+}
+
+// startHandshakeIfNew starts a handshake only if one is not already pending for vpnAddr.
+// When a pending handshake already exists, initCb is not invoked so callers cannot
+// retroactively alter an in-flight handshake (for example, setting directOnly).
+func (hm *HandshakeManager) startHandshakeIfNew(vpnAddr netip.Addr, initCb func(*HandshakeHostInfo)) *HostInfo {
+	if hm.useKEMOutbound() {
+		return hm.kem.startHandshakeMode(vpnAddr, initCb, true)
+	}
+	return hm.ix.startHandshakeMode(vpnAddr, initCb, true)
 }
 
 // maybeMarkECMPDown marks vpnIp down only if no active tunnel remains in mainHostMap

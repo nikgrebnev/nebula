@@ -2,6 +2,7 @@ package nebula
 
 import (
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
@@ -162,7 +163,7 @@ func Test_MaybeRetryDirectForRelayOnly(t *testing.T) {
 	assert.False(t, blindHi.relayDirectPendingQuery)
 	hh := hsm.ix.queryVpnIp(blindPeer)
 	require.NotNil(t, hh, "must immediately re-handshake once lighthouse reply supplies public IP")
-	assert.True(t, hh.directOnly, "relay-to-direct recovery handshake must run directOnly")
+	assert.True(t, hh.directOnly.Load(), "relay-to-direct recovery handshake must run directOnly")
 
 	// 3. Disabled interval (0) or explicit pathRecheckInterval skips recovery.
 	cm.relayDirectRetryInterval.Store(0)
@@ -190,7 +191,14 @@ func Test_MaybeRetryDirectForRelayOnly(t *testing.T) {
 	cm.maybeRetryDirectForRelayOnly(relayHi, nil, nil, now.Add(4*time.Minute))
 	assert.Equal(t, uint8(1), relayHi.relayDirectTries)
 
-	// 6m later fires attempt 2.
+	// 6m later while attempt 1's handshake is still pending must not fire again.
+	cm.maybeRetryDirectForRelayOnly(relayHi, nil, nil, now.Add(6*time.Minute))
+	assert.Equal(t, uint8(1), relayHi.relayDirectTries)
+
+	// Once attempt 1's handshake times out/clears, 6m later fires attempt 2.
+	if pendingHH := hsm.ix.queryVpnIp(peerIP); pendingHH != nil {
+		hsm.ix.deleteOutbound(pendingHH)
+	}
 	cm.maybeRetryDirectForRelayOnly(relayHi, nil, nil, now.Add(6*time.Minute))
 	assert.Equal(t, uint8(2), relayHi.relayDirectTries)
 }
@@ -253,4 +261,175 @@ func Test_RelayDirectRetryIntervalConfigReload(t *testing.T) {
 	require.NoError(t, res.Err)
 	assert.False(t, res.Failed)
 	assert.Equal(t, int64(5*time.Minute), cm.relayDirectRetryInterval.Load())
+}
+
+func Test_MaybeRetryDirectForRelayOnly_PendingHandshakeNotClobbered(t *testing.T) {
+	l := test.NewLogger()
+	myIP := netip.MustParseAddr("10.0.0.10")
+	peerIP := netip.MustParseAddr("10.0.0.35")
+	relayIP := netip.MustParseAddr("10.0.0.1")
+	ownerIP := netip.MustParseAddr("10.0.0.1")
+	allowAll := func(netip.Addr, *V4AddrPort) bool { return true }
+
+	hm := newHostMap(l)
+	lh := newTestLighthouse()
+	hsm := NewHandshakeManager(l, hm, lh, &udp.NoopConn{}, defaultHandshakeConfig)
+	f := &Interface{
+		l:                l,
+		myVpnAddrs:       []netip.Addr{myIP},
+		hostMap:          hm,
+		lightHouse:       lh,
+		handshakeManager: hsm,
+	}
+	cm := &connectionManager{l: l, intf: f, hostMap: hm}
+	cm.relayDirectRetryInterval.Store(int64(3 * time.Minute))
+
+	now := time.Now()
+	relayHi := &HostInfo{
+		vpnAddrs:      []netip.Addr{peerIP},
+		pathCheckedAt: now.Add(-4 * time.Minute),
+		relayState: RelayState{
+			relays:         []netip.Addr{relayIP},
+			relayForByAddr: map[netip.Addr]*Relay{},
+			relayForByIdx:  map[uint32]*Relay{},
+		},
+	}
+	rl := NewRemoteList([]netip.Addr{peerIP}, nil)
+	rl.unlockedSetV4(ownerIP, peerIP, []*V4AddrPort{
+		newIp4AndPortFromString("198.51.100.43:4242"),
+	}, allowAll)
+	relayHi.SetRemotes(rl)
+
+	// Start a normal (non-directOnly) IX handshake first.
+	normalHI := hsm.StartHandshake(peerIP, nil)
+	hh := hsm.ix.queryVpnIp(peerIP)
+	require.NotNil(t, hh)
+	require.False(t, hh.directOnly.Load())
+
+	// A direct-recovery tick while a normal handshake is pending must return
+	// early without bumping tries or flipping directOnly onto the normal attempt.
+	cm.maybeRetryDirectForRelayOnly(relayHi, nil, nil, now)
+	assert.Equal(t, uint8(0), relayHi.relayDirectTries)
+	assert.True(t, relayHi.relayDirectLastAt.IsZero())
+	assert.Same(t, hh, hsm.ix.queryVpnIp(peerIP))
+	assert.False(t, hh.directOnly.Load(), "pending normal IX handshake must not become directOnly")
+
+	// startHandshakeIfNew must also refuse to mutate an already-pending IX handshake.
+	gotHI := hsm.startHandshakeIfNew(peerIP, func(cbHH *HandshakeHostInfo) {
+		cbHH.directOnly.Store(true)
+	})
+	assert.Same(t, normalHI, gotHI)
+	assert.False(t, hh.directOnly.Load(), "startHandshakeIfNew must not invoke callback on existing IX handshake")
+
+	// Verify the same guard on KEM outbound handshakes.
+	ca, _, initCS := newHybridPeers(t)
+	kemHM, _ := newHybridTestManager(t, ca, initCS)
+	kemNormalHI := kemHM.StartHandshake(peerIP, nil)
+	hs := kemHM.kem.initiator(peerIP)
+	require.NotNil(t, hs)
+	require.False(t, hs.directOnly.Load())
+
+	gotKemHI := kemHM.startHandshakeIfNew(peerIP, func(cbHH *HandshakeHostInfo) {
+		cbHH.directOnly.Store(true)
+	})
+	assert.Same(t, kemNormalHI, gotKemHI)
+	assert.False(t, hs.directOnly.Load(), "startHandshakeIfNew must not invoke callback on existing KEM handshake")
+}
+
+func Test_DirectOnly_ConcurrentAccess(t *testing.T) {
+	l := test.NewLogger()
+	myIP := netip.MustParseAddr("10.0.0.10")
+	peerIP := netip.MustParseAddr("10.0.0.35")
+	relayIP := netip.MustParseAddr("10.0.0.1")
+	ownerIP := netip.MustParseAddr("10.0.0.1")
+	allowAll := func(netip.Addr, *V4AddrPort) bool { return true }
+
+	hm := newHostMap(l)
+	lh := newTestLighthouse()
+	hsm := NewHandshakeManager(l, hm, lh, &udp.NoopConn{}, defaultHandshakeConfig)
+	f := &Interface{
+		l:                l,
+		myVpnAddrs:       []netip.Addr{myIP},
+		hostMap:          hm,
+		lightHouse:       lh,
+		handshakeManager: hsm,
+	}
+	hsm.f = f
+	cm := &connectionManager{l: l, intf: f, hostMap: hm}
+	cm.relayDirectRetryInterval.Store(int64(3 * time.Minute))
+
+	// Exercise concurrent directOnly.Store(true) via StartHandshake callbacks
+	// against directOnly.Load() in ix.relayEstablished and maybeRetryDirectForRelayOnly.
+	hsm.StartHandshake(peerIP, nil)
+	hh := hsm.ix.queryVpnIp(peerIP)
+	require.NotNil(t, hh)
+	hh.Lock()
+	hh.stage0 = []byte("stage0")
+	hh.Unlock()
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 100 {
+				hsm.StartHandshake(peerIP, func(hh *HandshakeHostInfo) {
+					hh.directOnly.Store(true)
+				})
+			}
+		}()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 100 {
+				hsm.ix.relayEstablished(peerIP, relayIP, func([]byte) error { return nil })
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Exercise concurrent StartHandshake vs maybeRetryDirectForRelayOnly on fresh peers:
+	// when StartHandshake starts a normal handshake before maybeRetryDirectForRelayOnly
+	// runs, maybeRetryDirectForRelayOnly must never flip directOnly onto it.
+	now := time.Now()
+	for i := range 20 {
+		addr := netip.AddrFrom4([4]byte{10, 0, 1, byte(i + 1)})
+		relayHi := &HostInfo{
+			vpnAddrs:      []netip.Addr{addr},
+			pathCheckedAt: now.Add(-4 * time.Minute),
+			relayState: RelayState{
+				relays:         []netip.Addr{relayIP},
+				relayForByAddr: map[netip.Addr]*Relay{},
+				relayForByIdx:  map[uint32]*Relay{},
+			},
+		}
+		rl := NewRemoteList([]netip.Addr{addr}, nil)
+		rl.unlockedSetV4(ownerIP, addr, []*V4AddrPort{
+			newIp4AndPortFromString("198.51.100.43:4242"),
+		}, allowAll)
+		relayHi.SetRemotes(rl)
+
+		// Establish a normal handshake first, then race background recovery ticks against
+		// relayEstablished / reads.
+		hsm.StartHandshake(addr, nil)
+		var peerWG sync.WaitGroup
+		peerWG.Add(2)
+		go func() {
+			defer peerWG.Done()
+			for range 20 {
+				cm.maybeRetryDirectForRelayOnly(relayHi, nil, nil, now)
+			}
+		}()
+		go func() {
+			defer peerWG.Done()
+			for range 20 {
+				hsm.ix.relayEstablished(addr, relayIP, func([]byte) error { return nil })
+			}
+		}()
+		peerWG.Wait()
+
+		hh := hsm.ix.queryVpnIp(addr)
+		require.NotNil(t, hh)
+		assert.False(t, hh.directOnly.Load(), "normal pending handshake must remain non-directOnly")
+	}
 }

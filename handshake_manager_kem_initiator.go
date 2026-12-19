@@ -71,12 +71,16 @@ type kemRetry struct {
 }
 
 func (m *kemHandshakeManager) startHandshake(vpnAddr netip.Addr, cacheCb func(*HandshakeHostInfo)) *HostInfo {
+	return m.startHandshakeMode(vpnAddr, cacheCb, false)
+}
+
+func (m *kemHandshakeManager) startHandshakeMode(vpnAddr netip.Addr, cacheCb func(*HandshakeHostInfo), onlyIfNew bool) *HostInfo {
 	hm := m.hm
 	m.mu.Lock()
 
 	if hs, ok := m.initiators[vpnAddr]; ok {
 		// We are already trying to handshake with this vpn ip
-		if cacheCb != nil {
+		if cacheCb != nil && !onlyIfNew {
 			cacheCb(&hs.HandshakeHostInfo)
 		}
 		m.mu.Unlock()
@@ -305,7 +309,7 @@ func (m *kemHandshakeManager) broadcast(hs *kemInitiator, onlyNew bool) {
 			sentTo = append(sentTo, addr)
 		}
 	}
-	if !hs.directOnly {
+	if !hs.directOnly.Load() {
 		hm.f.relayManager.StartRelays(hm.f, hs.vpnAddr, &hs.HandshakeHostInfo, func(send func([]byte) error) error {
 			return m.transmit(now, later, send, flight)
 		})
@@ -347,7 +351,7 @@ func (m *kemHandshakeManager) relayEstablished(target, relayAddr netip.Addr, sen
 	hs.Lock()
 	defer hs.Unlock()
 	// msg3 stays on the path msg2 came by, and a new relay is not that path.
-	if hs.phase != kemAwaitMsg2 || hs.directOnly || slices.Contains(hs.ignoredRelays, relayAddr) {
+	if hs.phase != kemAwaitMsg2 || hs.directOnly.Load() || slices.Contains(hs.ignoredRelays, relayAddr) {
 		return
 	}
 	now, later, err := hs.flight.packets()
@@ -364,7 +368,7 @@ func (m *kemHandshakeManager) relayEstablished(target, relayAddr netip.Addr, sen
 // msg2 from there has cost the handshake a try already.
 func (m *kemHandshakeManager) hears(hs *kemInitiator, via ViaSender) bool {
 	if via.IsRelayed {
-		if hs.directOnly {
+		if hs.directOnly.Load() {
 			return false
 		}
 		return via.relayHI == nil || !slices.Contains(hs.ignoredRelays, via.relayHI.vpnAddrs[0])
@@ -709,7 +713,7 @@ func (m *kemHandshakeManager) timeout(hs *kemInitiator) {
 	if hs.machine != nil {
 		fields = append(fields, "handshake", mLogFields(uint64(hs.machine.MessageIndex()), hs.machine.Subtype()))
 	}
-	if hs.directOnly {
+	if hs.directOnly.Load() {
 		hs.hostinfo.logger(hm.l).Debug("Direct-recovery handshake timed out, keeping existing relay tunnel", fields...)
 	} else {
 		hs.hostinfo.logger(hm.l).Info("Handshake timed out", fields...)
