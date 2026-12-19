@@ -130,7 +130,7 @@ func TestStartChainsSkips(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newChainEnv(t)
 			tc.setup(e)
-			e.rm.startChains(e.f, caTarget, e.hh, nil, nil, nil)
+			e.rm.startChains(e.f, caTarget, e.hh, nil, nil)
 			require.Len(t, e.sent, tc.wantSent)
 			assert.Equal(t, tc.wantShake, e.handshakes)
 			if tc.wantSent == 1 {
@@ -152,7 +152,7 @@ func TestStartChainsOrdersAtMostTwo(t *testing.T) {
 		detour{Target: caTarget, Relay: r3, Chain: r4},
 		detour{Target: caTarget, Relay: r4, Chain: r3},
 	)
-	e.rm.startChains(e.f, caTarget, e.hh, nil, nil, nil)
+	e.rm.startChains(e.f, caTarget, e.hh, nil, nil)
 	assert.Equal(t, []netip.Addr{r3}, e.handshakes, "the second chain has no tunnel to its R1 yet")
 	assert.Len(t, e.sent, 1, "the third chain is not ordered")
 }

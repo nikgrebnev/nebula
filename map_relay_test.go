@@ -79,11 +79,8 @@ func Test_StartRelaysMap(t *testing.T) {
 		hh := &HandshakeHostInfo{hostinfo: hostinfo}
 		var got []int64
 		for hh.counter = 1; hh.counter <= 5; hh.counter++ {
-			rm.StartRelays(f, target, hh, nil, nil)
-			hm.RLock()
-			_, started := hm.vpnIps[h1]
-			hm.RUnlock()
-			if started {
+			rm.StartRelays(f, target, hh, nil)
+			if hm.hasPendingVpnAddr(h1) {
 				got = append(got, hh.counter)
 				break
 			}

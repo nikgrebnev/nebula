@@ -268,15 +268,14 @@ func (rm *relayManager) handshakeWith(f *Interface, addr netip.Addr) {
 // StartRelays drives the relay-establishment side of an outbound handshake attempt.
 // For each candidate relay it either kicks off a handshake to the relay, sends a CreateRelayRequest, retransmits
 // one that may have been lost, or, once the relay is Established, forwards the in-progress
-// stage 0 handshake packets for vpnIp through it: now immediately and later after the
-// handshake repair delay.
-func (rm *relayManager) StartRelays(f *Interface, vpnIp netip.Addr, hh *HandshakeHostInfo, now, later [][]byte) {
+// stage 0 handshake packets for vpnIp through it via send.
+func (rm *relayManager) StartRelays(f *Interface, vpnIp netip.Addr, hh *HandshakeHostInfo, send func(func([]byte) error) error) {
 	hostinfo := hh.hostinfo
 	var relays []netip.Addr
 	if rm.GetUseRelays() {
 		relays = rm.addMapRelays(f, vpnIp, relaysToTry(f, vpnIp, hostinfo), hh.counter, time.Now())
 	}
-	rm.startChains(f, vpnIp, hh, relays, now, later)
+	rm.startChains(f, vpnIp, hh, relays, send)
 	if len(relays) == 0 {
 		hh.lastRelays = nil
 		return
@@ -329,10 +328,12 @@ func (rm *relayManager) StartRelays(f *Interface, vpnIp netip.Addr, hh *Handshak
 		switch existingRelay.State {
 		case Established:
 			hl.Log(context.Background(), level, "Send handshake via relay", "relay", relay.String())
-			_ = f.handshakeManager.sendFragmented(now, later, func(p []byte) error {
-				f.sendHandshakeVia(relayHostInfo, existingRelay, p)
-				return nil
-			}, hh.repairOwner())
+			if send != nil {
+				_ = send(func(p []byte) error {
+					f.sendHandshakeVia(relayHostInfo, existingRelay, p)
+					return nil
+				})
+			}
 		case Disestablished, Requested:
 			rm.requestRelay(f, hl, level, relayHostInfo, vpnIp)
 		case PeerRequested:

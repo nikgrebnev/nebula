@@ -277,7 +277,7 @@ func Test_RunBulkTest_WakesIdleLinkMapPeers(t *testing.T) {
 
 	rep, _, err := ctrl.RunBulkTest(context.Background())
 	require.NoError(t, err)
-	require.NotNil(t, hsm.queryVpnIp(idlePeer), "idle link-map peer should have a handshake started")
+	require.True(t, hsm.hasPendingVpnAddr(idlePeer), "idle link-map peer should have a handshake started")
 	require.Len(t, rep.Results, 1)
 	assert.Equal(t, idlePeer.String(), rep.Results[0].Peer)
 	assert.Equal(t, "no_tunnel", rep.Results[0].State)

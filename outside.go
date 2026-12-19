@@ -103,7 +103,7 @@ func (f *Interface) readOutsidePackets(via ViaSender, packet []byte, rxc *rxCont
 	if hostinfo == nil || hostinfo.ConnectionState == nil {
 		// An index a handshake is pending under is one we gave out, and the peer may finish its side and send
 		// before we finish ours. A RecvError would tear its new tunnel down.
-		if !via.IsRelayed && f.handshakeManager.queryIndex(h.RemoteIndex) == nil {
+		if !via.IsRelayed && !f.handshakeManager.hasPendingIndex(h.RemoteIndex) {
 			f.maybeSendRecvError(via, h.RemoteIndex)
 		}
 		return
@@ -167,9 +167,8 @@ func (f *Interface) readOutsidePackets(via ViaSender, packet []byte, rxc *rxCont
 	case header.Test:
 		switch h.Subtype {
 		case header.TestReply:
-			// Useful for the Roaming and connectionManager side-effects above. It also ends a handshake that is
-			// confirming on this tunnel, and records path-probe or bulk-probe replies when enabled.
-			f.handshakeManager.testReplyReceived(hostinfo)
+			// Useful for the Roaming and connectionManager side-effects above, and records
+			// path-probe or bulk-probe replies when enabled.
 			if isBulkProbePayload(out) {
 				hostinfo.noteBulkProbeReply(out, time.Now())
 			} else {

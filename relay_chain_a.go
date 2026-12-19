@@ -31,7 +31,7 @@ func (rm *relayManager) chainUsable(f *Interface, hostinfo *HostInfo, target net
 
 // startChains requests 2-hop chains for vpnIp from local chain detours once
 // direct and single-hop attempts have had their chance (or none exist).
-func (rm *relayManager) startChains(f *Interface, vpnIp netip.Addr, hh *HandshakeHostInfo, relays []netip.Addr, now, later [][]byte) {
+func (rm *relayManager) startChains(f *Interface, vpnIp netip.Addr, hh *HandshakeHostInfo, relays []netip.Addr, send func(func([]byte) error) error) {
 	if !rm.GetUseChains() || !rm.GetUseRelays() || !chainDue(hh, relays) {
 		return
 	}
@@ -41,11 +41,11 @@ func (rm *relayManager) startChains(f *Interface, vpnIp netip.Addr, hh *Handshak
 		if !rm.chainUsable(f, hostinfo, vpnIp, d) {
 			continue
 		}
-		rm.startChain(f, hl, vpnIp, hh, d, relays, now, later)
+		rm.startChain(f, hl, vpnIp, hh, d, relays, send)
 	}
 }
 
-func (rm *relayManager) startChain(f *Interface, hl *slog.Logger, vpnIp netip.Addr, hh *HandshakeHostInfo, d detour, relays []netip.Addr, now, later [][]byte) {
+func (rm *relayManager) startChain(f *Interface, hl *slog.Logger, vpnIp netip.Addr, hh *HandshakeHostInfo, d detour, relays []netip.Addr, send func(func([]byte) error) error) {
 	hiR1 := rm.hostmap.QueryVpnAddr(d.Relay)
 	if hiR1 == nil || !hiR1.GetRemote().IsValid() {
 		rm.handshakeWith(f, d.Relay)
@@ -54,15 +54,11 @@ func (rm *relayManager) startChain(f *Interface, hl *slog.Logger, vpnIp netip.Ad
 	rec, ok := hiR1.relayState.QueryRelayForByIp(vpnIp)
 	if ok && rec.State == Established && rec.ChainNext == d.Chain {
 		// Relays already in the single-hop list transmit handshake packets in StartRelays.
-		if !slices.Contains(relays, d.Relay) {
-			if f.handshakeManager != nil {
-				_ = f.handshakeManager.sendFragmented(now, later, func(p []byte) error {
-					f.sendHandshakeVia(hiR1, rec, p)
-					return nil
-				}, hh.repairOwner())
-			} else if len(now) > 0 {
-				f.SendVia(hiR1, rec, now[0], make([]byte, 12), make([]byte, mtu), false, 0)
-			}
+		if !slices.Contains(relays, d.Relay) && send != nil {
+			_ = send(func(p []byte) error {
+				f.sendHandshakeVia(hiR1, rec, p)
+				return nil
+			})
 		}
 		return
 	}

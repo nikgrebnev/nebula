@@ -179,19 +179,18 @@ func TestSendOutboundBroadcastAllUplinks(t *testing.T) {
 			msg := header.Encode(make([]byte, header.Len+4), header.Version, header.Handshake, header.HandshakeIXPSK0, 0, 1)
 			hi := &HostInfo{}
 			hi.SetRemotes(remotesOf(t, tt.remotes...))
-			hh := &HandshakeHostInfo{
-				hostinfo: hi,
-				outbound: &outboundMessage{msg: msg},
-			}
 
 			sent, errs := 0, 0
-			require.NoError(t, hm.sendOutboundBroadcast(hh, netip.MustParseAddr("172.1.1.2"), func(_ netip.AddrPort, err error) {
+			hi.GetRemotes().ForEach(hm.mainHostMap.GetPreferredRanges(), func(addr netip.AddrPort, _ bool) {
+				err := hm.broadcastToUplinks(addr, func(c udp.Conn, a netip.AddrPort) error {
+					return c.WriteTo(msg, a)
+				})
 				if err != nil {
 					errs++
 				} else {
 					sent++
 				}
-			}))
+			})
 			assert.Equal(t, tt.wantSent, sent)
 			assert.Equal(t, tt.wantErrs, errs)
 			assert.Len(t, c0.to, tt.wantWrites[0])

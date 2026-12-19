@@ -29,13 +29,14 @@ import (
 // ML-DSA-65 signs M' with the label as its context, Ed25519 signs M' directly. A signature is valid only if both parts
 // verify. M is the same v2 signing input as on other curves.
 //
-// The handshake needs the X25519 and ML-KEM keys separately. splitPublicKey, joinPublicKey and splitPrivateKey convert
-// between the certificate layout and the separate keys.
+// The host keys are also the layout of the hybrid KEM keys of github.com/flynn/noise, so the handshake uses them as
+// they are.
 
 func init() {
 	curves[Curve_Ed25519_MLKEM768_MLDSA65] = &curveInfo{
 		flags:  []string{"Ed25519-MLKEM768-MLDSA65"},
 		hybrid: true,
+		kem:    true,
 		// crypto/ecdh refuses X25519 in FIPS 140-only mode.
 		fipsApproved: false,
 		// SHA-512 throughout, as the composite signature's pre-hash: a fingerprint's collision resistance is then 256
@@ -61,17 +62,6 @@ func init() {
 		checkPublicKey:         x25519MLKEM768CheckPublicKey,
 		generateKeypair:        x25519MLKEM768GenerateKeypair,
 		generateSigningKeypair: mldsa65Ed25519GenerateSigningKeypair,
-
-		// The certificate puts ML-KEM first, as X25519MLKEM768 does; noise and the DH function want X25519 alone.
-		splitPublicKey: func(pk []byte) (dh, ek []byte) {
-			return pk[mlkem.EncapsulationKeySize768:], pk[:mlkem.EncapsulationKeySize768]
-		},
-		joinPublicKey: func(dh, ek []byte) []byte {
-			return append(append(make([]byte, 0, len(ek)+len(dh)), ek...), dh...)
-		},
-		splitPrivateKey: func(sk []byte) (dh, seed []byte) {
-			return sk[mlkem.SeedSize:], sk[:mlkem.SeedSize]
-		},
 	}
 }
 
@@ -100,8 +90,7 @@ const mldsa65Ed25519Label = "COMPSIG-MLDSA65-Ed25519-SHA512"
 
 // mldsa65Ed25519Verify checks a composite signature, mldsaSig || ed25519Sig, of m by a composite public key,
 // mldsaPK || ed25519PK, as RFC 10073 §3.3 does. Both halves must verify. Ed25519 here is pure Ed25519 over M', whose s
-// crypto/ed25519 requires be canonical, so no signature has a twin that would give the certificate a second
-// fingerprint.
+// crypto/ed25519 requires be canonical.
 func mldsa65Ed25519Verify(pk, m, sig []byte) bool {
 	if len(pk) != mldsa65Ed25519SigningPublicKeySize || len(sig) != mldsa65Ed25519SignatureSize {
 		return false

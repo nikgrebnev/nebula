@@ -15,7 +15,8 @@ import (
 // A hybrid curve pairs classical algorithms with post-quantum ones: a host key agrees on keys with a DH function and a
 // KEM side by side, and a CA key signs with an RFC 10073 composite of a classical signature and ML-DSA. Hybrid curves
 // are for version 2 certificates only, whose public keys and signatures are opaque, so a new curve needs no new
-// certificate format.
+// certificate format. Nor does a curve that is post-quantum alone, with KEM host keys and ML-DSA CA keys and no
+// classical part, which is not a hybrid.
 type curveInfo struct {
 	// flags are the names nebula-cert -curve accepts for the curve, the first being the one its help shows.
 	flags []string
@@ -23,6 +24,13 @@ type curveInfo struct {
 	v1 bool
 	// hybrid marks a hybrid curve.
 	hybrid bool
+	// signatureInFingerprint keeps the signature in the version 2 fingerprint, for the curves that shipped that way.
+	// Leave it unset for new curves: a fingerprint over only the signed content stays one value per certificate even
+	// when signatures are malleable (ECDSA's s and n-s) or can be made again by whoever breaks one half of a hybrid,
+	// either of which would let a re-signed copy of a blocklisted certificate carry a new fingerprint.
+	signatureInFingerprint bool
+	// kem is whether the curve uses KEMs
+	kem bool
 	// fipsApproved is whether FIPS 140-only mode allows the curve's algorithms.
 	fipsApproved bool
 	// hash fingerprints the curve's version 2 certificates and is the hash of its Noise suite.
@@ -59,13 +67,6 @@ type curveInfo struct {
 	// generateKeypair makes a host keypair, generateSigningKeypair a CA keypair.
 	generateKeypair        func() (pub, priv []byte, err error)
 	generateSigningKeypair func() (pub, priv []byte, err error)
-
-	// Hybrid curves only. splitPublicKey splits a host's public key, of publicKeySize bytes, into its DH and KEM public
-	// keys, and joinPublicKey puts them back in the certificate's layout. splitPrivateKey splits a host's private key,
-	// of privateKeySize bytes, into its DH private key and KEM seed.
-	splitPublicKey  func(pk []byte) (dh, ek []byte)
-	joinPublicKey   func(dh, ek []byte) []byte
-	splitPrivateKey func(sk []byte) (dh, seed []byte)
 }
 
 // curves holds every curve this version supports. Each curve adds itself from its own file.
@@ -80,6 +81,12 @@ func (c Curve) Known() bool {
 func (c Curve) Hybrid() bool {
 	ci := curves[c]
 	return ci != nil && ci.hybrid
+}
+
+// KEM reports whether c is a curve that requires a KEM-based handshake pattern.
+func (c Curve) KEM() bool {
+	ci := curves[c]
+	return ci != nil && ci.kem
 }
 
 // Hash returns the hash of curve c: it fingerprints c's version 2 certificates and is the hash of its Noise suite. A
@@ -146,52 +153,6 @@ func GenerateSigningKeypair(c Curve) (pub, priv []byte, err error) {
 		return nil, nil, err
 	}
 	return ci.generateSigningKeypair()
-}
-
-func hybridCurveFor(c Curve) (*curveInfo, error) {
-	if ci := curves[c]; ci != nil && ci.hybrid {
-		return ci, nil
-	}
-	return nil, fmt.Errorf("not a hybrid curve: %s", c)
-}
-
-// SplitHybridPublicKey splits a host's public key on hybrid curve c into its DH and KEM public keys.
-func SplitHybridPublicKey(c Curve, pk []byte) (dh, ek []byte, err error) {
-	ci, err := hybridCurveFor(c)
-	if err != nil {
-		return nil, nil, err
-	}
-	if len(pk) != ci.publicKeySize {
-		return nil, nil, ErrInvalidPublicKey
-	}
-	dh, ek = ci.splitPublicKey(pk)
-	return dh, ek, nil
-}
-
-// JoinHybridPublicKey is the reverse of SplitHybridPublicKey: it lays out a host's public key on hybrid curve c from
-// its DH and KEM public keys.
-func JoinHybridPublicKey(c Curve, dh, ek []byte) ([]byte, error) {
-	ci, err := hybridCurveFor(c)
-	if err != nil {
-		return nil, err
-	}
-	if len(dh)+len(ek) != ci.publicKeySize {
-		return nil, ErrInvalidPublicKey
-	}
-	return ci.joinPublicKey(dh, ek), nil
-}
-
-// SplitHybridPrivateKey splits a host's private key on hybrid curve c into its DH private key and KEM seed.
-func SplitHybridPrivateKey(c Curve, sk []byte) (dh, seed []byte, err error) {
-	ci, err := hybridCurveFor(c)
-	if err != nil {
-		return nil, nil, err
-	}
-	if len(sk) != ci.privateKeySize {
-		return nil, nil, ErrInvalidPrivateKey
-	}
-	dh, seed = ci.splitPrivateKey(sk)
-	return dh, seed, nil
 }
 
 // keyKind is one of the kinds of key a curve has, each with its own PEM banner.

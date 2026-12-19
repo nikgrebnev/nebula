@@ -226,28 +226,35 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 	}
 
 	tryInterval := c.GetDuration("handshakes.try_interval", DefaultHandshakeTryInterval)
-	fragmentCfg, err := fragmentConfigFrom(c, tryInterval)
-	if err == nil {
-		err = fragmentCfg.checkCurve(pki.getCertState().GetDefaultCertificate().Curve())
+	if tryInterval <= 0 {
+		return nil, fmt.Errorf("handshakes.try_interval must be greater than 0, got: %s", tryInterval)
 	}
+	repairDelay, err := repairDelayFrom(c, tryInterval)
 	if err != nil {
-		return nil, util.ContextualizeIfNeeded("Failed to load handshake fragment settings", err)
+		return nil, util.ContextualizeIfNeeded("Failed to load handshake repair_delay", err)
+	}
+	maxPendingResponders, err := maxPendingRespondersFrom(c)
+	if err != nil {
+		return nil, util.ContextualizeIfNeeded("Failed to load handshake max_pending_responders", err)
+	}
+	maxRespondersPerPeer, err := maxRespondersPerPeerFrom(c)
+	if err != nil {
+		return nil, util.ContextualizeIfNeeded("Failed to load handshake max_responders_per_peer", err)
 	}
 	handshakeConfig := HandshakeConfig{
-		tryInterval:    tryInterval,
-		retries:        int64(c.GetInt("handshakes.retries", DefaultHandshakeRetries)),
-		triggerBuffer:  c.GetInt("handshakes.trigger_buffer", DefaultHandshakeTriggerBuffer),
-		cachedPackets:  c.GetInt("handshakes.cached_packets", DefaultHandshakeCachedPackets),
-		fragment:       fragmentCfg,
-		messageMetrics: messageMetrics,
-	}
-	if handshakeConfig.tryInterval <= 0 {
-		return nil, fmt.Errorf("handshakes.try_interval must be greater than 0, got: %s", handshakeConfig.tryInterval)
+		tryInterval:          tryInterval,
+		retries:              int64(c.GetInt("handshakes.retries", DefaultHandshakeRetries)),
+		triggerBuffer:        c.GetInt("handshakes.trigger_buffer", DefaultHandshakeTriggerBuffer),
+		cachedPackets:        c.GetInt("handshakes.cached_packets", DefaultHandshakeCachedPackets),
+		repairDelay:          repairDelay,
+		maxPendingResponders: maxPendingResponders,
+		maxRespondersPerPeer: maxRespondersPerPeer,
+		messageMetrics:       messageMetrics,
 	}
 
 	handshakeManager := NewHandshakeManager(l, hostMap, lightHouse, udpConns[0], handshakeConfig)
 	lightHouse.handshakeTrigger = handshakeManager.trigger
-	c.RegisterReloadCallback(handshakeManager.reloadFragment)
+	c.RegisterReloadCallback(handshakeManager.reloadRepairDelay)
 
 	ds, err := newDnsServerFromConfig(ctx, l, pki, hostMap, c)
 	if err != nil {
@@ -329,7 +336,9 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 			r.RestartRequiredIfChanged(
 				"routines", "tun.routines", "listen.routines", "firewall.conntrack.routine_cache_timeout",
 				"listen.port", "listen.host", "listen.uplinks", "stats.message_metrics",
-				"handshakes.try_interval", "handshakes.retries", "handshakes.trigger_buffer",
+				"handshakes.try_interval", "handshakes.retries", "handshakes.trigger_buffer", "handshakes.cached_packets",
+				// TODO: consider making responder caps reloadable (with proper shrink/drain handling).
+				"handshakes.max_pending_responders", "handshakes.max_responders_per_peer",
 				"tun.drop_local_broadcast", "tun.drop_multicast",
 			)
 			r.RestartRequiredIfChanged(osStartupOnlyKeys...)

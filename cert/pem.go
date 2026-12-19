@@ -83,6 +83,12 @@ const ( //key-agreement-key banners
 
 	X25519MLKEM768PrivateKeyBanner = "NEBULA X25519MLKEM768 PRIVATE KEY"
 	X25519MLKEM768PublicKeyBanner  = "NEBULA X25519MLKEM768 PUBLIC KEY"
+
+	MLKEM1024P384PrivateKeyBanner = "NEBULA MLKEM1024 P384 PRIVATE KEY"
+	MLKEM1024P384PublicKeyBanner  = "NEBULA MLKEM1024 P384 PUBLIC KEY"
+
+	MLKEM1024PrivateKeyBanner = "NEBULA MLKEM1024 PRIVATE KEY"
+	MLKEM1024PublicKeyBanner  = "NEBULA MLKEM1024 PUBLIC KEY"
 )
 
 /* including "ECDSA" in the P256 banners is a clue that these keys should be used only for signing */
@@ -97,6 +103,14 @@ const ( //signing key banners
 	EncryptedMLDSA65Ed25519PrivateKeyBanner = "NEBULA MLDSA65 ED25519 ENCRYPTED PRIVATE KEY"
 	MLDSA65Ed25519PrivateKeyBanner          = "NEBULA MLDSA65 ED25519 PRIVATE KEY"
 	MLDSA65Ed25519PublicKeyBanner           = "NEBULA MLDSA65 ED25519 PUBLIC KEY"
+
+	EncryptedMLDSA87ECDSAP384PrivateKeyBanner = "NEBULA MLDSA87 ECDSA P384 ENCRYPTED PRIVATE KEY"
+	MLDSA87ECDSAP384PrivateKeyBanner          = "NEBULA MLDSA87 ECDSA P384 PRIVATE KEY"
+	MLDSA87ECDSAP384PublicKeyBanner           = "NEBULA MLDSA87 ECDSA P384 PUBLIC KEY"
+
+	EncryptedMLDSA87PrivateKeyBanner = "NEBULA MLDSA87 ENCRYPTED PRIVATE KEY"
+	MLDSA87PrivateKeyBanner          = "NEBULA MLDSA87 PRIVATE KEY"
+	MLDSA87PublicKeyBanner           = "NEBULA MLDSA87 PUBLIC KEY"
 )
 
 // UnmarshalCertificateFromPEM will try to unmarshal the first pem block in a byte array, returning any non consumed
@@ -125,7 +139,7 @@ func unmarshalCertificateBlock(block *pem.Block) (Certificate, error) {
 	case CertificateBanner:
 		return unmarshalCertificateV1(block.Bytes, nil)
 	case CertificateV2Banner:
-		return unmarshalCertificateV2(block.Bytes, nil, Curve_CURVE25519)
+		return unmarshalCertificateV2(block.Bytes, nil)
 	default:
 		if strings.HasPrefix(block.Type, CertificateBanner+" V") {
 			return nil, fmt.Errorf("%w: %s", ErrUnknownVersion, quoteBanner(block.Type))

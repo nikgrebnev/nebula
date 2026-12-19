@@ -705,10 +705,10 @@ func Test_ProbeCandidates_Map(t *testing.T) {
 			assert.Equal(t, want, got)
 
 			for _, n := range tc.handshook {
-				assert.Contains(t, fx.hsm.vpnIps, fx.relays[n], "a handshake to %s must be started", n)
+				assert.True(t, fx.hsm.hasPendingVpnAddr(fx.relays[n]), "a handshake to %s must be started", n)
 			}
 			if len(tc.handshook) == 0 {
-				assert.Empty(t, fx.hsm.vpnIps)
+				assert.Zero(t, fx.hsm.ix.pendingHostsLen()+fx.hsm.kem.pendingHostsLen())
 			}
 		})
 	}

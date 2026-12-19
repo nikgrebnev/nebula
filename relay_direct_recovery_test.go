@@ -150,7 +150,7 @@ func Test_MaybeRetryDirectForRelayOnly(t *testing.T) {
 	cm.maybeRetryDirectForRelayOnly(blindHi, nil, nil, now)
 	assert.Equal(t, uint8(1), blindHi.relayDirectTries)
 	assert.True(t, blindHi.relayDirectPendingQuery)
-	assert.Nil(t, hsm.queryVpnIp(blindPeer), "must not handshake before public IP arrives")
+	assert.False(t, hsm.hasPendingVpnAddr(blindPeer), "must not handshake before public IP arrives")
 	assert.Equal(t, blindPeer, <-lh.queryChan)
 
 	cached := lh.QueryCache([]netip.Addr{blindPeer})
@@ -160,7 +160,7 @@ func Test_MaybeRetryDirectForRelayOnly(t *testing.T) {
 	cm.maybeRetryDirectForRelayOnly(blindHi, nil, nil, now.Add(5*time.Second))
 	assert.Equal(t, uint8(1), blindHi.relayDirectTries)
 	assert.False(t, blindHi.relayDirectPendingQuery)
-	hh := hsm.queryVpnIp(blindPeer)
+	hh := hsm.ix.queryVpnIp(blindPeer)
 	require.NotNil(t, hh, "must immediately re-handshake once lighthouse reply supplies public IP")
 	assert.True(t, hh.directOnly, "relay-to-direct recovery handshake must run directOnly")
 

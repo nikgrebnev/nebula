@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/DefinedNet/noise"
+	"github.com/flynn/noise"
 	"github.com/rcrowley/go-metrics"
 	"github.com/slackhq/nebula/cert"
 	ct "github.com/slackhq/nebula/cert_test"
@@ -38,10 +38,7 @@ func runTestHandshake(t *testing.T) (initR, respR *handshake.Result) {
 		)
 		priv, _, _, err := cert.UnmarshalPrivateKeyFromPEM(rawKey)
 		require.NoError(t, err)
-		hsBytes, err := c.MarshalForHandshakes()
-		require.NoError(t, err)
-		ncs := noise.NewCipherSuite(noise.DH25519, noise.CipherChaChaPoly, noise.HashSHA256)
-		cred, err := handshake.NewCredential(c, hsBytes, priv, ncs)
+		cred, err := handshake.NewCredential(c, priv, noise.CipherChaChaPoly)
 		require.NoError(t, err)
 		return func(v cert.Version) *handshake.Credential {
 			if v == cert.Version2 {
@@ -123,6 +120,34 @@ func TestSendNoMetricsDropsExhausted(t *testing.T) {
 	// The crossing send is refused: it records an exhaustion drop and never reaches connectionManager.Out.
 	assert.Equal(t, int64(1), f.messageMetrics.txExhausted.Count())
 	assert.False(t, hostinfo.sentSinceCheck())
+}
+
+// TestSendInsideEncryptDropsExhausted verifies the batched inside TX path uses NextMessageCounter:
+// it refuses once the counter hits RejectAfterMessages, pins the counter, and records TxExhausted.
+func TestSendInsideEncryptDropsExhausted(t *testing.T) {
+	initR, _ := runTestHandshake(t)
+	ci, err := newConnectionStateFromResult(initR)
+	require.NoError(t, err)
+	ci.messageCounter.Store(RejectAfterMessages - 2)
+
+	f := &Interface{l: test.NewLogger(), messageMetrics: &MessageMetrics{txExhausted: metrics.NewCounter()}}
+	hostinfo := &HostInfo{vpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.1")}, ConnectionState: ci}
+	nb := make([]byte, 12)
+	seg := []byte("payload")
+
+	// Last valid counter (RejectAfterMessages - 1) succeeds.
+	out := f.sendInsideEncrypt(hostinfo, ci, seg, make([]byte, 0, header.Len+len(seg)+ci.eKey.Overhead()), nb)
+	require.NotNil(t, out)
+	assert.Equal(t, int64(0), f.messageMetrics.txExhausted.Count())
+	assert.Equal(t, RejectAfterMessages-1, ci.messageCounter.Load())
+
+	// Crossing and subsequent sends are refused, pin the counter at RejectAfterMessages, and increment TxExhausted.
+	for i := range 3 {
+		out = f.sendInsideEncrypt(hostinfo, ci, seg, make([]byte, 0, header.Len+len(seg)+ci.eKey.Overhead()), nb)
+		assert.Nil(t, out)
+		assert.Equal(t, RejectAfterMessages, ci.messageCounter.Load())
+		assert.Equal(t, int64(i+1), f.messageMetrics.txExhausted.Count())
+	}
 }
 
 // TestSendNoMetricsCloseTunnelKeepsRebindEpoch pins that a closing tunnel does not consume a rebind, a later

@@ -3,26 +3,38 @@ package handshake
 import (
 	"crypto/mlkem"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
-	"github.com/DefinedNet/noise"
 	"github.com/slackhq/nebula/cert"
 	ct "github.com/slackhq/nebula/cert_test"
 	"github.com/slackhq/nebula/header"
+	"github.com/slackhq/nebula/noiseutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
+// hybridCurve is the hybrid curve of the tests that run on one.
 const hybridCurve = cert.Curve_Ed25519_MLKEM768_MLDSA65
 
-var hybridCipherSuite = noise.NewCipherSuite(noise.DH25519, noise.CipherAESGCM, noise.HashSHA512)
+// forEachKEMCurve runs f for every curve whose handshakes run a KEM pattern, hybrid or not, as a subtest named after
+// it.
+func forEachKEMCurve(t *testing.T, f func(t *testing.T, curve cert.Curve)) {
+	for _, c := range []cert.Curve{
+		cert.Curve_Ed25519_MLKEM768_MLDSA65,
+		cert.Curve_P384_MLKEM1024_MLDSA87,
+		cert.Curve_MLKEM1024_MLDSA87,
+	} {
+		t.Run(c.String(), func(t *testing.T) { f(t, c) })
+	}
+}
 
-// newHybridCertState builds a peer holding a certificate on the hybrid curve, the way the pki does.
-func newHybridCertState(t *testing.T, ca cert.Certificate, caKey []byte, name string, network string) (*testCertState, []byte) {
+// newHybridCertState builds a peer holding a certificate on a curve with a KEM, the way the pki does.
+func newHybridCertState(t *testing.T, curve cert.Curve, ca cert.Certificate, caKey []byte, name string, network string) (*testCertState, []byte) {
 	t.Helper()
 	c, _, rawPrivKey, _ := ct.NewTestCert(
-		cert.Version2, hybridCurve, ca, caKey,
+		cert.Version2, curve, ca, caKey,
 		name, ca.NotBefore(), ca.NotAfter(), []netip.Prefix{netip.MustParsePrefix(network)}, nil, nil,
 	)
 	priv, _, _, err := cert.UnmarshalPrivateKeyFromPEM(rawPrivKey)
@@ -32,9 +44,7 @@ func newHybridCertState(t *testing.T, ca cert.Certificate, caKey []byte, name st
 
 func hybridCertStateFor(t *testing.T, c cert.Certificate, priv []byte) *testCertState {
 	t.Helper()
-	hs, err := c.MarshalForHandshakes()
-	require.NoError(t, err)
-	cred, err := NewCredential(c, hs, priv, hybridCipherSuite)
+	cred, err := NewCredential(c, priv, noiseutil.CipherAESGCM)
 	require.NoError(t, err)
 	return &testCertState{
 		version: cert.Version2,
@@ -47,185 +57,316 @@ func newHybridMachine(t *testing.T, cs *testCertState, verifier CertVerifier, in
 	m, err := NewMachine(
 		cert.Version2, cs.getCredential,
 		verifier, func() (uint32, error) { return localIndex, nil },
-		initiator, header.HandshakeIXHybrid,
+		initiator, header.HandshakeIX1MLKEM,
 	)
 	require.NoError(t, err)
 	return m
 }
 
 type hybridPeers struct {
+	curve              cert.Curve
 	pool               *cert.CAPool
+	ca                 cert.Certificate
 	initCS, respCS     *testCertState
 	initPriv, respPriv []byte
 }
 
-func newHybridPeers(t *testing.T) hybridPeers {
+func newHybridPeers(t *testing.T, curve cert.Curve) hybridPeers {
 	t.Helper()
-	ca, _, caKey, _ := ct.NewTestCaCert(cert.Version2, hybridCurve, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), nil, nil, nil)
+	ca, _, caKey, _ := ct.NewTestCaCert(cert.Version2, curve, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), nil, nil, nil)
 	pool := cert.NewCAPool()
 	require.NoError(t, pool.AddCA(ca))
-	initCS, initPriv := newHybridCertState(t, ca, caKey, "initiator", "10.0.0.1/24")
-	respCS, respPriv := newHybridCertState(t, ca, caKey, "responder", "10.0.0.2/24")
-	return hybridPeers{pool: pool, initCS: initCS, respCS: respCS, initPriv: initPriv, respPriv: respPriv}
+	initCS, initPriv := newHybridCertState(t, curve, ca, caKey, "initiator", "10.0.0.1/24")
+	respCS, respPriv := newHybridCertState(t, curve, ca, caKey, "responder", "10.0.0.2/24")
+	return hybridPeers{curve: curve, pool: pool, ca: ca, initCS: initCS, respCS: respCS, initPriv: initPriv, respPriv: respPriv}
 }
 
 func TestHybridIX(t *testing.T) {
-	p := newHybridPeers(t)
-	v := testVerifier(p.pool)
-	initM := newHybridMachine(t, p.initCS, v, true, 1000)
-	respM := newHybridMachine(t, p.respCS, v, false, 2000)
+	forEachKEMCurve(t, func(t *testing.T, curve cert.Curve) {
+		p := newHybridPeers(t, curve)
+		v := testVerifier(p.pool)
+		initM := newHybridMachine(t, p.initCS, v, true, 1000)
+		respM := newHybridMachine(t, p.respCS, v, false, 2000)
 
-	msg1, err := initM.Initiate(nil)
-	require.NoError(t, err)
-
-	// The responder answers msg1 but can not complete until msg3.
-	msg2, respResult, err := respM.ProcessPacket(nil, msg1)
-	require.NoError(t, err)
-	require.Nil(t, respResult)
-	require.NotEmpty(t, msg2)
-
-	// The initiator completes by writing msg3.
-	msg3, initResult, err := initM.ProcessPacket(nil, msg2)
-	require.NoError(t, err)
-	require.NotNil(t, initResult)
-	require.NotEmpty(t, msg3)
-
-	out, respResult, err := respM.ProcessPacket(nil, msg3)
-	require.NoError(t, err)
-	require.Nil(t, out)
-	require.NotNil(t, respResult)
-
-	for i, msg := range [][]byte{msg1, msg2, msg3} {
-		h := &header.H{}
-		require.NoError(t, h.Parse(msg))
-		assert.Equal(t, header.HandshakeIXHybrid, h.Subtype)
-		assert.Equal(t, uint64(i+1), h.MessageCounter)
-	}
-
-	assert.Equal(t, uint32(2000), initResult.RemoteIndex)
-	assert.Equal(t, uint32(1000), respResult.RemoteIndex)
-	assert.Equal(t, hybridCurve, initResult.RemoteCert.Certificate.Curve())
-	assert.Equal(t, hybridCurve, respResult.RemoteCert.Certificate.Curve())
-	assert.Equal(t, "responder", initResult.RemoteCert.Certificate.Name())
-	assert.Equal(t, "initiator", respResult.RemoteCert.Certificate.Name())
-	assert.Equal(t, hybridCurve, initResult.MyCert.Curve())
-	assert.Equal(t, uint64(3), initResult.MessageIndex)
-	assert.Equal(t, uint64(3), respResult.MessageIndex)
-
-	// The keys pair up in both directions.
-	for _, pair := range [][2]*Result{{initResult, respResult}, {respResult, initResult}} {
-		ct, err := pair[0].EKey.Encrypt(nil, nil, []byte("hello"))
+		msg1, err := initM.Initiate(nil)
 		require.NoError(t, err)
-		pt, err := pair[1].DKey.Decrypt(nil, nil, ct)
+
+		// The responder answers msg1 but can not complete until msg3.
+		msg2, respResult, err := respM.ProcessPacket(nil, msg1)
 		require.NoError(t, err)
-		assert.Equal(t, []byte("hello"), pt)
-	}
+		require.Nil(t, respResult)
+		require.NotEmpty(t, msg2)
+
+		// The initiator answers msg2 with msg3 and waits for msg4 before deriving transport keys.
+		msg3, initResult, err := initM.ProcessPacket(nil, msg2)
+		require.NoError(t, err)
+		require.Nil(t, initResult)
+		require.NotEmpty(t, msg3)
+
+		// The responder completes on msg3 and produces the empty authenticated msg4.
+		msg4, respResult, err := respM.ProcessPacket(nil, msg3)
+		require.NoError(t, err)
+		require.NotEmpty(t, msg4)
+		require.NotNil(t, respResult)
+
+		// The initiator completes when msg4 decrypts, proving responder possession of its static KEM key.
+		out, initResult, err := initM.ProcessPacket(nil, msg4)
+		require.NoError(t, err)
+		require.Nil(t, out)
+		require.NotNil(t, initResult)
+
+		for i, msg := range [][]byte{msg1, msg2, msg3, msg4} {
+			h := &header.H{}
+			require.NoError(t, h.Parse(msg))
+			assert.Equal(t, header.HandshakeIX1MLKEM, h.Subtype)
+			assert.Equal(t, uint64(i+1), h.MessageCounter)
+		}
+
+		assert.Equal(t, uint32(2000), initResult.RemoteIndex)
+		assert.Equal(t, uint32(1000), respResult.RemoteIndex)
+		assert.Equal(t, curve, initResult.RemoteCert.Certificate.Curve())
+		assert.Equal(t, curve, respResult.RemoteCert.Certificate.Curve())
+		assert.Equal(t, "responder", initResult.RemoteCert.Certificate.Name())
+		assert.Equal(t, "initiator", respResult.RemoteCert.Certificate.Name())
+		assert.Equal(t, curve, initResult.MyCert.Curve())
+		assert.Equal(t, uint64(4), initResult.MessageIndex)
+		assert.Equal(t, uint64(4), respResult.MessageIndex)
+
+		// The keys pair up in both directions.
+		for _, pair := range [][2]*Result{{initResult, respResult}, {respResult, initResult}} {
+			ct, err := pair[0].EKey.Encrypt(nil, nil, []byte("hello"))
+			require.NoError(t, err)
+			pt, err := pair[1].DKey.Decrypt(nil, nil, ct)
+			require.NoError(t, err)
+			assert.Equal(t, []byte("hello"), pt)
+		}
+	})
 }
 
-// A hybrid handshake needs a certificate on the hybrid curve, and such a certificate needs a hybrid handshake.
+// A KEM handshake needs a certificate on a curve with a KEM, and such a certificate needs a KEM handshake.
 func TestHybridIX_Curves(t *testing.T) {
-	p := newHybridPeers(t)
-	v := testVerifier(p.pool)
+	forEachKEMCurve(t, func(t *testing.T, curve cert.Curve) {
+		p := newHybridPeers(t, curve)
+		v := testVerifier(p.pool)
 
-	_, err := NewMachine(cert.Version2, p.initCS.getCredential, v, func() (uint32, error) { return 1, nil }, true, header.HandshakeIXPSK0)
-	require.ErrorIs(t, err, ErrCurveMismatch)
+		_, err := NewMachine(cert.Version2, p.initCS.getCredential, v, func() (uint32, error) { return 1, nil }, true, header.HandshakeIXPSK0)
+		require.ErrorIs(t, err, ErrCurveMismatch)
 
-	ca, _, caKey, _ := ct.NewTestCaCert(cert.Version2, cert.Curve_CURVE25519, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), nil, nil, nil)
-	classical := newTestCertState(t, ca, caKey, "classical", []netip.Prefix{netip.MustParsePrefix("10.0.0.3/24")})
-	_, err = NewMachine(cert.Version2, classical.getCredential, v, func() (uint32, error) { return 1, nil }, true, header.HandshakeIXHybrid)
-	require.ErrorIs(t, err, ErrCurveMismatch)
+		ca, _, caKey, _ := ct.NewTestCaCert(cert.Version2, cert.Curve_CURVE25519, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), nil, nil, nil)
+		classical := newTestCertState(t, ca, caKey, "classical", []netip.Prefix{netip.MustParsePrefix("10.0.0.3/24")})
+		_, err = NewMachine(cert.Version2, classical.getCredential, v, func() (uint32, error) { return 1, nil }, true, header.HandshakeIX1MLKEM)
+		require.ErrorIs(t, err, ErrCurveMismatch)
+	})
 }
 
 // A responder that does not trust the hybrid CA can not verify the initiator.
 func TestHybridIX_UntrustedCA(t *testing.T) {
-	p := newHybridPeers(t)
-	other, _, _, _ := ct.NewTestCaCert(cert.Version2, hybridCurve, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), nil, nil, nil)
-	pool := cert.NewCAPool()
-	require.NoError(t, pool.AddCA(other))
+	forEachKEMCurve(t, func(t *testing.T, curve cert.Curve) {
+		p := newHybridPeers(t, curve)
+		other, _, _, _ := ct.NewTestCaCert(cert.Version2, curve, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), nil, nil, nil)
+		pool := cert.NewCAPool()
+		require.NoError(t, pool.AddCA(other))
 
-	initM := newHybridMachine(t, p.initCS, testVerifier(p.pool), true, 1000)
-	respM := newHybridMachine(t, p.respCS, testVerifier(pool), false, 2000)
-	msg1, err := initM.Initiate(nil)
-	require.NoError(t, err)
-	_, _, err = respM.ProcessPacket(nil, msg1)
-	require.ErrorIs(t, err, cert.ErrCaNotFound)
+		initM := newHybridMachine(t, p.initCS, testVerifier(p.pool), true, 1000)
+		respM := newHybridMachine(t, p.respCS, testVerifier(pool), false, 2000)
+		msg1, err := initM.Initiate(nil)
+		require.NoError(t, err)
+		_, _, err = respM.ProcessPacket(nil, msg1)
+		require.ErrorIs(t, err, cert.ErrCaNotFound)
+	})
 }
 
-// A corrupted msg3 is dropped without killing the responder, and the real one still completes.
+// A corrupted msg3 fails the responder (flynn/noise makes decryption errors terminal),
+// while a corrupted msg4 is dropped without killing the initiator so the real msg4 still completes.
 func TestHybridIX_CorruptMsg3(t *testing.T) {
-	p := newHybridPeers(t)
-	v := testVerifier(p.pool)
-	initM := newHybridMachine(t, p.initCS, v, true, 1000)
-	respM := newHybridMachine(t, p.respCS, v, false, 2000)
+	forEachKEMCurve(t, func(t *testing.T, curve cert.Curve) {
+		p := newHybridPeers(t, curve)
+		v := testVerifier(p.pool)
+		initM := newHybridMachine(t, p.initCS, v, true, 1000)
+		respM := newHybridMachine(t, p.respCS, v, false, 2000)
 
-	msg1, err := initM.Initiate(nil)
-	require.NoError(t, err)
-	msg2, _, err := respM.ProcessPacket(nil, msg1)
-	require.NoError(t, err)
-	msg3, _, err := initM.ProcessPacket(nil, msg2)
-	require.NoError(t, err)
+		msg1, err := initM.Initiate(nil)
+		require.NoError(t, err)
+		msg2, _, err := respM.ProcessPacket(nil, msg1)
+		require.NoError(t, err)
+		msg3, _, err := initM.ProcessPacket(nil, msg2)
+		require.NoError(t, err)
 
-	bad := append([]byte(nil), msg3...)
-	bad[header.Len+10] ^= 1
-	_, res, err := respM.ProcessPacket(nil, bad)
-	require.Error(t, err)
-	require.Nil(t, res)
-	require.False(t, respM.Failed())
+		// A too-short msg3 is rejected without killing the responder.
+		_, res, err := respM.ProcessPacket(nil, msg3[:header.Len+10])
+		require.Error(t, err)
+		require.Nil(t, res)
+		require.False(t, respM.Failed())
 
-	_, res, err = respM.ProcessPacket(nil, msg3)
-	require.NoError(t, err)
-	require.NotNil(t, res)
+		// The real msg3 completes and emits msg4.
+		msg4, res, err := respM.ProcessPacket(nil, msg3)
+		require.NoError(t, err)
+		require.NotEmpty(t, msg4)
+		require.NotNil(t, res)
+
+		// A corrupted msg4 is dropped without killing the initiator, and the real one completes.
+		bad4 := append([]byte(nil), msg4...)
+		bad4[len(bad4)-1] ^= 1
+		_, res, err = initM.ProcessPacket(nil, bad4)
+		require.Error(t, err)
+		require.Nil(t, res)
+		require.False(t, initM.Failed())
+
+		out, res, err := initM.ProcessPacket(nil, msg4)
+		require.NoError(t, err)
+		require.Nil(t, out)
+		require.NotNil(t, res)
+	})
 }
 
-// withKEMKey returns a peer holding c and its X25519 private key, but some other ML-KEM key: someone who broke the
-// X25519 key, say with a quantum computer, and wants to be that peer.
+// withKEMKey returns a peer holding c but some other ML-KEM key, who wants to be c's peer. On a hybrid curve it holds
+// c's DH private key too: someone who broke the DH key, say with a quantum computer.
 func withKEMKey(t *testing.T, c cert.Certificate, priv []byte) *testCertState {
 	t.Helper()
-	dk, err := mlkem.GenerateKey768()
+	_, other, err := cert.GenerateKeypair(c.Curve())
 	require.NoError(t, err)
-	scalar, _, err := cert.SplitHybridPrivateKey(hybridCurve, priv)
-	require.NoError(t, err)
-	forged := append(dk.Bytes(), scalar...)
+	// The host private key is the ML-KEM seed, followed on a hybrid curve by the DH private key.
+	forged := append(other[:mlkem.SeedSize:mlkem.SeedSize], priv[mlkem.SeedSize:]...)
 	return hybridCertStateFor(t, c, forged)
 }
 
-// The X25519 private key alone does not get anyone through as the initiator: msg2 is unreadable without the
-// initiator's ML-KEM key.
+// Without the ML-KEM key no one gets through as the initiator, whether or not they hold the DH private key. noise
+// sends the static public key of the private key it holds, so a forged ML-KEM key changes the key in s and the
+// certificate no longer verifies against it.
 func TestHybridIX_ImpersonateInitiator(t *testing.T) {
-	p := newHybridPeers(t)
-	v := testVerifier(p.pool)
-	attacker := withKEMKey(t, p.initCS.creds[cert.Version2].Cert, p.initPriv)
+	forEachKEMCurve(t, func(t *testing.T, curve cert.Curve) {
+		p := newHybridPeers(t, curve)
+		v := testVerifier(p.pool)
+		attacker := withKEMKey(t, p.initCS.creds[cert.Version2].Cert, p.initPriv)
 
-	initM := newHybridMachine(t, attacker, v, true, 1000)
-	respM := newHybridMachine(t, p.respCS, v, false, 2000)
-	msg1, err := initM.Initiate(nil)
-	require.NoError(t, err)
-	msg2, _, err := respM.ProcessPacket(nil, msg1)
-	require.NoError(t, err)
-
-	_, res, err := initM.ProcessPacket(nil, msg2)
-	require.Error(t, err)
-	require.Nil(t, res)
+		initM := newHybridMachine(t, attacker, v, true, 1000)
+		respM := newHybridMachine(t, p.respCS, v, false, 2000)
+		msg1, err := initM.Initiate(nil)
+		require.NoError(t, err)
+		msg2, res, err := respM.ProcessPacket(nil, msg1)
+		require.ErrorIs(t, err, cert.ErrSignatureMismatch)
+		require.Nil(t, msg2)
+		require.Nil(t, res)
+		require.True(t, respM.Failed())
+	})
 }
 
-// The X25519 private key alone does not get anyone through as the responder either: the initiator completes, but msg3
-// is unreadable without the responder's ML-KEM key, so no packet under the new keys can ever come back.
+// Nor does it get anyone through as the responder, for the same reason: the initiator refuses the certificate in
+// msg2.
 func TestHybridIX_ImpersonateResponder(t *testing.T) {
-	p := newHybridPeers(t)
-	v := testVerifier(p.pool)
-	attacker := withKEMKey(t, p.respCS.creds[cert.Version2].Cert, p.respPriv)
+	forEachKEMCurve(t, func(t *testing.T, curve cert.Curve) {
+		p := newHybridPeers(t, curve)
+		v := testVerifier(p.pool)
+		attacker := withKEMKey(t, p.respCS.creds[cert.Version2].Cert, p.respPriv)
 
-	initM := newHybridMachine(t, p.initCS, v, true, 1000)
-	respM := newHybridMachine(t, attacker, v, false, 2000)
-	msg1, err := initM.Initiate(nil)
-	require.NoError(t, err)
-	msg2, _, err := respM.ProcessPacket(nil, msg1)
-	require.NoError(t, err)
-	msg3, initResult, err := initM.ProcessPacket(nil, msg2)
-	require.NoError(t, err)
-	require.NotNil(t, initResult)
+		initM := newHybridMachine(t, p.initCS, v, true, 1000)
+		respM := newHybridMachine(t, attacker, v, false, 2000)
+		msg1, err := initM.Initiate(nil)
+		require.NoError(t, err)
+		msg2, _, err := respM.ProcessPacket(nil, msg1)
+		require.NoError(t, err)
 
-	_, res, err := respM.ProcessPacket(nil, msg3)
-	require.Error(t, err)
-	require.Nil(t, res)
+		msg3, res, err := initM.ProcessPacket(nil, msg2)
+		require.ErrorIs(t, err, cert.ErrSignatureMismatch)
+		require.Nil(t, msg3)
+		require.Nil(t, res)
+		require.True(t, initM.Failed())
+	})
+}
+
+// Two curves with KEMs share the pattern but not its keys: a node on one never completes a handshake with a node on the
+// other, even trusting its CA.
+func TestHybridIX_CrossCurve(t *testing.T) {
+	peers := []hybridPeers{
+		newHybridPeers(t, cert.Curve_Ed25519_MLKEM768_MLDSA65),
+		newHybridPeers(t, cert.Curve_P384_MLKEM1024_MLDSA87),
+		newHybridPeers(t, cert.Curve_MLKEM1024_MLDSA87),
+	}
+	pool := cert.NewCAPool()
+	for _, p := range peers {
+		require.NoError(t, pool.AddCA(p.ca))
+	}
+	v := testVerifier(pool)
+
+	for i, initP := range peers {
+		for j, respP := range peers {
+			if i == j {
+				continue
+			}
+			initM := newHybridMachine(t, initP.initCS, v, true, 1000)
+			respM := newHybridMachine(t, respP.respCS, v, false, 2000)
+			msg1, err := initM.Initiate(nil)
+			require.NoError(t, err)
+			msg2, res, err := respM.ProcessPacket(nil, msg1)
+			require.Error(t, err, "%s msg1 to a %s responder", initP.curve, respP.curve)
+			assert.Nil(t, res)
+			assert.Nil(t, msg2)
+		}
+	}
+}
+
+func TestBuildResponsePrealloc(t *testing.T) {
+	checkExact := func(t *testing.T, overhead int, out []byte, payload Payload, hasPayload bool) {
+		t.Helper()
+		var payloadLen int
+		if hasPayload {
+			payloadLen = len(MarshalPayload(nil, payload))
+		}
+		wantLen := header.Len + overhead + payloadLen
+		assert.Len(t, out, wantLen)
+		assert.Equal(t, cap(slices.Grow([]byte(nil), wantLen)), cap(out), "WriteMessage reallocated out buffer")
+	}
+
+	for _, flag := range cert.CurveFlags() {
+		curve, ok := cert.CurveByName(flag)
+		require.True(t, ok, flag)
+		t.Run(curve.String(), func(t *testing.T) {
+			ca, _, caKey, _ := ct.NewTestCaCert(cert.Version2, curve, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), nil, nil, nil)
+			pool := cert.NewCAPool()
+			require.NoError(t, pool.AddCA(ca))
+			initCS, _ := newHybridCertState(t, curve, ca, caKey, "initiator", "10.0.0.1/24")
+			respCS, _ := newHybridCertState(t, curve, ca, caKey, "responder", "10.0.0.2/24")
+			v := testVerifier(pool)
+
+			subtype := header.HandshakeIXPSK0
+			if curve.KEM() {
+				subtype = header.HandshakeIX1MLKEM
+			}
+
+			initM, err := NewMachine(cert.Version2, initCS.getCredential, v, func() (uint32, error) { return 1000, nil }, true, subtype)
+			require.NoError(t, err)
+			respM, err := NewMachine(cert.Version2, respCS.getCredential, v, func() (uint32, error) { return 2000, nil }, false, subtype)
+			require.NoError(t, err)
+
+			oh1 := initM.hs.MessageOverhead()
+			msg1, err := initM.Initiate(nil)
+			require.NoError(t, err)
+			checkExact(t, oh1, msg1, Payload{
+				InitiatorIndex: 1000,
+				Time:           uint64(time.Now().UnixNano()),
+				Cert:           initCS.getCredential(cert.Version2).Bytes,
+				CertVersion:    uint32(cert.Version2),
+			}, true)
+
+			// Responder has not read msg1 yet, so MessageOverhead() reflects msg1; after ReadMessage
+			// inside ProcessPacket it advances to msg2. Compare against initM which is now at msg2.
+			oh2 := initM.hs.MessageOverhead()
+			msg2, _, err := respM.ProcessPacket(nil, msg1)
+			require.NoError(t, err)
+			checkExact(t, oh2, msg2, Payload{
+				InitiatorIndex: 1000,
+				ResponderIndex: 2000,
+				Time:           uint64(time.Now().UnixNano()),
+				Cert:           respCS.getCredential(cert.Version2).Bytes,
+				CertVersion:    uint32(cert.Version2),
+			}, true)
+
+			if subtype == header.HandshakeIX1MLKEM {
+				oh3 := respM.hs.MessageOverhead()
+				msg3, _, err := initM.ProcessPacket(nil, msg2)
+				require.NoError(t, err)
+				checkExact(t, oh3, msg3, Payload{}, false)
+			}
+		})
+	}
 }

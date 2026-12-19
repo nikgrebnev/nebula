@@ -124,7 +124,18 @@ func (cc *CachedCertificate) String() string {
 // reassemble the actual certificate structure with that in mind.
 // Implementations MUST assert the public key is not in the raw certificate bytes if the passed in public key is not empty.
 func Recombine(v Version, rawCertBytes, publicKey []byte, curve Curve) (Certificate, error) {
-	if publicKey == nil {
+	return recombine(v, rawCertBytes, publicKey, curve, false)
+}
+
+// RecombineValidatedKey is like Recombine, but skips re-validating publicKey as a host key for curve when the caller
+// has already validated it (for example, during Noise ReadMessage on ML-KEM patterns). CA certificates still run full
+// public key validation, and curve mismatches are rejected.
+func RecombineValidatedKey(v Version, rawCertBytes, publicKey []byte, curve Curve) (Certificate, error) {
+	return recombine(v, rawCertBytes, publicKey, curve, true)
+}
+
+func recombine(v Version, rawCertBytes, publicKey []byte, curve Curve, keyValidated bool) (Certificate, error) {
+	if len(publicKey) == 0 {
 		return nil, ErrNoPeerStaticKey
 	}
 
@@ -140,7 +151,11 @@ func Recombine(v Version, rawCertBytes, publicKey []byte, curve Curve) (Certific
 	case VersionPre1, Version1:
 		c, err = unmarshalCertificateV1(rawCertBytes, publicKey)
 	case Version2:
-		c, err = unmarshalCertificateV2(rawCertBytes, publicKey, curve)
+		c, err = unmarshalCertificateV2(rawCertBytes, &HandshakeData{
+			publicKey:     publicKey,
+			expectedCurve: curve,
+			validated:     keyValidated,
+		})
 	default:
 		return nil, ErrUnknownVersion
 	}
@@ -150,18 +165,18 @@ func Recombine(v Version, rawCertBytes, publicKey []byte, curve Curve) (Certific
 	}
 
 	if c.Curve() != curve {
-		return nil, fmt.Errorf("certificate curve %s does not match expected %s", c.Curve().String(), curve.String())
+		return nil, ErrUnexpectedCurve
 	}
 
 	return c, nil
 }
 
 // CalculateAlternateFingerprint calculates a 2nd fingerprint representation for certificates on curves whose
-// signatures have a second valid encoding, such as P256.
+// signatures have a second valid encoding and are included in the fingerprint, such as P256.
 // CAPool blocklist testing through `VerifyCertificate` and `VerifyCachedCertificate` automatically performs this step.
 func CalculateAlternateFingerprint(c Certificate) (string, error) {
 	ci := curves[c.Curve()]
-	if ci == nil || ci.alternateSignature == nil {
+	if ci == nil || !ci.signatureInFingerprint || ci.alternateSignature == nil {
 		return "", nil
 	}
 

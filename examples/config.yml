@@ -590,16 +590,17 @@ logging:
   # Not reloadable.
   #cached_packets: 100
 
-  # fragment says when handshake messages are sent as fragments, each small enough for the IPv6 minimum MTU, so
-  # certificates bigger than one packet do not depend on IP fragmentation. auto fragments a message too big for one
-  # packet and answers fragments with fragments, always fragments every message, never sends every message as one
-  # packet however big and drops fragments from others rather than reassembling them. See
-  # docs/fragmented-handshakes.md. Reloadable.
-  #fragment: auto
-
-  # repair_delay is how long repair fragments trail the data fragments of a fragmented message. It defaults to a
-  # tenth of try_interval. Reloadable.
+  # repair_delay is how long repair fragments trail the data fragments of a fragmented KEM handshake message.
+  # It defaults to a tenth of try_interval. Reloadable.
   #repair_delay: 10ms
+
+  # max_pending_responders bounds how many inbound KEM handshakes may wait for msg3 at once.
+  # Not reloadable.
+  #max_pending_responders: 1024
+
+  # max_responders_per_peer bounds how many inbound KEM handshakes any single CA-verified peer
+  # may hold waiting for msg3 at once. Not reloadable.
+  #max_responders_per_peer: 8
 
 # Tunnel manager settings
 #tunnels:
