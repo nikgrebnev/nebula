@@ -155,65 +155,103 @@ func comparePrefixes(a, b netip.Prefix) int {
 	return 0
 }
 
-// collectUnderlayPrefixes gathers all live IPv4 underlay remotes for Nebula
-// lighthouses, static hosts, and active/pending peers so they remain reachable
-// via the physical gateway when split-default VPN routing and PF killswitch are on.
+// collectUnderlayPrefixes gathers the IPv4 underlay endpoints actually needed
+// for Nebula's control, relay, exit-node, and direct-tunnel fabric so they remain
+// reachable via the physical gateway when split-default VPN routing and PF
+// killswitch are on, without hijacking peers' Reported interface aliases (web
+// VIPs or remote Docker bridges) into /32 underlay bypass routes.
 func collectUnderlayPrefixes(ctrl *Control) []netip.Prefix {
 	if ctrl == nil || ctrl.f == nil {
 		return nil
 	}
 	var addrs []netip.AddrPort
+	essentialVPNIPs := make(map[netip.Addr]struct{})
 	for _, lh := range ctrl.Lighthouses() {
 		addrs = append(addrs, lh.Addrs...)
+		if lh.VpnAddr.IsValid() {
+			essentialVPNIPs[lh.VpnAddr] = struct{}{}
+		}
 	}
 	if ctrl.f.hostMap != nil {
 		for _, h := range ctrl.ListHostmapHosts(false) {
-			if h.CurrentRemote.IsValid() {
+			if h.CurrentRemote.IsValid() && !h.PinnedRelay.IsValid() {
 				addrs = append(addrs, h.CurrentRemote)
 			}
-			addrs = append(addrs, h.RemoteAddrs...)
 		}
 	}
 	if ctrl.f.handshakeManager != nil {
 		for _, h := range ctrl.ListHostmapHosts(true) {
-			addrs = append(addrs, h.RemoteAddrs...)
+			if h.CurrentRemote.IsValid() {
+				addrs = append(addrs, h.CurrentRemote)
+			}
 		}
 	}
-	if ctrl.f.lightHouse != nil {
-		addrs = append(addrs, collectLighthouseCachedRemotes(ctrl.f.lightHouse)...)
-		if ctrl.f.exitClient != nil {
-			addrs = append(addrs, collectExitNodeUnderlayRemotes(ctrl.f.lightHouse, ctrl.f.exitClient)...)
+	if lh := ctrl.f.lightHouse; lh != nil {
+		if lhs := lh.lighthouses.Load(); lhs != nil {
+			for _, ip := range *lhs {
+				if ip.IsValid() {
+					essentialVPNIPs[ip] = struct{}{}
+				}
+			}
 		}
+		if relays := lh.relaysForMe.Load(); relays != nil {
+			for _, r := range *relays {
+				if r.IsValid() {
+					essentialVPNIPs[r] = struct{}{}
+				}
+			}
+		}
+		if ctrl.f.exitClient != nil {
+			for _, exitIP := range collectExitNodeVPNIPs(ctrl.f.exitClient.Snapshot(time.Now())) {
+				essentialVPNIPs[exitIP] = struct{}{}
+			}
+		}
+		addrs = append(addrs, collectEssentialPeerRemotes(lh, essentialVPNIPs)...)
 	}
 	return collectUnderlayPrefixesFromAddrs(addrs, ctrl.f.myVpnNetworks)
 }
 
-// collectExitNodeUnderlayRemotes queries the lighthouse cache for every
-// configured or discovered exit_client node (including split-route vias) so
-// exit node public IPs remain in PF <nebula_peers> and underlay routes even
-// while their tunnels are re-establishing after an interface switch.
-func collectExitNodeUnderlayRemotes(lh *LightHouse, ec *exitClient) []netip.AddrPort {
-	if lh == nil || ec == nil {
+// collectEssentialPeerRemotes looks up static_host_map and lighthouse-Learned
+// UDP endpoints for essential infrastructure peers (lighthouses, configured
+// relays, and exit_client nodes), intentionally ignoring Reported interface
+// aliases so remote web VIPs or Docker bridge IPs never become /32 bypass routes.
+func collectEssentialPeerRemotes(lh *LightHouse, essentialVPNIPs map[netip.Addr]struct{}) []netip.AddrPort {
+	if lh == nil || len(essentialVPNIPs) == 0 {
 		return nil
 	}
-	lh.RLock()
-	hasMap := lh.addrMap != nil
-	lh.RUnlock()
-	if !hasMap {
-		return nil
+	var staticList map[netip.Addr]struct{}
+	if sl := lh.staticList.Load(); sl != nil {
+		staticList = *sl
 	}
 
+	lh.RLock()
+	hasMap := lh.addrMap != nil
+	lists := make([]struct {
+		rl       *RemoteList
+		isStatic bool
+	}, 0, len(essentialVPNIPs))
+	if hasMap {
+		for vpnIP := range essentialVPNIPs {
+			if rl := lh.addrMap[vpnIP]; rl != nil {
+				_, isStatic := staticList[vpnIP]
+				lists = append(lists, struct {
+					rl       *RemoteList
+					isStatic bool
+				}{rl: rl, isStatic: isStatic})
+			}
+		}
+	}
+	lh.RUnlock()
+
 	var out []netip.AddrPort
-	for _, exitIP := range collectExitNodeVPNIPs(ec.Snapshot(time.Now())) {
-		rl := lh.QueryCache([]netip.Addr{exitIP})
-		if rl == nil {
+	for _, item := range lists {
+		if item.isStatic {
+			out = append(out, item.rl.CopyAddrs(nil)...)
 			continue
 		}
-		out = append(out, rl.CopyAddrs(nil)...)
-		if cm := rl.CopyCache(); cm != nil {
+		if cm := item.rl.CopyCache(); cm != nil {
 			for _, entry := range *cm {
 				out = append(out, entry.Learned...)
-				out = append(out, entry.Reported...)
 			}
 		}
 	}
@@ -244,23 +282,6 @@ func collectExitNodeVPNIPs(snap ExitClientSnapshot) []netip.Addr {
 		if !sr.Direct {
 			add(sr.Via)
 		}
-	}
-	return out
-}
-
-func collectLighthouseCachedRemotes(lh *LightHouse) []netip.AddrPort {
-	lh.RLock()
-	lists := make([]*RemoteList, 0, len(lh.addrMap))
-	for _, rl := range lh.addrMap {
-		if rl != nil {
-			lists = append(lists, rl)
-		}
-	}
-	lh.RUnlock()
-
-	var out []netip.AddrPort
-	for _, rl := range lists {
-		out = append(out, rl.CopyAddrs(nil)...)
 	}
 	return out
 }
@@ -371,25 +392,51 @@ func parseDarwinPFToken(out string) string {
 	return ""
 }
 
-// parseDarwinDirectLinkNets extracts directly-connected (`link#N`) IPv4 subnets
-// from `netstat -rn -f inet` so underlay routes never clobber LAN interface routes.
-func parseDarwinDirectLinkNets(out string) []netip.Prefix {
-	seen := make(map[netip.Prefix]struct{})
-	var res []netip.Prefix
+type darwinRouteSnapshot struct {
+	directLinks []netip.Prefix
+	prefixGWs   map[netip.Prefix]string
+}
+
+// parseDarwinRoutes parses the full IPv4 routing table from `netstat -rn -f inet`
+// into connected `link#` subnets and an exact prefix -> kernel gateway map.
+func parseDarwinRoutes(out string) darwinRouteSnapshot {
+	snap := darwinRouteSnapshot{
+		prefixGWs: make(map[netip.Prefix]string),
+	}
+	seenLinks := make(map[netip.Prefix]struct{})
 	for _, line := range strings.Split(out, "\n") {
 		fields := strings.Fields(line)
-		if len(fields) < 2 || !strings.HasPrefix(fields[1], "link#") {
+		if len(fields) < 2 {
 			continue
 		}
-		if pfx, ok := parseBSDNetstatCIDR(fields[0]); ok && pfx.Addr().Is4() && pfx.Bits() > 0 {
-			if _, dup := seen[pfx]; !dup {
-				seen[pfx] = struct{}{}
-				res = append(res, pfx)
+		gw := fields[1]
+		if len(fields) >= 3 && strings.Contains(fields[2], "L") && !strings.HasPrefix(gw, "link#") {
+			// Skip ARP/link-layer cache rows (flag L) so MAC entries never shadow
+			// real subnet/gateway or link# routes for the same destination.
+			continue
+		}
+		pfx, ok := parseBSDNetstatCIDR(fields[0])
+		if !ok || !pfx.Addr().Is4() || pfx.Bits() == 0 {
+			continue
+		}
+		if prev, exists := snap.prefixGWs[pfx]; !exists || (!strings.HasPrefix(prev, "link#") && strings.HasPrefix(gw, "link#")) {
+			snap.prefixGWs[pfx] = gw
+		}
+		if strings.HasPrefix(gw, "link#") {
+			if _, dup := seenLinks[pfx]; !dup {
+				seenLinks[pfx] = struct{}{}
+				snap.directLinks = append(snap.directLinks, pfx)
 			}
 		}
 	}
-	slices.SortFunc(res, comparePrefixes)
-	return res
+	slices.SortFunc(snap.directLinks, comparePrefixes)
+	return snap
+}
+
+// parseDarwinDirectLinkNets extracts directly-connected (`link#N`) IPv4 subnets
+// from `netstat -rn -f inet` so underlay routes never clobber LAN interface routes.
+func parseDarwinDirectLinkNets(out string) []netip.Prefix {
+	return parseDarwinRoutes(out).directLinks
 }
 
 // isPrefixCoveredByDirectLinks reports whether p falls within any directly-connected
@@ -441,14 +488,33 @@ func parseDarwinDNSOutput(out string) (servers []string, isEmpty bool, err error
 	return servers, false, nil
 }
 
-// parseBSDNetstatCIDR converts macOS netstat shorthand CIDRs like "192.168.0/24"
-// or "10/8" as well as full "192.168.0.0/24" into canonical netip.Prefix values.
+// parseBSDNetstatCIDR converts macOS netstat shorthand CIDRs like "192.168.0/24",
+// "10/8", slash-less classful networks like "192.168.0", "172.20", "127", or
+// 4-octet host addresses like "127.0.0.1" into canonical netip.Prefix values.
 func parseBSDNetstatCIDR(raw string) (netip.Prefix, bool) {
 	if p, err := netip.ParsePrefix(raw); err == nil {
 		return p.Masked(), true
 	}
 	slash := strings.IndexByte(raw, '/')
-	if slash <= 0 {
+	if slash < 0 {
+		if addr, err := netip.ParseAddr(raw); err == nil && addr.Is4() {
+			return netip.PrefixFrom(addr, 32), true
+		}
+		octets := strings.Split(raw, ".")
+		if len(octets) < 1 || len(octets) > 3 {
+			return netip.Prefix{}, false
+		}
+		bits := len(octets) * 8
+		for len(octets) < 4 {
+			octets = append(octets, "0")
+		}
+		p, err := netip.ParsePrefix(fmt.Sprintf("%s/%d", strings.Join(octets, "."), bits))
+		if err != nil {
+			return netip.Prefix{}, false
+		}
+		return p.Masked(), true
+	}
+	if slash == 0 {
 		return netip.Prefix{}, false
 	}
 	ipPart := raw[:slash]

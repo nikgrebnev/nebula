@@ -304,6 +304,25 @@ func NewInterface(ctx context.Context, c *InterfaceConfig) (*Interface, error) {
 	return ifce, nil
 }
 
+// ResetDirectRecoveryAndWakePathProbes resets relay-to-direct recovery backoff
+// and path-probe cooldowns across active peers after a local network change or
+// UDP socket rebind, then wakes the connection manager loop to probe promptly.
+func (f *Interface) ResetDirectRecoveryAndWakePathProbes() {
+	if f == nil {
+		return
+	}
+	if f.hostMap != nil {
+		f.hostMap.ForEachVpnAddr(func(hi *HostInfo) {
+			if hi != nil {
+				hi.resetDirectRecoveryAndWakeProbe()
+			}
+		})
+	}
+	if f.connectionManager != nil {
+		f.connectionManager.wakeAfterNetworkChange()
+	}
+}
+
 // activate creates the interface on the host. After the interface is created, any
 // other services that want to bind listeners to its IP may do so successfully. However,
 // the interface isn't going to process anything until run() is called.

@@ -298,6 +298,9 @@ func (c *Control) RebindUDPServer() {
 	// Let the main interface know that we rebound so that underlying tunnels know to trigger punches from their remotes
 	c.f.rebindEpoch.Add(1)
 
+	// Immediately wake direct-path recovery and path probes for active/relay-only peers.
+	c.f.ResetDirectRecoveryAndWakePathProbes()
+
 	// Refresh host underlay routes and PF killswitch in-place if the VPN panel is active.
 	if c.f.vpnPanel != nil {
 		c.f.vpnPanel.OnNetworkChange()

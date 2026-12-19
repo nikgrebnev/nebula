@@ -84,6 +84,10 @@ type connectionManager struct {
 	bulkBgBusy        bool
 	bulkCtx           context.Context
 
+	// rebindWakeCh wakes the connection manager loop after a local network change
+	// or UDP socket rebind so direct-recovery probes and path probes run promptly.
+	rebindWakeCh chan struct{}
+
 	l *slog.Logger
 }
 
@@ -113,6 +117,7 @@ func newConnectionManagerFromConfig(l *slog.Logger, c *config.C, hm *HostMap, p 
 		checkInterval:           checkInterval,
 		pendingDeletionInterval: pendingDeletionInterval,
 		trafficTimer:            NewLockingTimerWheel[uint32](minDuration, maxDuration),
+		rebindWakeCh:            make(chan struct{}, 1),
 	}
 
 	cm.reload(c, nil, true)
@@ -282,6 +287,45 @@ func (cm *connectionManager) getAndResetTrafficCheck(h *HostInfo, now time.Time)
 	return in, out
 }
 
+func (cm *connectionManager) wakeAfterNetworkChange() {
+	if cm == nil || cm.rebindWakeCh == nil {
+		return
+	}
+	select {
+	case cm.rebindWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (cm *connectionManager) runRebindRecoverySweep(nb, out []byte, now time.Time) {
+	if cm.hostMap == nil {
+		return
+	}
+	var hosts []*HostInfo
+	cm.hostMap.RLock()
+	for _, hi := range cm.hostMap.Hosts {
+		if hi != nil {
+			hosts = append(hosts, hi)
+		}
+	}
+	cm.hostMap.RUnlock()
+
+	for _, hi := range hosts {
+		if hi.ConnectionState == nil || len(hi.vpnAddrs) == 0 {
+			continue
+		}
+		if cm.relayDirectRetryInterval.Load() > 0 && cm.pathRecheckInterval.Load() == 0 &&
+			(!hi.GetRemote().IsValid() || (hi.PinnedRelay().IsValid() && hi.allDirectLegsDead())) &&
+			len(hi.relayState.CopyRelayIps()) > 0 {
+			cm.maybeRetryDirectForRelayOnly(hi, nb, out, now)
+		}
+		if cm.pathProbeInterval.Load() > 0 &&
+			(hi.PinnedRelay().IsValid() || (hi.state.Load()&(stateIn|stateOut) != 0) || (!hi.lastUsed.IsZero() && now.Sub(hi.lastUsed) <= 2*cm.checkInterval)) {
+			cm.maybePathProbe(hi, nb, out, now, false)
+		}
+	}
+}
+
 func (cm *connectionManager) Start(ctx context.Context) {
 	cm.bulkBgMu.Lock()
 	cm.bulkCtx = ctx
@@ -298,6 +342,9 @@ func (cm *connectionManager) Start(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+
+		case <-cm.rebindWakeCh:
+			cm.runRebindRecoverySweep(nb, out, time.Now())
 
 		case now := <-clockSource.C:
 			cm.trafficTimer.Advance(now)
@@ -1460,12 +1507,13 @@ func (cm *connectionManager) maybeRetryDirectForRelayOnly(hostinfo *HostInfo, nb
 	tries := hostinfo.relayDirectTries
 	last := hostinfo.relayDirectLastAt
 	pending := hostinfo.relayDirectPendingQuery
+	immediate := hostinfo.relayDirectImmediate
 	hostinfo.probeMu.Unlock()
 
 	// If a lighthouse query triggered by an earlier pass just brought back a
-	// permitted public underlay address, run the direct-recovery handshake right
-	// away without waiting another backoff interval.
-	if !(pending && hasPub) {
+	// permitted public underlay address, or a local network change just reset
+	// recovery backoff, run direct-recovery right away without waiting 3m.
+	if !(pending && hasPub) && !immediate {
 		anchor := hostinfo.pathCheckedAt
 		if last.After(anchor) {
 			anchor = last
@@ -1498,6 +1546,7 @@ func (cm *connectionManager) maybeRetryDirectForRelayOnly(hostinfo *HostInfo, nb
 		}
 		hostinfo.relayDirectLastAt = now
 		hostinfo.relayDirectPendingQuery = true
+		hostinfo.relayDirectImmediate = false
 		hostinfo.probeMu.Unlock()
 
 		cm.intf.lightHouse.QueryServer(hostinfo.vpnAddrs[0])
@@ -1514,6 +1563,7 @@ func (cm *connectionManager) maybeRetryDirectForRelayOnly(hostinfo *HostInfo, nb
 	}
 	hostinfo.relayDirectLastAt = now
 	hostinfo.relayDirectPendingQuery = false
+	hostinfo.relayDirectImmediate = false
 	hostinfo.probeMu.Unlock()
 
 	var from string
@@ -1566,21 +1616,24 @@ func (cm *connectionManager) maybePunchDirectForPinnedRelay(hostinfo *HostInfo, 
 	hostinfo.probeMu.Lock()
 	tries := hostinfo.relayDirectTries
 	last := hostinfo.relayDirectLastAt
+	immediate := hostinfo.relayDirectImmediate
 	hostinfo.probeMu.Unlock()
 
-	anchor := hostinfo.pathCheckedAt
-	if last.After(anchor) {
-		anchor = last
-	}
-	if anchor.IsZero() {
-		return
-	}
-	wait := relayDirectBackoff(base, tries)
-	if len(cm.intf.myVpnAddrs) > 0 && cm.intf.myVpnAddrs[0].Compare(hostinfo.vpnAddrs[0]) > 0 {
-		wait += relayDirectHighPeerJitter
-	}
-	if now.Sub(anchor) < wait {
-		return
+	if !immediate {
+		anchor := hostinfo.pathCheckedAt
+		if last.After(anchor) {
+			anchor = last
+		}
+		if anchor.IsZero() {
+			return
+		}
+		wait := relayDirectBackoff(base, tries)
+		if len(cm.intf.myVpnAddrs) > 0 && cm.intf.myVpnAddrs[0].Compare(hostinfo.vpnAddrs[0]) > 0 {
+			wait += relayDirectHighPeerJitter
+		}
+		if now.Sub(anchor) < wait {
+			return
+		}
 	}
 
 	hostinfo.probeMu.Lock()
@@ -1589,6 +1642,7 @@ func (cm *connectionManager) maybePunchDirectForPinnedRelay(hostinfo *HostInfo, 
 	}
 	attempt := hostinfo.relayDirectTries
 	hostinfo.relayDirectLastAt = now
+	hostinfo.relayDirectImmediate = false
 	hostinfo.probeMu.Unlock()
 
 	if hostinfo.ConnectionState != nil && len(nb) > 0 && len(out) > 0 {

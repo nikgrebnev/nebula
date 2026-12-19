@@ -428,34 +428,65 @@ func (d *darwinVpnOSDriver) disablePFLocked() {
 }
 
 func (d *darwinVpnOSDriver) reconcileUnderlayRoutesLocked(desired []netip.Prefix, gw netip.Addr) error {
-	directLinks := d.queryDirectLinkNets()
+	snapshot := d.queryDarwinRoutes()
 	wantSet := make(map[string]struct{}, len(desired))
 	for _, p := range desired {
-		if isPrefixCoveredByDirectLinks(directLinks, p) {
+		if isPrefixCoveredByDirectLinks(snapshot.directLinks, p) {
 			continue
 		}
 		wantSet[p.String()] = struct{}{}
 	}
 	kept := make([]string, 0, len(d.state.UnderlayRoutes))
+	present := make(map[string]struct{}, len(d.state.UnderlayRoutes))
 	for _, old := range d.state.UnderlayRoutes {
 		if _, keep := wantSet[old]; !keep {
-			d.deleteUnderlayRouteLocked(old, directLinks)
+			d.deleteUnderlayRouteLocked(old, snapshot)
 			delete(d.state.UnderlayRouteGWs, old)
 		} else {
 			kept = append(kept, old)
+			present[old] = struct{}{}
 		}
 	}
 	d.state.UnderlayRoutes = kept
 
 	gwStr := gw.String()
+	if d.state.UnderlayRouteGWs == nil {
+		d.state.UnderlayRouteGWs = make(map[string]string)
+	}
+	record := func(cidr string) {
+		if _, ok := present[cidr]; !ok {
+			d.state.UnderlayRoutes = append(d.state.UnderlayRoutes, cidr)
+			present[cidr] = struct{}{}
+		}
+		d.state.UnderlayRouteGWs[cidr] = gwStr
+	}
+
 	for _, p := range desired {
-		if isPrefixCoveredByDirectLinks(directLinks, p) {
+		if isPrefixCoveredByDirectLinks(snapshot.directLinks, p) {
 			continue
 		}
-		cidr := p.String()
-		d.deleteUnderlayRouteLocked(cidr, directLinks)
-		d.state.UnderlayRoutes = removeRouteEntry(d.state.UnderlayRoutes, cidr)
-		delete(d.state.UnderlayRouteGWs, cidr)
+		norm := p.Masked()
+		cidr := norm.String()
+		if curGW, inTable := snapshot.prefixGWs[norm]; inTable {
+			if curGW == gwStr {
+				record(cidr)
+				continue
+			}
+			if strings.HasPrefix(curGW, "link#") {
+				continue
+			}
+			if curAddr, err := netip.ParseAddr(curGW); err == nil && curAddr.Is4() {
+				chOut, chErr := d.runCmd("route", "-n", "change", "-net", cidr, gwStr)
+				if chErr == nil {
+					record(cidr)
+					continue
+				}
+				if !strings.Contains(chOut, "not in table") {
+					return fmt.Errorf("change underlay route %s via %s: %w (%s)", cidr, gwStr, chErr, strings.TrimSpace(chOut))
+				}
+			}
+		}
+
 		if out, err := d.runCmd("route", "-n", "add", "-net", cidr, gwStr); err != nil {
 			if strings.Contains(out, "File exists") {
 				if chOut, chErr := d.runCmd("route", "-n", "change", "-net", cidr, gwStr); chErr != nil {
@@ -465,37 +496,43 @@ func (d *darwinVpnOSDriver) reconcileUnderlayRoutesLocked(desired []netip.Prefix
 				return fmt.Errorf("add underlay route %s via %s: %w (%s)", cidr, gwStr, err, strings.TrimSpace(out))
 			}
 		}
-		d.state.UnderlayRoutes = append(d.state.UnderlayRoutes, cidr)
-		if d.state.UnderlayRouteGWs == nil {
-			d.state.UnderlayRouteGWs = make(map[string]string)
-		}
-		d.state.UnderlayRouteGWs[cidr] = gwStr
+		record(cidr)
 	}
 	return nil
 }
 
 // deleteUnderlayRouteLocked removes a previously installed underlay route
-// without ever deleting a macOS connected link# interface route. Passing the
-// recorded gateway restricts BSD route(8) to that gateway; when no gateway is
-// recorded (legacy state), any prefix covered by directLinks is skipped.
-func (d *darwinVpnOSDriver) deleteUnderlayRouteLocked(cidr string, directLinks []netip.Prefix) {
+// without ever deleting a macOS connected link# interface route or non-IPv4
+// interface route. On BSD routing tables `route delete -net <cidr> <oldgw>`
+// still removes a `link#` radix entry matching `<cidr>`, so we consult the
+// live kernel routing snapshot first and only delete when the kernel currently
+// holds an IPv4 gateway route for `<cidr>`.
+func (d *darwinVpnOSDriver) deleteUnderlayRouteLocked(cidr string, snapshot darwinRouteSnapshot) {
 	p, parseErr := netip.ParsePrefix(cidr)
-	covered := parseErr == nil && isPrefixCoveredByDirectLinks(directLinks, p.Masked())
+	if parseErr != nil || !p.IsValid() || !p.Addr().Is4() {
+		return
+	}
+	norm := p.Masked()
+	if isExactDirectLink(snapshot.directLinks, norm) {
+		return
+	}
 
-	gw := ""
+	curGW, ok := snapshot.prefixGWs[norm]
+	if !ok || strings.HasPrefix(curGW, "link#") {
+		return
+	}
+	curGWAddr, err := netip.ParseAddr(curGW)
+	if err != nil || !curGWAddr.Is4() {
+		return
+	}
+
+	delGW := curGWAddr.String()
 	if d.state.UnderlayRouteGWs != nil {
-		if parsed, err := netip.ParseAddr(d.state.UnderlayRouteGWs[cidr]); err == nil && parsed.Is4() {
-			gw = parsed.String()
+		if recorded, err := netip.ParseAddr(d.state.UnderlayRouteGWs[cidr]); err == nil && recorded.Is4() && recorded.String() == delGW {
+			delGW = recorded.String()
 		}
 	}
-	if gw != "" {
-		_, _ = d.runCmd("route", "-n", "delete", "-net", cidr, gw)
-		return
-	}
-	if covered {
-		return
-	}
-	_, _ = d.runCmd("route", "-n", "delete", "-net", cidr)
+	_, _ = d.runCmd("route", "-n", "delete", "-net", cidr, delGW)
 }
 
 func (d *darwinVpnOSDriver) reconcileTunnelRoutesLocked(req vpnOSApplyRequest) error {
@@ -636,19 +673,18 @@ func (d *darwinVpnOSDriver) Restore() error {
 }
 
 func (d *darwinVpnOSDriver) restoreLocked() error {
-	if !d.active && !fileExists(d.statePath()) && !fileExists(d.pfTokenPath()) {
+	if !d.active && !fileExists(d.statePath()) && !fileExists(d.pfTokenPath()) &&
+		!d.state.PFActive && !d.state.DefaultRoutes && !d.state.DNSModified &&
+		len(d.state.UnderlayRoutes) == 0 && len(d.state.TunnelRoutes) == 0 {
 		return nil
 	}
 	d.deleteDefaultTunnelRoutesLocked()
 	for _, cidr := range d.state.TunnelRoutes {
 		_, _ = d.runCmd("route", "-n", "delete", "-net", cidr)
 	}
-	directLinks := d.queryDirectLinkNets()
+	snapshot := d.queryDarwinRoutes()
 	for _, cidr := range d.state.UnderlayRoutes {
-		if p, err := netip.ParsePrefix(cidr); err == nil && isExactDirectLink(directLinks, p.Masked()) {
-			continue
-		}
-		d.deleteUnderlayRouteLocked(cidr, directLinks)
+		d.deleteUnderlayRouteLocked(cidr, snapshot)
 	}
 	d.restoreDNSLocked()
 	d.disablePFLocked()
@@ -739,12 +775,12 @@ func (d *darwinVpnOSDriver) persistStateLocked() error {
 	return os.Rename(tmp, d.statePath())
 }
 
-func (d *darwinVpnOSDriver) queryDirectLinkNets() []netip.Prefix {
+func (d *darwinVpnOSDriver) queryDarwinRoutes() darwinRouteSnapshot {
 	out, err := d.runCmd("netstat", "-rn", "-f", "inet")
 	if err != nil {
-		return nil
+		return darwinRouteSnapshot{}
 	}
-	return parseDarwinDirectLinkNets(out)
+	return parseDarwinRoutes(out)
 }
 
 func mergeIPv4Prefixes(a, b, c []netip.Prefix) []netip.Prefix {

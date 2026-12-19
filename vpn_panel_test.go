@@ -554,6 +554,29 @@ func TestVpnPanel_PFAndUnderlayCollection(t *testing.T) {
 		assert.True(t, isPrefixCoveredByDirectLinks(links, netip.MustParsePrefix("10.1.2.3/32")))
 		assert.False(t, isPrefixCoveredByDirectLinks(links, netip.MustParsePrefix("192.168.0.0/16")), "broader supernet must not be suppressed by /24 link route")
 		assert.False(t, isPrefixCoveredByDirectLinks(links, netip.MustParsePrefix("8.8.8.8/32")))
+
+		snap := parseDarwinRoutes(
+			"0/1                utun100            UScg              utun100\n" +
+				"default            172.20.1.1         UGScg                 en8\n" +
+				"127                127.0.0.1          UCS                   lo0\n" +
+				"169.254            link#23            UCS                   en8\n" +
+				"172.20             172.20.1.1         UGSc                  en8\n" +
+				"172.20.1/24        link#23            UCS                   en8\n" +
+				"172.20.1.1/32      link#23            UCS                   en8\n" +
+				"172.20.1.1         52:ff:20:40:14:f0  UHLWIi                en8\n" +
+				"192.168.0          172.20.1.1         UGSc                  en8\n" +
+				"192.168.15         utun100            USc               utun100\n",
+		)
+		assert.Equal(t, []netip.Prefix{
+			netip.MustParsePrefix("169.254.0.0/16"),
+			netip.MustParsePrefix("172.20.1.0/24"),
+			netip.MustParsePrefix("172.20.1.1/32"),
+		}, snap.directLinks)
+		assert.Equal(t, "link#23", snap.prefixGWs[netip.MustParsePrefix("172.20.1.1/32")], "ARP MAC row must never overwrite link#23")
+		assert.Equal(t, "172.20.1.1", snap.prefixGWs[netip.MustParsePrefix("192.168.0.0/24")])
+		assert.Equal(t, "172.20.1.1", snap.prefixGWs[netip.MustParsePrefix("172.20.0.0/16")])
+		assert.Equal(t, "utun100", snap.prefixGWs[netip.MustParsePrefix("192.168.15.0/24")])
+		assert.Equal(t, "utun100", snap.prefixGWs[netip.MustParsePrefix("0.0.0.0/1")])
 	})
 
 	t.Run("bypass_cidrs rejects Is4In6 and /0 prefixes and PF guards /0 and Is4In6", func(t *testing.T) {
@@ -1127,6 +1150,110 @@ func TestCollectUnderlayPrefixes_IncludesCachedExitNodes(t *testing.T) {
 		netip.MustParsePrefix("135.181.91.94/32"),
 		netip.MustParsePrefix("185.51.63.89/32"),
 		netip.MustParsePrefix("188.243.53.138/32"),
+	}, got)
+}
+
+func TestVpnPanel_CollectUnderlayPrefixes_ExcludesReportedAliasesAndDockerBridges(t *testing.T) {
+	l := test.NewLogger()
+	allowAll := func(netip.Addr, *V4AddrPort) bool { return true }
+
+	lhVPN := netip.MustParseAddr("10.42.0.1")
+	relayVPN := netip.MustParseAddr("10.42.0.2")
+	exitVPN := netip.MustParseAddr("10.42.0.3")
+	webServerVPN := netip.MustParseAddr("10.42.0.50")
+	relayedPeerVPN := netip.MustParseAddr("10.42.0.51")
+
+	lh := newTestLighthouse()
+	lh.myVpnNetworks = []netip.Prefix{netip.MustParsePrefix("10.42.0.0/24")}
+	configLH := []netip.Addr{lhVPN}
+	lh.configLighthouses.Store(&configLH)
+	lh.lighthouses.Store(&configLH)
+	relays := []netip.Addr{relayVPN}
+	lh.relaysForMe.Store(&relays)
+	staticSet := map[netip.Addr]struct{}{
+		lhVPN:    {},
+		relayVPN: {},
+	}
+	lh.staticList.Store(&staticSet)
+
+	// Static lighthouse & static relay entries in addrMap.
+	lhRL := lh.QueryCache([]netip.Addr{lhVPN})
+	lhRL.unlockedPrependV4(netip.MustParseAddr("10.42.0.99"), netAddrToProtoV4AddrPort(netip.MustParseAddr("203.0.113.10"), 4242))
+	relayRL := lh.QueryCache([]netip.Addr{relayVPN})
+	relayRL.unlockedPrependV4(netip.MustParseAddr("10.42.0.99"), netAddrToProtoV4AddrPort(netip.MustParseAddr("203.0.113.11"), 4242))
+
+	// Exit node has one Learned public UDP endpoint AND Reported web VIPs / Docker bridges.
+	exitRL := lh.QueryCache([]netip.Addr{exitVPN})
+	exitRL.LearnRemote(lhVPN, netip.MustParseAddrPort("135.181.91.94:4242"))
+	exitRL.unlockedSetV4(lhVPN, exitVPN, []*V4AddrPort{
+		newIp4AndPortFromString("77.234.200.4:4242"),
+		newIp4AndPortFromString("172.17.0.1:4242"),
+	}, allowAll)
+
+	// Non-essential web server peer has Reported public VIPs & Docker bridges in addrMap.
+	webRL := lh.QueryCache([]netip.Addr{webServerVPN})
+	webRL.LearnRemote(lhVPN, netip.MustParseAddrPort("198.51.100.77:4242"))
+	webRL.unlockedSetV4(lhVPN, webServerVPN, []*V4AddrPort{
+		newIp4AndPortFromString("77.234.200.5:4242"),
+		newIp4AndPortFromString("172.18.0.1:4242"),
+	}, allowAll)
+
+	ec, err := newExitClient(exitClientOptions{
+		Logger: l,
+		Config: ExitClientConfig{
+			Exits: []netip.Addr{exitVPN},
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ec.Close() })
+
+	hm := NewHostMapFromConfig(l, config.NewC(l))
+
+	// Active direct peer (e.g. web server tunnel): only CurrentRemote is included, never RemoteAddrs.
+	directRL := NewRemoteList([]netip.Addr{webServerVPN}, nil)
+	directRL.unlockedSetV4(lhVPN, webServerVPN, []*V4AddrPort{
+		newIp4AndPortFromString("77.234.200.4:4242"),
+		newIp4AndPortFromString("77.234.200.6:4242"),
+		newIp4AndPortFromString("172.17.0.1:4242"),
+	}, allowAll)
+	directHI := &HostInfo{
+		vpnAddrs: []netip.Addr{webServerVPN},
+	}
+	directHI.SetRemotes(directRL)
+	directHI.SetRemote(netip.MustParseAddrPort("198.51.100.88:4242"))
+	hm.Hosts[webServerVPN] = directHI
+
+	// Peer pinned to a relay: CurrentRemote must NOT be included as an active direct endpoint.
+	pinnedRL := NewRemoteList([]netip.Addr{relayedPeerVPN}, nil)
+	pinnedRL.unlockedSetV4(lhVPN, relayedPeerVPN, []*V4AddrPort{
+		newIp4AndPortFromString("77.234.200.9:4242"),
+	}, allowAll)
+	pinnedHI := &HostInfo{
+		vpnAddrs: []netip.Addr{relayedPeerVPN},
+	}
+	pinnedHI.SetRemotes(pinnedRL)
+	pinnedHI.SetRemote(netip.MustParseAddrPort("198.51.100.99:4242"))
+	pinnedHI.pinRelay(relayVPN)
+	hm.Hosts[relayedPeerVPN] = pinnedHI
+
+	ctrl := &Control{
+		f: &Interface{
+			hostMap:       hm,
+			lightHouse:    lh,
+			exitClient:    ec,
+			myVpnAddrs:    []netip.Addr{netip.MustParseAddr("10.42.0.99")},
+			myVpnNetworks: []netip.Prefix{netip.MustParsePrefix("10.42.0.0/24")},
+			l:             l,
+		},
+		l: l,
+	}
+
+	got := collectUnderlayPrefixes(ctrl)
+	assert.Equal(t, []netip.Prefix{
+		netip.MustParsePrefix("135.181.91.94/32"), // exit Learned endpoint
+		netip.MustParsePrefix("198.51.100.88/32"), // active direct CurrentRemote
+		netip.MustParsePrefix("203.0.113.10/32"),  // lighthouse static_host_map
+		netip.MustParsePrefix("203.0.113.11/32"),  // static_host_map relay
 	}, got)
 }
 

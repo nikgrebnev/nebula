@@ -522,6 +522,7 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 				ifce.lightHouse.SendUpdate()
 			}
 			ifce.rebindEpoch.Add(1)
+			ifce.ResetDirectRecoveryAndWakePathProbes()
 		}
 		ifce.vpnPanel = panel
 		ctrl.vpnPanelStart = panel.Start

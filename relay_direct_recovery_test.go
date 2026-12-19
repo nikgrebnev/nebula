@@ -604,3 +604,75 @@ func TestDirectPunch_RefreshesStaleRemotesWithCooldown(t *testing.T) {
 	require.Len(t, lh.queryChan, 1, "must query lighthouse again once 30s cooldown expires")
 	assert.Equal(t, peer, <-lh.queryChan)
 }
+
+func Test_ResetDirectRecoveryAndWakePathProbes(t *testing.T) {
+	l := test.NewLogger()
+	myIP := netip.MustParseAddr("10.0.0.10")
+	peerIP := netip.MustParseAddr("10.0.0.35")
+	relayIP := netip.MustParseAddr("10.0.0.1")
+	allowAll := func(netip.Addr, *V4AddrPort) bool { return true }
+
+	hm := newHostMap(l)
+	lh := newTestLighthouse()
+	hsm := NewHandshakeManager(l, hm, lh, &udp.NoopConn{}, defaultHandshakeConfig)
+	cm := &connectionManager{
+		l:            l,
+		hostMap:      hm,
+		rebindWakeCh: make(chan struct{}, 1),
+	}
+	cm.relayDirectRetryInterval.Store(int64(3 * time.Minute))
+	f := &Interface{
+		l:                 l,
+		myVpnAddrs:        []netip.Addr{myIP},
+		hostMap:           hm,
+		lightHouse:        lh,
+		handshakeManager:  hsm,
+		connectionManager: cm,
+	}
+	cm.intf = f
+
+	now := time.Now()
+	// Simulate a relay-only tunnel established 5s ago during a cable switch,
+	// already with 2 prior failed attempts and a fresh path-probe timestamp.
+	relayHi := &HostInfo{
+		vpnAddrs:      []netip.Addr{peerIP},
+		pathCheckedAt: now.Add(-5 * time.Second),
+		lastProbeAt:   now.Add(-5 * time.Second),
+		relayState: RelayState{
+			relays:         []netip.Addr{relayIP},
+			relayForByAddr: map[netip.Addr]*Relay{},
+			relayForByIdx:  map[uint32]*Relay{},
+		},
+	}
+	relayHi.relayDirectTries = 2
+	relayHi.relayDirectLastAt = now.Add(-5 * time.Second)
+	rl := NewRemoteList([]netip.Addr{peerIP}, nil)
+	rl.unlockedSetV4(relayIP, peerIP, []*V4AddrPort{
+		newIp4AndPortFromString("198.51.100.43:4242"),
+	}, allowAll)
+	relayHi.SetRemotes(rl)
+	lh.QueryCache([]netip.Addr{peerIP}).unlockedSetV4(relayIP, peerIP, []*V4AddrPort{
+		newIp4AndPortFromString("198.51.100.43:4242"),
+	}, allowAll)
+	hm.Hosts[peerIP] = relayHi
+
+	// Before reset: blocked by 15m backoff (attempt=2) and 5s pathCheckedAt.
+	cm.maybeRetryDirectForRelayOnly(relayHi, nil, nil, now)
+	assert.False(t, hsm.hasPendingVpnAddr(peerIP), "must still wait backoff before network change reset")
+	assert.Equal(t, uint8(2), relayHi.relayDirectTries)
+
+	// Trigger network-change recovery reset (same helper called by onNetworkReapplied and RebindUDPServer).
+	f.ResetDirectRecoveryAndWakePathProbes()
+
+	assert.Equal(t, uint8(0), relayHi.relayDirectTries)
+	assert.True(t, relayHi.relayDirectLastAt.IsZero())
+	assert.True(t, relayHi.lastProbeAt.IsZero(), "path probe cooldown must be cleared")
+	assert.Len(t, cm.rebindWakeCh, 1, "connectionManager must be signaled for immediate sweep")
+
+	// Immediately after reset: fires directOnly recovery handshake without waiting 3m.
+	cm.maybeRetryDirectForRelayOnly(relayHi, nil, nil, now.Add(100*time.Millisecond))
+	hh := hsm.ix.queryVpnIp(peerIP)
+	require.NotNil(t, hh, "must immediately start direct-recovery handshake after rebind reset")
+	assert.True(t, hh.directOnly.Load())
+	assert.Equal(t, uint8(1), relayHi.relayDirectTries)
+}

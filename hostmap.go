@@ -417,6 +417,7 @@ type HostInfo struct {
 	relayDirectTries        uint8
 	relayDirectLastAt       time.Time
 	relayDirectPendingQuery bool
+	relayDirectImmediate    bool
 	lastDirectPunchRx       time.Time
 	lastDirectPunchQuery    time.Time
 	bulkProbe               *bulkProbeState
@@ -1142,6 +1143,21 @@ func (i *HostInfo) buildNetworks(myVpnNetworksTable *bart.Lite, c cert.Certifica
 			i.networks.Insert(nprefix, NetworkTypeVPNPeer)
 		}
 	}
+}
+
+func (i *HostInfo) resetDirectRecoveryAndWakeProbe() {
+	hasDirect := i.GetRemote().IsValid()
+	isPinned := i.PinnedRelay().IsValid()
+	i.probeMu.Lock()
+	i.lastProbeAt = time.Time{}
+	i.lastEmergencyProbeAt = time.Time{}
+	if !hasDirect || isPinned {
+		i.relayDirectTries = 0
+		i.relayDirectLastAt = time.Time{}
+		i.relayDirectPendingQuery = false
+		i.relayDirectImmediate = true
+	}
+	i.probeMu.Unlock()
 }
 
 // logger returns a derived slog.Logger with per-hostinfo fields pre-bound.

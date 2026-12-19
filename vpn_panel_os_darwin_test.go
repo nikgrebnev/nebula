@@ -44,6 +44,7 @@ func TestDarwinVpnOSDriver_AuditFixes(t *testing.T) {
 
 	t.Run("partial underlay route failure cleans up route #1 on initial Apply", func(t *testing.T) {
 		var cmds []string
+		kernelRoutes := []string{"192.168.0/24       link#14            UCS            en0"}
 		d := newTestDarwinDriver(t, func(name string, args ...string) (string, error) {
 			cmd := name + " " + strings.Join(args, " ")
 			cmds = append(cmds, cmd)
@@ -53,9 +54,11 @@ func TestDarwinVpnOSDriver_AuditFixes(t *testing.T) {
 			case name == "networksetup" && len(args) >= 1 && args[0] == "-listnetworkserviceorder":
 				return "(1) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n", nil
 			case name == "netstat":
-				return "192.168.0/24       link#14            UCS            en0\n", nil
-			case name == "route" && len(args) >= 4 && args[1] == "add" && args[3] == "203.0.113.0/24":
+				return strings.Join(kernelRoutes, "\n") + "\n", nil
+			case name == "route" && len(args) >= 5 && args[1] == "add" && args[3] == "203.0.113.0/24":
 				return "route failed", errors.New("exit status 1")
+			case name == "route" && len(args) >= 5 && args[1] == "add" && args[3] == "198.51.100.0/24":
+				kernelRoutes = append(kernelRoutes, "198.51.100.0/24    192.168.0.1        UGSc           en0")
 			}
 			return "", nil
 		})
@@ -69,9 +72,9 @@ func TestDarwinVpnOSDriver_AuditFixes(t *testing.T) {
 			},
 		})
 		require.Error(t, err)
-		// Route #1 was added and then deleted during restoreLocked cleanup.
+		// Route #1 was added and then deleted with its recorded gateway during restoreLocked cleanup.
 		assert.Contains(t, cmds, "route -n add -net 198.51.100.0/24 192.168.0.1")
-		assert.Contains(t, cmds, "route -n delete -net 198.51.100.0/24")
+		assert.Contains(t, cmds, "route -n delete -net 198.51.100.0/24 192.168.0.1")
 		assert.NotContains(t, cmds, "route -n add -net 192.168.0.50/32 192.168.0.1")
 	})
 
@@ -709,7 +712,7 @@ func TestDarwinVpnOSDriver_NeverDeletesConnectedLinkRoutes(t *testing.T) {
 	ignore := goleak.IgnoreCurrent()
 	defer goleak.VerifyNone(t, ignore)
 
-	t.Run("switching from 172.20.1.1 onto 192.168.0.0/24 link#23 never issues bare delete", func(t *testing.T) {
+	t.Run("switching from 172.20.1.1 onto 192.168.0.0/24 link#23 never deletes link# routes and uses zero-flap route change", func(t *testing.T) {
 		gw := "172.20.1.1"
 		iface := "en0"
 		netstatOut := "172.20.1/24        link#14            UCS            en0\n" +
@@ -747,21 +750,72 @@ func TestDarwinVpnOSDriver_NeverDeletesConnectedLinkRoutes(t *testing.T) {
 		assert.Equal(t, "172.20.1.1", d.state.UnderlayRouteGWs["192.168.0.1/32"])
 
 		// Plug en8 into 192.168.0.0/24 (link#23, gw=192.168.0.1).
+		// On macOS BSD routing tables even `route delete -net 192.168.0.0/24 172.20.1.1`
+		// deletes the active `link#23` entry, so link# routes must NEVER be deleted.
 		cmds = nil
 		gw = "192.168.0.1"
 		iface = "en8"
 		netstatOut = "192.168.0/24       link#23            UCS            en8\n" +
-			"192.168.0.1/32     link#23            UCS            en8\n"
+			"192.168.0.1/32     link#23            UCS            en8\n" +
+			"135.181.91.94/32   172.20.1.1         UGSc           en0\n"
 		require.NoError(t, d.Apply(req))
 
-		assert.NotContains(t, cmds, "route -n delete -net 192.168.0.0/24", "must never bare-delete connected link#23 subnet route")
-		assert.NotContains(t, cmds, "route -n delete -net 192.168.0.1/32", "must never bare-delete connected link#23 gateway route")
-		assert.Contains(t, cmds, "route -n delete -net 192.168.0.0/24 172.20.1.1")
-		assert.Contains(t, cmds, "route -n delete -net 192.168.0.1/32 172.20.1.1")
-		assert.Contains(t, cmds, "route -n delete -net 135.181.91.94/32 172.20.1.1")
+		for _, c := range cmds {
+			assert.NotContains(t, c, "192.168.0.0/24", "must never delete or overwrite connected link#23 subnet route")
+			assert.NotContains(t, c, "192.168.0.1/32", "must never delete or overwrite connected link#23 gateway route")
+		}
+		assert.Contains(t, cmds, "route -n change -net 135.181.91.94/32 192.168.0.1", "existing IPv4 GW route should update via zero-flap route change")
+		assert.NotContains(t, cmds, "route -n delete -net 135.181.91.94/32 172.20.1.1")
+		assert.NotContains(t, cmds, "route -n add -net 135.181.91.94/32 192.168.0.1")
+
+		// Re-apply with 135.181.91.94/32 already pointing at 192.168.0.1 must skip delete/change/add.
+		cmds = nil
+		netstatOut = "192.168.0/24       link#23            UCS            en8\n" +
+			"192.168.0.1/32     link#23            UCS            en8\n" +
+			"135.181.91.94/32   192.168.0.1        UGSc           en8\n"
+		require.NoError(t, d.Apply(req))
+		for _, c := range cmds {
+			assert.NotContains(t, c, "135.181.91.94/32", "already-matching underlay route must be a no-op")
+		}
+	})
+
+	t.Run("route change falls back to route add only on not in table and never deletes non-IPv4 routes", func(t *testing.T) {
+		var cmds []string
+		netstatOut := "192.168.0/24       link#23            UCS            en8\n" +
+			"192.168.15         utun100            USc            utun100\n" +
+			"135.181.91.94/32   172.20.1.1         UGSc           en0\n"
+		d := newTestDarwinDriver(t, func(name string, args ...string) (string, error) {
+			cmds = append(cmds, name+" "+strings.Join(args, " "))
+			switch {
+			case name == "route" && len(args) >= 3 && args[1] == "get":
+				return "gateway: 192.168.0.1\ninterface: en8\n", nil
+			case name == "networksetup" && len(args) >= 1 && args[0] == "-listnetworkserviceorder":
+				return "(1) USB LAN\n(Hardware Port: USB LAN, Device: en8)\n", nil
+			case name == "netstat":
+				return netstatOut, nil
+			case name == "route" && len(args) >= 4 && args[1] == "change" && args[3] == "135.181.91.94/32":
+				return "route: writing to routing socket: not in table\n", errors.New("exit status 1")
+			}
+			return "", nil
+		})
+		d.active = true
+		d.state = darwinPersistedState{
+			OrigGW:           "172.20.1.1",
+			OrigIface:        "en0",
+			TunDev:           "utun100",
+			UnderlayRoutes:   []string{"192.168.15.0/24", "135.181.91.94/32"},
+			UnderlayRouteGWs: map[string]string{"192.168.15.0/24": "172.20.1.1", "135.181.91.94/32": "172.20.1.1"},
+		}
+		require.NoError(t, d.Apply(vpnOSApplyRequest{
+			TunDev:           "utun100",
+			DefaultViaTunnel: true,
+			UnderlayPeers:    []netip.Prefix{netip.MustParsePrefix("135.181.91.94/32")},
+		}))
+		assert.Contains(t, cmds, "route -n change -net 135.181.91.94/32 192.168.0.1")
 		assert.Contains(t, cmds, "route -n add -net 135.181.91.94/32 192.168.0.1")
-		assert.NotContains(t, cmds, "route -n add -net 192.168.0.0/24 192.168.0.1")
-		assert.NotContains(t, cmds, "route -n add -net 192.168.0.1/32 192.168.0.1")
+		for _, c := range cmds {
+			assert.NotContains(t, c, "192.168.15.0/24", "must never delete non-IPv4 utun100 route")
+		}
 	})
 
 	t.Run("legacy os_state.json backfills OrigGW and skips direct link# when no GW recorded", func(t *testing.T) {
@@ -782,7 +836,9 @@ func TestDarwinVpnOSDriver_NeverDeletesConnectedLinkRoutes(t *testing.T) {
 				case name == "networksetup" && len(args) >= 1 && args[0] == "-listnetworkserviceorder":
 					return "(1) USB LAN\n(Hardware Port: USB LAN, Device: en8)\n", nil
 				case name == "netstat":
-					return "192.168.0/24       link#23            UCS            en8\n192.168.0.1/32     link#23            UCS            en8\n", nil
+					return "192.168.0          link#23            UCS            en8\n" +
+						"192.168.0.1/32     link#23            UCS            en8\n" +
+						"135.181.91.94/32   172.20.1.1         UGSc           en0\n", nil
 				}
 				return "", nil
 			},
@@ -794,10 +850,11 @@ func TestDarwinVpnOSDriver_NeverDeletesConnectedLinkRoutes(t *testing.T) {
 			BypassCIDRs:      []netip.Prefix{netip.MustParsePrefix("192.168.0.0/24")},
 			UnderlayPeers:    []netip.Prefix{netip.MustParsePrefix("135.181.91.94/32")},
 		}))
-		assert.NotContains(t, cmds, "route -n delete -net 192.168.0.0/24")
-		assert.NotContains(t, cmds, "route -n delete -net 192.168.0.1/32")
-		assert.Contains(t, cmds, "route -n delete -net 192.168.0.0/24 172.20.1.1")
-		assert.Contains(t, cmds, "route -n delete -net 192.168.0.1/32 172.20.1.1")
+		for _, c := range cmds {
+			assert.NotContains(t, c, "192.168.0.0/24", "must never delete connected link#23 subnet route even with backfilled OrigGW")
+			assert.NotContains(t, c, "192.168.0.1/32", "must never delete connected link#23 gateway route even with backfilled OrigGW")
+		}
+		assert.Contains(t, cmds, "route -n change -net 135.181.91.94/32 192.168.0.1")
 
 		// Without any recorded GW (empty OrigGW + empty UnderlayRouteGWs), covered link# routes are skipped completely.
 		cmds = nil
@@ -808,8 +865,10 @@ func TestDarwinVpnOSDriver_NeverDeletesConnectedLinkRoutes(t *testing.T) {
 			DefaultViaTunnel: true,
 			UnderlayPeers:    []netip.Prefix{netip.MustParsePrefix("135.181.91.94/32")},
 		}))
-		assert.NotContains(t, cmds, "route -n delete -net 192.168.0.0/24")
-		assert.NotContains(t, cmds, "route -n delete -net 192.168.0.1/32")
+		for _, c := range cmds {
+			assert.NotContains(t, c, "192.168.0.0/24")
+			assert.NotContains(t, c, "192.168.0.1/32")
+		}
 	})
 
 	t.Run("Restore skips exact link# routes even with recorded GW and deletes non-link underlay routes via old GW", func(t *testing.T) {
@@ -818,7 +877,8 @@ func TestDarwinVpnOSDriver_NeverDeletesConnectedLinkRoutes(t *testing.T) {
 			cmds = append(cmds, name+" "+strings.Join(args, " "))
 			if name == "netstat" {
 				return "192.168.0/24       link#23            UCS            en8\n" +
-					"192.168.0.1/32     link#23            UCS            en8\n", nil
+					"192.168.0.1/32     link#23            UCS            en8\n" +
+					"135.181.91.94/32   172.20.1.1         UGSc           en0\n", nil
 			}
 			return "", nil
 		})
