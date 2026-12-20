@@ -57,6 +57,8 @@ type Control struct {
 	sshStart               func()
 	statsStart             func()
 	statusStart            func()
+	egressProxyStart       func()
+	proxyRouterStart       func()
 	vpnPanelStart          func()
 	vpnPanelClose          func()
 	dnsStart               func()
@@ -150,6 +152,12 @@ func (c *Control) Start() error {
 	}
 	if c.statusStart != nil {
 		go c.statusStart()
+	}
+	if c.egressProxyStart != nil {
+		go c.egressProxyStart()
+	}
+	if c.proxyRouterStart != nil {
+		go c.proxyRouterStart()
 	}
 	if c.vpnPanelStart != nil {
 		go c.vpnPanelStart()

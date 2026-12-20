@@ -83,6 +83,8 @@ type Interface struct {
 	handshakeManager      *HandshakeManager
 	dnsServer             *dnsServer
 	exitNat               *exitNat
+	egressProxy           *egressProxy
+	proxyRouter           *proxyRouter
 	exitClient            *exitClient
 	vpnPanel              *vpnPanel
 	createTime            time.Time
@@ -767,6 +769,12 @@ func (f *Interface) statsEmitter() func() {
 		if f.exitNat != nil {
 			f.exitNat.EmitStats()
 		}
+		if f.egressProxy != nil {
+			f.egressProxy.EmitStats()
+		}
+		if f.proxyRouter != nil {
+			f.proxyRouter.EmitStats()
+		}
 		udpStats()
 
 		certState := f.pki.getCertState()
@@ -899,6 +907,18 @@ func (f *Interface) Close() error {
 
 	if f.exitNat != nil {
 		if err := f.exitNat.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	if f.egressProxy != nil {
+		if err := f.egressProxy.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	if f.proxyRouter != nil {
+		if err := f.proxyRouter.Close(); err != nil {
 			errs = append(errs, err)
 		}
 	}

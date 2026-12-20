@@ -170,6 +170,8 @@ type statusReport struct {
 	Detours      []ControlDetour     `json:"detours,omitempty"`
 	Uplinks      []statusUplink      `json:"uplinks,omitempty"`
 	ExitNat      *statusExitNat      `json:"exitNat,omitempty"`
+	EgressProxy  *statusEgressProxy  `json:"egressProxy,omitempty"`
+	ProxyRouter  *statusProxyRouter  `json:"proxyRouter,omitempty"`
 	ExitClient   *statusExitClient   `json:"exitClient,omitempty"`
 }
 
@@ -282,6 +284,12 @@ func (s *statusServer) report() statusReport {
 		}
 		if s.ctrl.f.exitNat != nil {
 			rep.ExitNat = s.ctrl.f.exitNat.Status()
+		}
+		if s.ctrl.f.egressProxy != nil {
+			rep.EgressProxy = s.ctrl.f.egressProxy.Status()
+		}
+		if s.ctrl.f.proxyRouter != nil {
+			rep.ProxyRouter = s.ctrl.f.proxyRouter.Status()
 		}
 		if s.ctrl.f.exitClient != nil {
 			rep.ExitClient = s.ctrl.f.exitClient.Status(time.Now())

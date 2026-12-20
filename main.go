@@ -331,6 +331,16 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		}
 	}
 
+	egressProxyCfg, err := parseEgressProxyConfig(c, pki.getCertState().myVpnAddrs)
+	if err != nil {
+		return nil, util.ContextualizeIfNeeded("Failed to configure egress_proxy", err)
+	}
+
+	proxyRouterCfg, err := parseProxyRouterConfig(c, pki.getCertState().myVpnAddrs)
+	if err != nil {
+		return nil, util.ContextualizeIfNeeded("Failed to configure proxy_router", err)
+	}
+
 	exitClientCfg, err := parseExitClientConfig(c)
 	if err != nil {
 		return nil, util.ContextualizeIfNeeded("Failed to configure exit_client", err)
@@ -377,6 +387,30 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 			}()
 		}
 
+		if egressProxyCfg.Enabled {
+			ifce.egressProxy, err = newEgressProxyForInterface(ctx, l, c, ifce, egressProxyCfg)
+			if err != nil {
+				return nil, util.ContextualizeIfNeeded("Failed to initialize egress_proxy", err)
+			}
+			defer func() {
+				if reterr != nil && ifce.egressProxy != nil {
+					_ = ifce.egressProxy.Close()
+				}
+			}()
+		}
+
+		if proxyRouterCfg.Enabled {
+			ifce.proxyRouter, err = newProxyRouterForInterface(ctx, l, c, ifce, proxyRouterCfg)
+			if err != nil {
+				return nil, util.ContextualizeIfNeeded("Failed to initialize proxy_router", err)
+			}
+			defer func() {
+				if reterr != nil && ifce.proxyRouter != nil {
+					_ = ifce.proxyRouter.Close()
+				}
+			}()
+		}
+
 		ifce.exitClient, err = newExitClientForInterface(l, c, ifce, exitClientCfg)
 		if err != nil {
 			return nil, util.ContextualizeIfNeeded("Failed to initialize exit_client", err)
@@ -397,6 +431,8 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 				// TODO: consider making responder caps reloadable (with proper shrink/drain handling).
 				"handshakes.max_pending_responders", "handshakes.max_responders_per_peer",
 				"tun.drop_local_broadcast", "tun.drop_multicast", "exit_nat.enabled",
+				"egress_proxy.enabled", "egress_proxy.listen",
+				"proxy_router.enabled",
 				"vpn_panel.enabled", "vpn_panel.listen", "vpn_panel.state_dir",
 			)
 			r.RestartRequiredIfChanged(osStartupOnlyKeys...)
@@ -493,6 +529,22 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		return nil, util.ContextualizeIfNeeded("Failed to start status listener", err)
 	}
 	ctrl.statusStart = status.Start
+
+	if ifce.egressProxy != nil {
+		ctrl.egressProxyStart = func() {
+			if err := ifce.egressProxy.Start(); err != nil {
+				l.Error("Failed to start egress_proxy listener", "listen", egressProxyCfg.Listen, "error", err)
+			}
+		}
+	}
+
+	if ifce.proxyRouter != nil {
+		ctrl.proxyRouterStart = func() {
+			if err := ifce.proxyRouter.Start(); err != nil {
+				l.Error("Failed to start proxy_router listeners", "error", err)
+			}
+		}
+	}
 
 	if vpnPanelCfg.Enabled {
 		panel, err := newVpnPanelFromConfig(ctx, l, c, ctrl, vpnPanelCfg, vpnOS)
