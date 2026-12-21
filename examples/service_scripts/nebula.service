@@ -8,6 +8,8 @@ Before=sshd.service
 Type=notify
 NotifyAccess=main
 SyslogIdentifier=nebula
+# Keep keepalives and path/bulk probes responsive under heavy host CPU load.
+Nice=-10
 
 # Uncomment to run as an unprivileged user with only CAP_NET_ADMIN. Requires a
 # nebula user that owns the config directory. Add CAP_NET_BIND_SERVICE to both

@@ -16,6 +16,10 @@
             <string>StandardIO</string>
             <string>System</string>
         </array>
+        <key>Nice</key>
+        <integer>-10</integer>
+        <key>ProcessType</key>
+        <string>Interactive</string>
         <key>ProgramArguments</key>
         <array>
             <string>./nebula</string>

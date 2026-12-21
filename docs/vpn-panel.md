@@ -125,6 +125,70 @@ Always-On is off), `Recover()` detects leftover state files and restores
 `/etc/pf.conf`, releases the PF token (`pfctl -X`), and restores saved DNS and
 routes before starting normal operation.
 
+### Running as a macOS LaunchDaemon
+
+To run Nebula as a root `LaunchDaemon` at boot, install
+`/Library/LaunchDaemons/net.defined.nebula.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>net.defined.nebula</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/nebula</string>
+        <string>-config</string>
+        <string>/etc/nebula/config.yml</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>Nice</key>
+    <integer>-10</integer>
+    <key>StandardOutPath</key>
+    <string>/var/log/nebula.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/nebula.log</string>
+</dict>
+</plist>
+```
+
+> **Warning:** Do **not** set `<key>ProcessType</key><string>Background</string>`
+> on macOS (especially Apple Silicon). Background QoS (`PRI 4T`) pins Nebula to
+> Efficiency cores and throttles it under host CPU load, causing multi-second
+> scheduler stalls, UDP receive buffer drops, `path_probe`/`bulk_probe`
+> timeouts, and false `exit_client` failovers.
+
+Install, restart, reload, and verify priority with `launchctl` and `ps`:
+
+```sh
+# Initial install and start
+sudo chown root:wheel /Library/LaunchDaemons/net.defined.nebula.plist
+sudo chmod 644 /Library/LaunchDaemons/net.defined.nebula.plist
+sudo launchctl bootstrap system /Library/LaunchDaemons/net.defined.nebula.plist
+
+# Quick restart (without reloading the plist)
+sudo launchctl kickstart -k system/net.defined.nebula
+
+# Reload after editing the plist (bootout returns asynchronously while Nebula exits gracefully)
+sudo launchctl bootout system/net.defined.nebula
+sleep 2
+sudo launchctl bootstrap system /Library/LaunchDaemons/net.defined.nebula.plist
+
+# Verify scheduler priority (expect NI -10 and non-4 PRI)
+ps -eo pid,ni,pri,comm | grep '[n]ebula'
+```
+
+Both `examples/service_scripts/nebula.plist` (`Interactive` + `Nice=-10`) and
+`examples/service_scripts/nebula.service` (`Nice=-10`) ship with these startup
+priority defaults.
+
 ### Always-On Zero-Leak Restart & `-vpn-restore` Escape Hatch
 
 When `vpn_panel.always_on` is enabled (via YAML config or the **Always-On** toggle
