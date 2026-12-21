@@ -57,21 +57,37 @@ func parseUplinks(c *config.C, routines int) ([]uplinkConfig, error) {
 		}
 		ups = append(ups, u)
 	}
+	if c.GetBool("lighthouse.am_lighthouse", false) && ups[0].Port == 0 {
+		return nil, fmt.Errorf("listen.uplinks[0] %q: primary uplink must set a fixed port on a lighthouse", ups[0].Name)
+	}
 	return ups, nil
 }
 
+// primaryUplinkPort reads listen.uplinks[0].port from raw config entries when
+// no UDP socket is open yet (for example during configTest).
+func primaryUplinkPort(raw []any) uint32 {
+	if len(raw) == 0 {
+		return 0
+	}
+	em, ok := raw[0].(map[string]any)
+	if !ok {
+		return 0
+	}
+	p, err := uplinkInt(em["port"], 10)
+	if err != nil || p <= 0 || p > math.MaxUint16 {
+		return 0
+	}
+	return uint32(p)
+}
+
 // checkUplinksAllowed refuses combinations multi-uplink sockets do not support.
-// Per-uplink send batches assume a single TUN routine, and a lighthouse
-// advertises a single well-known address/port in peers' static_host_map.
+// Per-uplink send batches assume a single TUN routine.
 func checkUplinksAllowed(c *config.C, routines, n int) error {
 	if n > maxUplinks {
 		return fmt.Errorf("listen.uplinks has %d entries, at most %d allowed", n, maxUplinks)
 	}
 	if routines > 1 {
 		return fmt.Errorf("listen.uplinks needs routines: 1, got %d", routines)
-	}
-	if c.GetBool("lighthouse.am_lighthouse", false) {
-		return fmt.Errorf("listen.uplinks is not allowed on a lighthouse")
 	}
 	return nil
 }

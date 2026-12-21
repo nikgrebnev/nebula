@@ -165,31 +165,40 @@ func (m *ixHandshakeManager) handleOutbound(r ixRetry, lighthouseTriggered bool)
 		return
 	}
 
+	hm.refreshRemotes(hostinfo, vpnIp)
+	remotes := hm.filterAllowedRemotes(vpnIp, hostinfo.GetRemotes().CopyAddrs(hm.mainHostMap.GetPreferredRanges()))
+	remotesHaveChanged := !slices.Equal(remotes, hh.lastRemotes)
+
+	var baseRelays []netip.Addr
+	var relaysHaveChanged bool
+	if !hh.directOnly.Load() && hm.f != nil && hm.f.relayManager != nil && hm.f.relayManager.GetUseRelays() {
+		baseRelays = relaysToTry(hm.f, vpnIp, hostinfo)
+		relaysHaveChanged = !slices.Equal(baseRelays, hh.lastBaseRelays)
+	}
+
+	// We only care about a lighthouse trigger if we have new remotes or relays to send to.
+	// This is a very specific optimization for a fast lighthouse reply.
+	if lighthouseTriggered && !remotesHaveChanged && !relaysHaveChanged {
+		// If we didn't return here a lighthouse could cause us to aggressively send handshakes
+		return
+	}
+
 	// Increment the counter to increase our delay, linear backoff
 	hh.counter++
 
 	// Check if we have a handshake packet to transmit yet
 	if hh.stage0 == nil {
 		if !m.buildStage0Packet(hh) {
-			m.OutboundHandshakeTimer.Add(r, hm.config.tryInterval*time.Duration(hh.counter))
+			if !lighthouseTriggered {
+				m.OutboundHandshakeTimer.Add(r, hm.config.tryInterval*time.Duration(hh.counter))
+			}
 			return
 		}
 	}
 
 	hsFields := mLogFields(uint64(hh.machine.MessageIndex()), hh.machine.Subtype())
-
-	hm.refreshRemotes(hostinfo, vpnIp)
-	remotes := hostinfo.GetRemotes().CopyAddrs(hm.mainHostMap.GetPreferredRanges())
-	remotesHaveChanged := !slices.Equal(remotes, hh.lastRemotes)
-
-	// We only care about a lighthouse trigger if we have new remotes to send to.
-	// This is a very specific optimization for a fast lighthouse reply.
-	if lighthouseTriggered && !remotesHaveChanged {
-		// If we didn't return here a lighthouse could cause us to aggressively send handshakes
-		return
-	}
-
 	hh.lastRemotes = remotes
+	hh.lastBaseRelays = slices.Clone(baseRelays)
 
 	// This will generate a load of queries for hosts with only 1 ip
 	// (such as ones registered to the lighthouse with only a private IP)
@@ -198,9 +207,13 @@ func (m *ixHandshakeManager) handleOutbound(r ixRetry, lighthouseTriggered bool)
 		hm.lightHouse.QueryServer(vpnIp)
 	}
 
-	// Send the handshake to all known ips across every configured uplink, stage 2 takes care of assigning the hostinfo.remote based on the first to reply
+	// Send the handshake to all allowed known ips across every configured uplink, stage 2 takes care of assigning the hostinfo.remote based on the first to reply
 	var sentTo []netip.AddrPort
+	ral := hm.lightHouse.GetRemoteAllowList()
 	hostinfo.GetRemotes().ForEach(hm.mainHostMap.GetPreferredRanges(), func(addr netip.AddrPort, _ bool) {
+		if ral != nil && !ral.Allow(vpnIp, addr.Addr()) {
+			return
+		}
 		err := hm.broadcastToUplinks(addr, func(c udp.Conn, a netip.AddrPort) error {
 			hm.messageMetrics.Tx(header.Handshake, hh.machine.Subtype(), 1)
 			return c.WriteTo(hh.stage0, a)

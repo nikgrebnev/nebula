@@ -82,3 +82,36 @@ func TestChooseLegIgnoresSilentPaths(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, netip.MustParseAddr("10.0.0.2"), got.relay)
 }
+
+func TestDropPrimaryDirectWhenSecondaryAlive(t *testing.T) {
+	u0 := probeLeg{uplink: 0, rtt: 8 * time.Millisecond, got: true}
+	u1 := probeLeg{uplink: 1, rtt: 11 * time.Millisecond, got: true}
+	u2 := probeLeg{uplink: 2, rtt: 10 * time.Millisecond, got: true}
+	rel := leg("10.0.0.10", 12)
+
+	t.Run("drops u0 when healthy secondary direct uplink exists", func(t *testing.T) {
+		got := dropPrimaryDirectWhenSecondaryAlive([]probeLeg{u0, u1, u2, rel}, nil)
+		assert.Equal(t, []probeLeg{u1, u2, rel}, got)
+		best, ok := chooseLeg(got, 20, 1)
+		assert.True(t, ok)
+		assert.False(t, best.relay.IsValid())
+		assert.Equal(t, uint8(2), best.uplink)
+	})
+
+	t.Run("keeps u0 when no secondary direct uplink replied (symmetric NAT)", func(t *testing.T) {
+		got := dropPrimaryDirectWhenSecondaryAlive([]probeLeg{u0, rel}, nil)
+		assert.Equal(t, []probeLeg{u0, rel}, got)
+	})
+
+	t.Run("keeps u0 when every secondary direct uplink is bulk-blocked", func(t *testing.T) {
+		blocked := func(k pathKey) bool { return !k.relay.IsValid() && k.uplink > 0 }
+		got := dropPrimaryDirectWhenSecondaryAlive([]probeLeg{u0, u1, u2}, blocked)
+		assert.Equal(t, []probeLeg{u0, u1, u2}, got)
+	})
+
+	t.Run("drops u0 when at least one secondary is not bulk-blocked", func(t *testing.T) {
+		blocked := func(k pathKey) bool { return !k.relay.IsValid() && k.uplink == 1 }
+		got := dropPrimaryDirectWhenSecondaryAlive([]probeLeg{u0, u1, u2}, blocked)
+		assert.Equal(t, []probeLeg{u1, u2}, got)
+	})
+}

@@ -38,10 +38,11 @@ type connectionManager struct {
 	// sendControl replaces SendMessageToHostInfo for migration requests in unit tests.
 	sendControl func(hi *HostInfo, msg []byte)
 
-	hostMap      *HostMap
-	trafficTimer *LockingTimerWheel[uint32]
-	intf         *Interface
-	punchy       *Punchy
+	hostMap         *HostMap
+	trafficTimer    *LockingTimerWheel[uint32]
+	earlyProbeTimer *LockingTimerWheel[uint32]
+	intf            *Interface
+	punchy          *Punchy
 
 	// linkReporter may be nil (tests, configTest); Nudge is nil-safe.
 	linkReporter *linkReporter
@@ -107,6 +108,7 @@ func newConnectionManagerFromConfig(l *slog.Logger, c *config.C, hm *HostMap, p 
 	// The inactivity duration is checked each time a hostinfo ticks through so we don't need the wheel to contain it.
 	minDuration := min(time.Millisecond*500, checkInterval, pendingDeletionInterval)
 	maxDuration := max(checkInterval, pendingDeletionInterval)
+	earlyMaxDuration := max(pathProbeWait+time.Second, lighthouseInitialProbeDelay+lighthouseEarlyJudgeDelay)
 
 	cm := &connectionManager{
 		hostMap:                 hm,
@@ -117,6 +119,7 @@ func newConnectionManagerFromConfig(l *slog.Logger, c *config.C, hm *HostMap, p 
 		checkInterval:           checkInterval,
 		pendingDeletionInterval: pendingDeletionInterval,
 		trafficTimer:            NewLockingTimerWheel[uint32](minDuration, maxDuration),
+		earlyProbeTimer:         NewLockingTimerWheel[uint32](minDuration, earlyMaxDuration),
 		rebindWakeCh:            make(chan struct{}, 1),
 	}
 
@@ -356,7 +359,80 @@ func (cm *connectionManager) Start(ctx context.Context) {
 
 				cm.doTrafficCheck(localIndex, p, nb, out, now)
 			}
+			cm.runEarlyProbes(nb, out, now)
 		}
+	}
+}
+
+// isMultiUplinkLighthouse reports whether this node is a lighthouse with extra
+// non-primary uplinks (u1..u3) that should carry data traffic so u0 (:4242)
+// stays below DPI/TSPU per-flow byte thresholds.
+func (cm *connectionManager) isMultiUplinkLighthouse() bool {
+	return cm != nil && cm.intf != nil && cm.intf.lightHouse != nil &&
+		cm.intf.lightHouse.amLighthouse && len(cm.intf.uplinks) > 1
+}
+
+// needsPrimaryMigration reports whether hostinfo is a direct tunnel on u0
+// (:4242) of a multi-uplink lighthouse that should migrate onto u1..u3.
+func (cm *connectionManager) needsPrimaryMigration(hostinfo *HostInfo) bool {
+	if hostinfo == nil || !cm.isMultiUplinkLighthouse() || cm.pathProbeInterval.Load() <= 0 {
+		return false
+	}
+	if hostinfo.PinnedRelay().IsValid() {
+		return false
+	}
+	addr, up := hostinfo.GetRemoteVia()
+	return addr.IsValid() && up == 0
+}
+
+// onHostAdded registers a newly added tunnel with the normal liveness timer
+// and, on a multi-uplink lighthouse whose tunnel starts on u0 (:4242), schedules
+// an early path probe so established tunnels migrate to u1..u3 promptly.
+func (cm *connectionManager) onHostAdded(hostinfo *HostInfo) {
+	if cm.trafficTimer != nil {
+		cm.trafficTimer.Add(hostinfo.localIndexId, cm.checkInterval)
+	}
+	if cm.earlyProbeTimer != nil && cm.needsPrimaryMigration(hostinfo) {
+		cm.earlyProbeTimer.Add(hostinfo.localIndexId, lighthouseInitialProbeDelay)
+	}
+}
+
+func (cm *connectionManager) runEarlyProbes(nb, out []byte, now time.Time) {
+	if cm.earlyProbeTimer == nil {
+		return
+	}
+	cm.earlyProbeTimer.Advance(now)
+	for {
+		localIndex, has := cm.earlyProbeTimer.Purge()
+		if !has {
+			break
+		}
+		cm.doEarlyProbe(localIndex, nb, out, now)
+	}
+}
+
+func (cm *connectionManager) doEarlyProbe(localIndex uint32, nb, out []byte, now time.Time) {
+	if !cm.isMultiUplinkLighthouse() || cm.pathProbeInterval.Load() <= 0 {
+		return
+	}
+	cm.hostMap.RLock()
+	hostinfo := cm.hostMap.Indexes[localIndex]
+	isPrimary := hostinfo != nil && len(hostinfo.vpnAddrs) > 0 && cm.hostMap.Hosts[hostinfo.vpnAddrs[0]] == hostinfo
+	cm.hostMap.RUnlock()
+	if !isPrimary || hostinfo.ConnectionState == nil {
+		return
+	}
+	if hostinfo.hasInFlightProbe() {
+		if !cm.judgeInFlightProbe(hostinfo, now, false) && hostinfo.hasInFlightProbe() && cm.earlyProbeTimer != nil {
+			cm.earlyProbeTimer.Add(localIndex, lighthouseEarlyJudgeDelay)
+		}
+		return
+	}
+	if !cm.needsPrimaryMigration(hostinfo) {
+		return
+	}
+	if cm.maybePathProbe(hostinfo, nb, out, now, false) && cm.earlyProbeTimer != nil {
+		cm.earlyProbeTimer.Add(localIndex, lighthouseEarlyJudgeDelay)
 	}
 }
 
@@ -1116,6 +1192,12 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 		live = filterBulkBlocked(hostinfo, live, now)
 	}
 	live = dropChainsWhenSingleHop(live)
+	avoidPrimaryUplink := cm.isMultiUplinkLighthouse()
+	if avoidPrimaryUplink {
+		live = dropPrimaryDirectWhenSecondaryAlive(live, func(k pathKey) bool {
+			return hostinfo.bulkBlocked(k, now)
+		})
+	}
 
 	// Within the configured spread, prefer direct paths and otherwise spread
 	// pairs deterministically across equivalent relays.
@@ -1136,16 +1218,19 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 			current.rtt = typ
 		}
 	}
-	if !haveCurrent && best.relay.IsValid() {
-		// On failover from a dead active path, prefer a healthy direct uplink
-		// over a marginally faster relay within path_probe_margin (spread% on
-		// low-RTT links can be sub-millisecond and would otherwise pin a relay).
+	onPrimaryUplink := avoidPrimaryUplink && !cur.relay.IsValid() && cur.uplink == 0
+	if (!haveCurrent || onPrimaryUplink) && best.relay.IsValid() {
+		// On failover from a dead active path (or when migrating a lighthouse
+		// tunnel off u0), prefer a healthy direct uplink over a marginally
+		// faster relay within path_probe_margin (spread% on low-RTT links can
+		// be sub-millisecond and would otherwise pin a relay).
 		if direct, ok := bestDirectWithinMargin(live, best.rtt+margin); ok {
 			best = direct
 		}
 	}
 	curBulkBlocked := cm.bulkProbeGate.Load() && hostinfo.bulkBlocked(cur, now) && best.key() != cur
 	chainToSingle := haveCurrent && current.isChain() && !best.isChain()
+	migrateOffPrimary := onPrimaryUplink && !best.relay.IsValid() && best.uplink > 0
 
 	// Returning from a pinned relay to a direct path does not require beating
 	// the relay by the full margin: direct avoids third-node relay load and
@@ -1161,7 +1246,7 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 		hostinfo.pathCleanForReturn(best.key()) &&
 		(!cm.bulkProbeGate.Load() || !hostinfo.bulkBlocked(best.key(), now))
 
-	if (!curBulkBlocked && haveCurrent && !chainToSingle && !directReturn && best.rtt+margin >= current.rtt) || best.key() == cur {
+	if (!curBulkBlocked && !migrateOffPrimary && haveCurrent && !chainToSingle && !directReturn && best.rtt+margin >= current.rtt) || best.key() == cur {
 		cm.l.Debug("Path probe kept the same path",
 			"vpnAddrs", hostinfo.vpnAddrs,
 			"paths", p.describe(),
@@ -1185,7 +1270,7 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 		}
 	}
 
-	reason := pathChoiceReason(p, cur, haveCurrent, curBulkBlocked, chainToSingle, directReturn && best.rtt+margin >= current.rtt)
+	reason := pathChoiceReason(p, cur, haveCurrent, curBulkBlocked, migrateOffPrimary, chainToSingle, directReturn && best.rtt+margin >= current.rtt)
 	cm.applyPathChoice(hostinfo, best, reason, p.describe(), margin)
 }
 
@@ -1217,10 +1302,12 @@ func judgedPathKey(hostinfo *HostInfo) pathKey {
 }
 
 // pathChoiceReason explains why path selection moved the tunnel.
-func pathChoiceReason(p *pathProbeState, cur pathKey, haveCurrent, curBulkBlocked, chainToSingle, directReturn bool) string {
+func pathChoiceReason(p *pathProbeState, cur pathKey, haveCurrent, curBulkBlocked, migrateOffPrimary, chainToSingle, directReturn bool) string {
 	switch {
 	case curBulkBlocked:
 		return "path in use failed 32KB bulk check"
+	case migrateOffPrimary:
+		return "migrating lighthouse tunnel off primary uplink"
 	case chainToSingle:
 		return "a chain gives way to a direct or one-hop path"
 	case !haveCurrent:
@@ -1431,14 +1518,27 @@ func relayDirectBackoff(base time.Duration, tries uint8) time.Duration {
 }
 
 func hasPublicRemoteList(rem *RemoteList) bool {
+	return hasAllowedPublicRemoteList(rem, nil)
+}
+
+func hasAllowedPublicRemoteList(rem *RemoteList, ral *RemoteAllowList) bool {
 	if rem == nil {
 		return false
 	}
 	for _, ap := range rem.CopyAddrs(nil) {
 		a := ap.Addr().Unmap()
-		if a.IsValid() && a.IsGlobalUnicast() && !a.IsPrivate() {
-			return true
+		if !a.IsValid() || !a.IsGlobalUnicast() || a.IsPrivate() {
+			continue
 		}
+		if ral != nil {
+			if len(rem.vpnAddrs) > 0 && !ral.AllowAll(rem.vpnAddrs, a) {
+				continue
+			}
+			if len(rem.vpnAddrs) == 0 && !ral.AllowUnknownVpnAddr(a) {
+				continue
+			}
+		}
+		return true
 	}
 	return false
 }
@@ -1460,8 +1560,9 @@ func (f *Interface) remotesForDirectRecovery(hostinfo *HostInfo) *RemoteList {
 	}
 	cur := hostinfo.GetRemotes()
 	if f != nil && f.lightHouse != nil && len(hostinfo.vpnAddrs) > 0 {
+		ral := f.lightHouse.GetRemoteAllowList()
 		if cached := f.lightHouse.QueryCache(hostinfo.vpnAddrs); cached != nil {
-			if hasPublicRemoteList(cached) || cur == nil {
+			if hasAllowedPublicRemoteList(cached, ral) || cur == nil {
 				return cached
 			}
 		}
@@ -1501,7 +1602,11 @@ func (cm *connectionManager) maybeRetryDirectForRelayOnly(hostinfo *HostInfo, nb
 	}
 
 	rl := cm.intf.remotesForDirectRecovery(hostinfo)
-	hasPub := hasPublicRemoteList(rl)
+	var ral *RemoteAllowList
+	if cm.intf.lightHouse != nil {
+		ral = cm.intf.lightHouse.GetRemoteAllowList()
+	}
+	hasPub := hasAllowedPublicRemoteList(rl, ral)
 
 	hostinfo.probeMu.Lock()
 	tries := hostinfo.relayDirectTries
@@ -1649,7 +1754,11 @@ func (cm *connectionManager) maybePunchDirectForPinnedRelay(hostinfo *HostInfo, 
 		cm.intf.SendMessageToHostInfo(header.Test, header.TestRequest, hostinfo, directPunchPayload, nb, out)
 	}
 	if cm.punchy != nil {
-		if rl := cm.intf.remotesForDirectRecovery(hostinfo); hasPublicRemoteList(rl) {
+		var ral *RemoteAllowList
+		if cm.intf.lightHouse != nil {
+			ral = cm.intf.lightHouse.GetRemoteAllowList()
+		}
+		if rl := cm.intf.remotesForDirectRecovery(hostinfo); hasAllowedPublicRemoteList(rl, ral) {
 			cm.punchy.PunchPublicRemotes(rl)
 		}
 	}

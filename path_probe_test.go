@@ -1116,3 +1116,160 @@ func Test_PathProbe_IsActiveProbeReplyPath(t *testing.T) {
 		})
 	}
 }
+
+func TestJudgePathProbe_MultiUplinkLighthousePrefersSecondaryUplinks(t *testing.T) {
+	now := time.Now()
+	peer := netip.MustParseAddr("172.1.1.9")
+	relay := netip.MustParseAddr("172.1.1.2")
+
+	newLHCM := func() *connectionManager {
+		l := test.NewLogger()
+		lh := newTestLighthouse()
+		lh.amLighthouse = true
+		ups := make([]UplinkConn, 4)
+		for i := range ups {
+			ups[i] = UplinkConn{Name: "u", Conn: &udp.NoopConn{}}
+		}
+		cm := &connectionManager{
+			l: l,
+			intf: &Interface{
+				l:          l,
+				lightHouse: lh,
+				uplinks:    ups,
+			},
+		}
+		cm.pathProbeMargin.Store(int64(10 * time.Millisecond))
+		return cm
+	}
+
+	t.Run("migrates off u0 onto u1..u3 even when u0 and relay are slightly faster", func(t *testing.T) {
+		cm := newLHCM()
+		hi := probePeer(t, peer.String(), relay.String())
+		hi.SetRemoteVia(netip.MustParseAddrPort("198.51.100.9:4242"), 0)
+
+		round := &pathProbeState{
+			started: now,
+			legs: []probeLeg{
+				{uplink: 0, rtt: 8 * time.Millisecond, got: true},
+				{uplink: 1, rtt: 11 * time.Millisecond, got: true},
+				{uplink: 2, rtt: 10 * time.Millisecond, got: true},
+				{uplink: 3, rtt: 12 * time.Millisecond, got: true},
+				{relay: relay, rtt: 9 * time.Millisecond, got: true},
+			},
+		}
+		cm.judgePathProbe(hi, round)
+		assert.False(t, hi.PinnedRelay().IsValid(), "should stay direct, not pin marginally faster relay")
+		_, up := hi.GetRemoteVia()
+		assert.Equal(t, uint8(2), up, "should migrate from u0 to fastest healthy secondary uplink u2")
+
+		// Subsequent round where u0 is still faster must NOT move back onto u0.
+		cm.judgePathProbe(hi, round)
+		_, up = hi.GetRemoteVia()
+		assert.Equal(t, uint8(2), up, "must stay on u2 without flapping back to u0")
+	})
+
+	t.Run("symmetric NAT peer stays on u0 when u1..u3 get no reply", func(t *testing.T) {
+		cm := newLHCM()
+		hi := probePeer(t, peer.String())
+		hi.SetRemoteVia(netip.MustParseAddrPort("198.51.100.9:4242"), 0)
+
+		round := &pathProbeState{
+			started: now,
+			legs: []probeLeg{
+				{uplink: 0, rtt: 10 * time.Millisecond, got: true},
+				{uplink: 1, got: false},
+				{uplink: 2, got: false},
+				{uplink: 3, got: false},
+			},
+		}
+		cm.judgePathProbe(hi, round)
+		assert.False(t, hi.PinnedRelay().IsValid())
+		_, up := hi.GetRemoteVia()
+		assert.Equal(t, uint8(0), up, "u0 remains active fallback when u1..u3 get no reply")
+	})
+}
+
+func TestConnectionManager_MultiUplinkLighthouseEarlyProbeMigration(t *testing.T) {
+	l := test.NewLogger()
+	c := config.NewC(l)
+	require.NoError(t, c.LoadString(`
+timers:
+  connection_alive_interval: 5
+  pending_deletion_interval: 10
+  path_probe_interval: 30s
+  path_probe_margin: 10ms
+`))
+	hm := newHostMap(l)
+	cm, err := newConnectionManagerFromConfig(l, c, hm, nil)
+	require.NoError(t, err)
+
+	lh := newTestLighthouse()
+	lh.amLighthouse = true
+	noRelays := []netip.Addr{}
+	lh.relaysForMe.Store(&noRelays)
+	conns := make([]*recordingConn, 4)
+	ups := make([]UplinkConn, 4)
+	for i := range ups {
+		conns[i] = &recordingConn{}
+		ups[i] = UplinkConn{Name: "u", Conn: conns[i]}
+	}
+	intf := &Interface{
+		l:                 l,
+		hostMap:           hm,
+		lightHouse:        lh,
+		connectionManager: cm,
+		writers:           []udp.Conn{conns[0]},
+		uplinks:           ups,
+		messageMetrics:    newMessageMetricsOnlyRecvError(),
+	}
+	cm.intf = intf
+
+	initR, _ := runTestHandshake(t)
+	ciInit, err := newConnectionStateFromResult(initR)
+	require.NoError(t, err)
+
+	peer := netip.MustParseAddr("172.1.1.25")
+	hi := &HostInfo{
+		vpnAddrs:        []netip.Addr{peer},
+		localIndexId:    42,
+		remoteIndexId:   77,
+		ConnectionState: ciInit,
+	}
+	hi.SetRemoteVia(netip.MustParseAddrPort("198.51.100.25:55555"), 0)
+
+	hm.Lock()
+	hm.unlockedAddHostInfo(hi, intf)
+	hm.Unlock()
+
+	now := time.Now()
+	nb := make([]byte, 12)
+	out := make([]byte, mtu)
+	// First tick anchors the wheel clock.
+	cm.runEarlyProbes(nb, out, now)
+	assert.False(t, hi.hasInFlightProbe())
+
+	// Advance past lighthouseInitialProbeDelay (1s) — well before checkInterval (5s).
+	for range 3 {
+		now = now.Add(500 * time.Millisecond)
+		cm.runEarlyProbes(nb, out, now)
+	}
+	require.True(t, hi.hasInFlightProbe(), "early probe must open ~1s after tunnel added on u0")
+
+	// Simulate all 4 uplinks replying to the probe round.
+	hi.probeMu.Lock()
+	round := hi.probe.round
+	hi.probeMu.Unlock()
+	hi.notePathProbeReply(pathProbePayload(round, 0), now.Add(8*time.Millisecond))
+	hi.notePathProbeReply(pathProbePayload(round, 1), now.Add(10*time.Millisecond))
+	hi.notePathProbeReply(pathProbePayload(round, 2), now.Add(9*time.Millisecond))
+	hi.notePathProbeReply(pathProbePayload(round, 3), now.Add(12*time.Millisecond))
+
+	// Advance 1s so early judge runs and migrates tunnel off u0 onto u2.
+	for range 2 {
+		now = now.Add(500 * time.Millisecond)
+		cm.runEarlyProbes(nb, out, now)
+	}
+	_, up := hi.GetRemoteVia()
+	assert.Equal(t, uint8(2), up, "tunnel must migrate off u0 to u2 via early probe before checkInterval")
+	assert.NotEmpty(t, conns[2].writes, "notifyUplinkMove should transmit on new uplink u2")
+}

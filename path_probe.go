@@ -41,6 +41,15 @@ const (
 	// pathProbeRounds is the rolling median window used when comparing paths so
 	// single-sample jitter on an unstable link does not flap traffic back and forth.
 	pathProbeRounds = 3
+
+	// lighthouseInitialProbeDelay triggers an early path probe soon after a
+	// tunnel comes up on u0 (:4242) of a multi-uplink lighthouse so traffic
+	// migrates to u1..u3 before bulk flows push u0 past 16 KB DPI/TSPU caps.
+	lighthouseInitialProbeDelay = 1 * time.Second
+
+	// lighthouseEarlyJudgeDelay re-checks an early lighthouse probe once replies
+	// arrive so migration completes without waiting a full checkInterval.
+	lighthouseEarlyJudgeDelay = 500 * time.Millisecond
 )
 
 // probeLeg is one candidate path measured during a probe round.
@@ -474,6 +483,28 @@ func dropChainsWhenSingleHop(live []probeLeg) []probeLeg {
 		return live
 	}
 	return slices.DeleteFunc(live, probeLeg.isChain)
+}
+
+// dropPrimaryDirectWhenSecondaryAlive removes the primary direct uplink
+// (uplink == 0) whenever at least one non-primary direct uplink (uplink > 0)
+// answered and is not bulk-blocked. Used on multi-uplink lighthouses so data
+// traffic migrates off the well-known :4242 socket onto random-port uplinks
+// while keeping u0 as fallback for peers behind symmetric/port-restricted NAT.
+func dropPrimaryDirectWhenSecondaryAlive(live []probeLeg, blocked func(pathKey) bool) []probeLeg {
+	hasSecondary := slices.ContainsFunc(live, func(l probeLeg) bool {
+		return l.got && !l.relay.IsValid() && l.uplink > 0 && (blocked == nil || !blocked(l.key()))
+	})
+	if !hasSecondary {
+		return live
+	}
+	out := make([]probeLeg, 0, len(live))
+	for _, l := range live {
+		if !l.relay.IsValid() && l.uplink == 0 {
+			continue
+		}
+		out = append(out, l)
+	}
+	return out
 }
 
 // directLegs counts the direct legs in the round (one per uplink).

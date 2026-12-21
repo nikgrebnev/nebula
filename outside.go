@@ -710,7 +710,11 @@ func (f *Interface) handleDirectPunchRequest(hostinfo *HostInfo, now time.Time) 
 	hostinfo.probeMu.Unlock()
 
 	rl := f.remotesForDirectRecovery(hostinfo)
-	hasPub := hasPublicRemoteList(rl)
+	var ral *RemoteAllowList
+	if f.lightHouse != nil {
+		ral = f.lightHouse.GetRemoteAllowList()
+	}
+	hasPub := hasAllowedPublicRemoteList(rl, ral)
 	if f.lightHouse != nil {
 		hostinfo.probeMu.Lock()
 		queryDue := !hasPub || hostinfo.lastDirectPunchQuery.IsZero() || now.Sub(hostinfo.lastDirectPunchQuery) >= directPunchQueryCooldown

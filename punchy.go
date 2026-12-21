@@ -193,6 +193,25 @@ func (p *Punchy) punchFromAll(b []byte, addr netip.AddrPort, metric metrics.Coun
 	}
 }
 
+type remoteAllowListGetter interface {
+	GetRemoteAllowList() *RemoteAllowList
+}
+
+func (p *Punchy) allowRemote(vpnAddrs []netip.Addr, addr netip.Addr) bool {
+	g, ok := p.lh.(remoteAllowListGetter)
+	if !ok {
+		return true
+	}
+	ral := g.GetRemoteAllowList()
+	if ral == nil {
+		return true
+	}
+	if len(vpnAddrs) == 0 {
+		return ral.AllowUnknownVpnAddr(addr)
+	}
+	return ral.AllowAll(vpnAddrs, addr)
+}
+
 // SendPunch sends an immediate keepalive punch for an idle hostinfo.
 // The configured punchy.target_all_remotes mode picks the targets. Gated on punchy.punch and the lighthouse-skip rule
 // (lighthouses don't get keepalive punches because the regular update interval keeps their NAT state warm).
@@ -206,7 +225,7 @@ func (p *Punchy) SendPunch(hostinfo *HostInfo) {
 
 	if p.punchEverything.Load() {
 		p.sendPunchToAllRemotes(hostinfo)
-	} else if hr := hostinfo.GetRemote(); hr.IsValid() {
+	} else if hr := hostinfo.GetRemote(); hr.IsValid() && p.allowRemote(hostinfo.vpnAddrs, hr.Addr()) {
 		p.punchFromAll([]byte{1}, hr, p.metricPunchyTx)
 	}
 }
@@ -231,6 +250,9 @@ func (p *Punchy) SendPunchToAll(hostinfo *HostInfo) {
 func (p *Punchy) sendPunchToAllRemotes(hostinfo *HostInfo) {
 	if r := hostinfo.GetRemotes(); r != nil {
 		r.ForEach(p.hm.GetPreferredRanges(), func(addr netip.AddrPort, preferred bool) {
+			if !p.allowRemote(hostinfo.vpnAddrs, addr.Addr()) {
+				return
+			}
 			p.punchFromAll([]byte{1}, addr, p.metricPunchyTx)
 		})
 	}
@@ -238,9 +260,10 @@ func (p *Punchy) sendPunchToAllRemotes(hostinfo *HostInfo) {
 
 // PunchPublicRemotes sends an immediate 1-byte UDP hole-punch packet to every
 // known non-private global unicast underlay address in rl across all local
-// uplinks. Used during coordinated relay-to-direct recovery so both sides open
-// NAT/firewall conntrack simultaneously; peers whose public addresses are
-// filtered by remote_allow_list have no permitted public remotes and are untouched.
+// uplinks that is permitted by remote_allow_list. Used during coordinated
+// relay-to-direct recovery so both sides open NAT/firewall conntrack
+// simultaneously; peers whose public addresses are filtered by
+// remote_allow_list have no permitted public remotes and are untouched.
 func (p *Punchy) PunchPublicRemotes(rl *RemoteList) int {
 	if p == nil || rl == nil || !p.punch.Load() || (p.punchConn == nil && len(p.punchConns) == 0) {
 		return 0
@@ -248,7 +271,7 @@ func (p *Punchy) PunchPublicRemotes(rl *RemoteList) int {
 	sent := 0
 	for _, ap := range rl.CopyAddrs(nil) {
 		a := ap.Addr().Unmap()
-		if a.IsValid() && a.IsGlobalUnicast() && !a.IsPrivate() {
+		if a.IsValid() && a.IsGlobalUnicast() && !a.IsPrivate() && p.allowRemote(rl.vpnAddrs, a) {
 			p.punchFromAll([]byte{1}, ap, p.metricPunchyTx)
 			sent++
 		}

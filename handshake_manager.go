@@ -141,7 +141,8 @@ type HandshakeHostInfo struct {
 	initiatingVersionOverride cert.Version     // Optional non-default cert version for this handshake
 	counter                   int64            // Number of times the current outbound message has been tried
 	lastRemotes               []netip.AddrPort // Remotes sent to during the previous broadcast attempt
-	lastRelays                []netip.Addr     // Relays attempted during the previous broadcast attempt
+	lastRelays                []netip.Addr     // Relays attempted during the previous broadcast attempt (including map detours)
+	lastBaseRelays            []netip.Addr     // Non-detour relaysToTry seen during the previous attempt
 	maxPacketStore            int              // Ceiling for packetStore, from handshakes.cached_packets
 	packetStore               []*cachedPacket  // Packets buffered until the handshake completes
 
@@ -339,6 +340,36 @@ func (hm *HandshakeManager) refreshRemotes(hostinfo *HostInfo, vpnIp netip.Addr)
 			hm.lightHouse.QueryServer(vpnIp)
 		}
 	}
+}
+
+// filterAllowedRemotes drops direct underlay addresses forbidden by
+// lighthouse.remote_allow_list so a lighthouse serving a broader
+// serve_allow_list still never sends outbound direct UDP to nodirect peers.
+func (hm *HandshakeManager) filterAllowedRemotes(vpnIp netip.Addr, addrs []netip.AddrPort) []netip.AddrPort {
+	if hm.lightHouse == nil {
+		return addrs
+	}
+	ral := hm.lightHouse.GetRemoteAllowList()
+	if ral == nil {
+		return addrs
+	}
+	var out []netip.AddrPort
+	for i, addr := range addrs {
+		if !ral.Allow(vpnIp, addr.Addr()) {
+			if out == nil {
+				out = make([]netip.AddrPort, 0, len(addrs)-1)
+				out = append(out, addrs[:i]...)
+			}
+			continue
+		}
+		if out != nil {
+			out = append(out, addr)
+		}
+	}
+	if out != nil {
+		return out
+	}
+	return addrs
 }
 
 func (hm *HandshakeManager) Run(ctx context.Context) {

@@ -852,7 +852,7 @@ func (hm *HostMap) unlockedAddHostInfo(hostinfo *HostInfo, f *Interface) {
 
 	hostinfo.markOut(f.rebindEpoch.Load())
 	if f.connectionManager != nil { // f.connectionManager is only nil in some unit tests
-		f.connectionManager.trafficTimer.Add(hostinfo.localIndexId, f.connectionManager.checkInterval)
+		f.connectionManager.onHostAdded(hostinfo)
 	}
 
 	if hm.l.Enabled(context.Background(), slog.LevelDebug) {

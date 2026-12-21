@@ -258,7 +258,7 @@ func (m *kemHandshakeManager) broadcast(hs *kemInitiator, onlyNew bool) {
 	flight := hs.flight
 
 	hm.refreshRemotes(hostinfo, hs.vpnAddr)
-	remotes := hostinfo.GetRemotes().CopyAddrs(hm.mainHostMap.GetPreferredRanges())
+	remotes := hm.filterAllowedRemotes(hs.vpnAddr, hostinfo.GetRemotes().CopyAddrs(hm.mainHostMap.GetPreferredRanges()))
 	changed := !slices.Equal(remotes, hs.lastRemotes)
 	targets := make([]netip.AddrPort, 0, len(remotes))
 	for _, addr := range remotes {

@@ -7,6 +7,7 @@ import (
 
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/cert_test"
+	"github.com/slackhq/nebula/config"
 	"github.com/slackhq/nebula/handshake"
 	"github.com/slackhq/nebula/handshake/fragment"
 	"github.com/slackhq/nebula/header"
@@ -256,5 +257,239 @@ func TestMsg1CanNotBeWritten(t *testing.T) {
 			assert.Equal(t, int64(1), hm.metricTimedOut.Count()-before)
 			assert.False(t, hm.ecmpGateways.isUp(target))
 		})
+	}
+}
+
+// When remote_allow_list blocks direct UDP to some static lighthouses while
+// allowing others, StartHandshake for a blocked lighthouse must immediately
+// trigger StartRelays on attempt 1 (via hm.trigger) without delaying reachable
+// lighthouses. Also verifies low try_interval (50ms) + retries (8) -> 1.8s cap.
+func TestStartHandshake_BlockedLighthouseTriggersRelaysImmediately(t *testing.T) {
+	hm, conn := newFragTestManager(t)
+	hm.mainHostMap.preferredRanges.Store(&[]netip.Prefix{})
+
+	c := config.NewC(hm.l)
+	require.NoError(t, c.LoadString(`
+static_host_map:
+  "10.0.0.10": ["198.51.100.10:4242"]
+  "10.0.0.11": ["198.51.100.11:4242"]
+  "10.0.0.12": ["198.51.100.12:4242"]
+  "10.0.0.13": ["135.181.143.13:4242"]
+  "10.0.0.14": ["77.234.200.14:4242"]
+lighthouse:
+  am_lighthouse: false
+  hosts:
+    - "10.0.0.10"
+    - "10.0.0.11"
+    - "10.0.0.12"
+    - "10.0.0.13"
+    - "10.0.0.14"
+  remote_allow_list:
+    0.0.0.0/0: true
+    135.181.143.0/24: false
+    77.234.200.0/26: false
+relay:
+  use_relays: true
+  relays:
+    - "10.0.0.10"
+    - "10.0.0.11"
+`))
+	cs := hm.f.pki.getCertState()
+	lh, err := newLightHouseFromConfig(t.Context(), hm.l, c, cs, nil, nil, nil, true)
+	require.NoError(t, err)
+	hm.lightHouse = lh
+	hm.f.lightHouse = lh
+
+	rm := NewRelayManager(t.Context(), hm.l, hm.mainHostMap, c)
+	hm.f.relayManager = rm
+	hm.f.myVpnAddrsTable = cs.myVpnAddrsTable
+
+	reachableLH := netip.MustParseAddr("10.0.0.10")
+	blockedLH := netip.MustParseAddr("10.0.0.13")
+
+	// StartHandshake for a remote_allow_list-blocked lighthouse triggers immediately,
+	// sends zero direct UDP packets to the blocked IP, and kicks off StartRelays on attempt 1
+	// (initiating tunnels to the configured reachable relays 10.0.0.10 and 10.0.0.11).
+	hm.StartHandshake(blockedLH, nil)
+	select {
+	case triggered := <-hm.trigger:
+		assert.Equal(t, blockedLH, triggered)
+		hm.ix.handleOutbound(ixRetry{vpnAddr: triggered}, true)
+	default:
+		t.Fatal("expected immediate hm.trigger for remote_allow_list-blocked static lighthouse")
+	}
+	assert.Empty(t, conn.take(), "blocked lighthouse must not send direct UDP packets")
+	assert.True(t, hm.hasPendingVpnAddr(reachableLH),
+		"StartRelays must kick in immediately on attempt 1 and initiate tunnel to relay 10.0.0.10")
+	assert.True(t, hm.hasPendingVpnAddr(netip.MustParseAddr("10.0.0.11")),
+		"StartRelays must kick in immediately on attempt 1 and initiate tunnel to relay 10.0.0.11")
+
+	// Reachable lighthouses triggered by StartRelays (or StartHandshake) send direct msg1 immediately
+	// without being blocked or delayed by the nodirect-covered lighthouses.
+	select {
+	case triggered := <-hm.trigger:
+		assert.Equal(t, reachableLH, triggered)
+		hm.ix.handleOutbound(ixRetry{vpnAddr: triggered}, true)
+	default:
+		t.Fatal("expected immediate hm.trigger for reachable static lighthouse")
+	}
+	assert.NotEmpty(t, conn.take(), "reachable lighthouse should send direct msg1 immediately on attempt 1")
+
+	// Verify 50ms try_interval + 8 retries gives 1.8s handshake timeout cap.
+	assert.Equal(t, 1800*time.Millisecond, hsTimeout(8, 50*time.Millisecond))
+}
+
+// A lighthouse with remote_allow_list blocking 77.234.200.0/26 and serve_allow_list
+// allowing it must (a) store and serve 77.234.200.2:4242 to other peers, (b) send zero
+// direct outbound IX/KEM handshake packets or punchy packets to 77.234.200.2:4242 itself,
+// and (c) still fall back to relays immediately.
+func TestServeAllowList_LighthouseServesButNeverSendsDirectOutboundToNodirectPeer(t *testing.T) {
+	hm, conn := newFragTestManager(t)
+	hm.mainHostMap.preferredRanges.Store(&[]netip.Prefix{})
+
+	c := config.NewC(hm.l)
+	require.NoError(t, c.LoadString(`
+listen:
+  port: 4242
+lighthouse:
+  am_lighthouse: true
+  remote_allow_list:
+    0.0.0.0/0: true
+    77.234.200.0/26: false
+  serve_allow_list:
+    0.0.0.0/0: true
+    192.168.0.0/16: false
+relay:
+  use_relays: true
+punchy:
+  punch: true
+`))
+	cs := hm.f.pki.getCertState()
+	lh, err := newLightHouseFromConfig(t.Context(), hm.l, c, cs, nil, nil, nil, true)
+	require.NoError(t, err)
+	hm.lightHouse = lh
+	hm.f.lightHouse = lh
+	hm.f.myVpnAddrsTable = cs.myVpnAddrsTable
+	hm.f.relayManager = NewRelayManager(t.Context(), hm.l, hm.mainHostMap, c)
+
+	peerVpn := netip.MustParseAddr("10.0.0.20")
+	otherPeer := netip.MustParseAddr("10.0.0.30")
+	relayVpn := netip.MustParseAddr("10.0.0.10")
+	nodirectAP := netip.MustParseAddrPort("77.234.200.2:4242")
+
+	// (a) Peer registers its 77.234.200.2:4242 address + relay with the lighthouse;
+	// lighthouse stores it (via serve_allow_list) and serves it to another peer on HostQuery.
+	lhh := lh.NewRequestHandler()
+	w := &testEncWriter{}
+	lhh.handleHostUpdateNotification(&NebulaMeta{
+		Type: NebulaMeta_HostUpdateNotification,
+		Details: &NebulaMetaDetails{
+			VpnAddr:       netAddrToProtoAddr(peerVpn),
+			V4AddrPorts:   []*V4AddrPort{netAddrToProtoV4AddrPort(nodirectAP.Addr(), nodirectAP.Port())},
+			RelayVpnAddrs: []*Addr{netAddrToProtoAddr(relayVpn)},
+		},
+	}, []netip.Addr{peerVpn}, w)
+
+	cached := lh.QueryCache([]netip.Addr{peerVpn})
+	assert.Contains(t, cached.CopyAddrs(nil), nodirectAP, "lighthouse must store nodirect IP via serve_allow_list")
+	var served []*V4AddrPort
+	found, _, qerr := lh.queryAndPrepMessage(peerVpn, func(cc *cache) (int, error) {
+		var m NebulaMeta
+		m.Details = &NebulaMetaDetails{}
+		lhh.coalesceAnswers(cert.Version2, cc, &m)
+		served = m.Details.V4AddrPorts
+		return 0, nil
+	})
+	require.NoError(t, qerr)
+	require.True(t, found)
+	require.Len(t, served, 1)
+	assert.Equal(t, nodirectAP, protoV4AddrPortToNetAddrPort(served[0]), "lighthouse must serve nodirect IP to other peers like %s", otherPeer)
+
+	// (b) + (c) Outbound IX handshake from this lighthouse to peerVpn must send ZERO
+	// direct UDP packets to 77.234.200.2:4242 and immediately fall back to relayVpn.
+	hm.StartHandshake(peerVpn, nil)
+	hm.ix.handleOutbound(ixRetry{vpnAddr: peerVpn}, true)
+	assert.Empty(t, conn.take(), "IX outbound handshake must filter remote_allow_list-blocked IP")
+	assert.True(t, hm.hasPendingVpnAddr(relayVpn), "IX outbound handshake must immediately fall back to StartRelays")
+
+	// Clean up IX pending handshake and verify KEM outbound broadcast also filters nodirectAP.
+	hm.DeleteHostInfo(hm.QueryVpnAddr(peerVpn))
+	hm.DeleteHostInfo(hm.QueryVpnAddr(relayVpn))
+
+	ca, _, caKey, _ := cert_test.NewTestCaCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, time.Time{}, time.Time{}, nil, nil, nil)
+	kemCert, _, kemKeyPEM, _ := cert_test.NewTestCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, ca, caKey, "lh", time.Time{}, time.Time{}, []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")}, nil, nil)
+	kemKey, _, kemCurve, err := cert.UnmarshalPrivateKeyFromPEM(kemKeyPEM)
+	require.NoError(t, err)
+	kemCS, err := newCertState(cert.Version2, nil, kemCert, false, kemCurve, kemKey, "aes")
+	require.NoError(t, err)
+	hm.f.pki.cs.Store(kemCS)
+
+	hm.StartHandshake(peerVpn, nil)
+	hm.kem.trigger(peerVpn)
+	assert.Empty(t, conn.take(), "KEM outbound handshake must filter remote_allow_list-blocked IP")
+	assert.True(t, hm.hasPendingVpnAddr(relayVpn), "KEM outbound handshake must immediately fall back to StartRelays")
+
+	// Punchy on this lighthouse must also never send direct UDP to nodirectAP.
+	punchConn := &recordingConn{}
+	p := NewPunchyFromConfig(hm.l, c, punchConn)
+	p.Start(t.Context(), nil, hm.mainHostMap, lh)
+	assert.Equal(t, 0, p.PunchPublicRemotes(cached), "PunchPublicRemotes must not punch nodirect IP")
+	punchConn.mu.Lock()
+	assert.Empty(t, punchConn.writes)
+	punchConn.mu.Unlock()
+}
+
+// Regression test for P1: when relay.use_map appends a detour at hh.counter >= 3
+// (mutating hh.lastRelays), a lighthouseTriggered wake with unchanged remotes and
+// base relays must return early without sending duplicate packets or bumping hh.counter.
+func TestIXHandleOutbound_UseMapDetourDoesNotCauseTriggerStorm(t *testing.T) {
+	hm, conn := newFragTestManager(t)
+	hm.mainHostMap.preferredRanges.Store(&[]netip.Prefix{})
+
+	c := config.NewC(hm.l)
+	require.NoError(t, c.LoadString(`
+relay:
+  use_relays: true
+  use_map: true
+`))
+	rm := NewRelayManager(t.Context(), hm.l, hm.mainHostMap, c)
+	hm.f.relayManager = rm
+	hm.f.lightHouse = hm.lightHouse
+	hm.f.myVpnAddrsTable = hm.f.pki.getCertState().myVpnAddrsTable
+
+	peerVpn := netip.MustParseAddr("10.0.0.20")
+	baseRelay := netip.MustParseAddr("10.0.0.10")
+	detourRelay := netip.MustParseAddr("10.0.0.11")
+	remoteAP := netip.MustParseAddrPort("198.51.100.20:4242")
+
+	// Seed peer's remote list with one direct addr and one base relay, and seed a map detour.
+	rl := hm.lightHouse.QueryCache([]netip.Addr{peerVpn})
+	rl.unlockedSetV4(peerVpn, peerVpn, []*V4AddrPort{netAddrToProtoV4AddrPort(remoteAP.Addr(), remoteAP.Port())}, func(netip.Addr, *V4AddrPort) bool { return true })
+	rl.unlockedSetRelay(peerVpn, []netip.Addr{baseRelay})
+	hm.lightHouse.detours.Store(&detourSnap{
+		at: time.Now(),
+		by: map[netip.Addr][]detour{
+			peerVpn: {{Relay: detourRelay, CostUs: 5000}},
+		},
+	})
+
+	hm.StartHandshake(peerVpn, nil)
+	hh := hm.ix.queryVpnIp(peerVpn)
+	require.NotNil(t, hh)
+
+	// Run 3 normal retry ticks so hh.counter reaches 3 and addMapRelays appends detourRelay to hh.lastRelays.
+	for attempt := int64(1); attempt <= 3; attempt++ {
+		hm.ix.handleOutbound(ixRetry{vpnAddr: peerVpn, attempt: hh.attempt}, false)
+		assert.Equal(t, attempt, hh.counter)
+		assert.NotEmpty(t, conn.take())
+	}
+	assert.Contains(t, hh.lastRelays, detourRelay, "use_map should have appended detourRelay at counter 3")
+	assert.Equal(t, []netip.Addr{baseRelay}, hh.lastBaseRelays, "lastBaseRelays tracks non-detour relays")
+
+	// Now simulate repeated lighthouseTriggered wakes with unchanged remotes & base relays.
+	for range 3 {
+		hm.ix.handleOutbound(ixRetry{vpnAddr: peerVpn}, true)
+		assert.Equal(t, int64(3), hh.counter, "unchanged lighthouse trigger must not burn hh.counter")
+		assert.Empty(t, conn.take(), "unchanged lighthouse trigger must not send duplicate packets")
 	}
 }

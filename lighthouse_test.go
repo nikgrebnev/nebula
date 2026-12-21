@@ -1049,13 +1049,21 @@ func TestLighthouse_reloadAdvertiseAddrInNetworkFails(t *testing.T) {
 // recordingConn is a udp.Conn that records where it was asked to write
 type recordingConn struct {
 	udp.NoopConn
-	v4Only bool
+	v4Only    bool
+	localAddr netip.AddrPort
 
 	mu     sync.Mutex
 	writes []netip.AddrPort
 }
 
 func (c *recordingConn) IPv4Only() bool { return c.v4Only }
+
+func (c *recordingConn) LocalAddr() (netip.AddrPort, error) {
+	if c.localAddr.IsValid() {
+		return c.localAddr, nil
+	}
+	return c.NoopConn.LocalAddr()
+}
 
 func (c *recordingConn) WriteTo(_ []byte, addr netip.AddrPort) error {
 	c.mu.Lock()
@@ -1183,5 +1191,251 @@ func TestLighthouse_V4OnlyMultiUplink(t *testing.T) {
 			assert.Equal(t, tc.want, lh.v4Only)
 			assert.Equal(t, tc.want, lh.QueryCache([]netip.Addr{netip.MustParseAddr("10.128.0.2")}).v4Only)
 		})
+	}
+}
+
+func TestLighthouse_NebulaPortMultiUplink(t *testing.T) {
+	l := test.NewLogger()
+	cs := testCertState(netip.MustParsePrefix("10.128.0.1/24"))
+
+	t.Run("uses pc local port when socket is open", func(t *testing.T) {
+		c := config.NewC(l)
+		require.NoError(t, c.LoadString(`
+lighthouse:
+  am_lighthouse: true
+listen:
+  uplinks:
+    - {name: u0, port: 4242}
+    - {name: u1, port: 0}
+`))
+		u0 := &recordingConn{localAddr: netip.MustParseAddrPort("0.0.0.0:4242")}
+		u1 := &recordingConn{localAddr: netip.MustParseAddrPort("0.0.0.0:51234")}
+		lh, err := newLightHouseFromConfig(t.Context(), l, c, cs, u0, []udp.Conn{u0, u1}, nil, false)
+		require.NoError(t, err)
+		assert.Equal(t, uint32(4242), lh.nebulaPort)
+	})
+
+	t.Run("uses listen.uplinks[0].port when pc is nil (configTest)", func(t *testing.T) {
+		c := config.NewC(l)
+		require.NoError(t, c.LoadString(`
+lighthouse:
+  am_lighthouse: true
+listen:
+  uplinks:
+    - {name: u0, port: 4242}
+    - {name: u1, port: 0}
+`))
+		lh, err := newLightHouseFromConfig(t.Context(), l, c, cs, nil, nil, nil, true)
+		require.NoError(t, err)
+		assert.Equal(t, uint32(4242), lh.nebulaPort)
+	})
+
+	t.Run("rejects port 0 primary uplink on lighthouse when pc is nil", func(t *testing.T) {
+		c := config.NewC(l)
+		require.NoError(t, c.LoadString(`
+lighthouse:
+  am_lighthouse: true
+listen:
+  uplinks:
+    - {name: u0, port: 0}
+`))
+		_, err := newLightHouseFromConfig(t.Context(), l, c, cs, nil, nil, nil, true)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "no port number is set")
+	})
+}
+
+func TestLighthouse_ServeAllowList(t *testing.T) {
+	l := test.NewLogger()
+	cs := testCertState(netip.MustParsePrefix("10.128.0.1/24"))
+	peerVpn := netip.MustParseAddr("10.128.0.20")
+	nodirectIP := netip.MustParseAddr("77.234.200.10")
+	privateIP := netip.MustParseAddr("192.168.1.10")
+	publicIP := netip.MustParseAddr("198.51.100.5")
+
+	// Start without serve_allow_list: falls back to remote_allow_list.
+	c := config.NewC(l)
+	require.NoError(t, c.LoadString(`
+listen:
+  port: 4242
+lighthouse:
+  am_lighthouse: true
+  remote_allow_list:
+    0.0.0.0/0: true
+    77.234.200.0/26: false
+    192.168.0.0/16: false
+`))
+	lh, err := newLightHouseFromConfig(t.Context(), l, c, cs, nil, nil, nil, true)
+	require.NoError(t, err)
+	assert.False(t, lh.GetRemoteAllowList().Allow(peerVpn, nodirectIP))
+	assert.False(t, lh.shouldAdd([]netip.Addr{peerVpn}, nodirectIP))
+	assert.False(t, lh.unlockedShouldAddV4(peerVpn, netAddrToProtoV4AddrPort(nodirectIP, 4242)))
+	assert.True(t, lh.shouldAdd([]netip.Addr{peerVpn}, publicIP))
+
+	// Hot-reload adding serve_allow_list: remote_allow_list still blocks nodirectIP,
+	// while serve_allow_list allows storing/serving nodirectIP and still blocks RFC1918.
+	res := c.ReloadConfigString(`
+listen:
+  port: 4242
+lighthouse:
+  am_lighthouse: true
+  remote_allow_list:
+    0.0.0.0/0: true
+    77.234.200.0/26: false
+    192.168.0.0/16: false
+  serve_allow_list:
+    0.0.0.0/0: true
+    192.168.0.0/16: false
+`)
+	require.NoError(t, res.Err)
+	assert.False(t, res.Failed)
+	assert.False(t, lh.GetRemoteAllowList().Allow(peerVpn, nodirectIP), "remote_allow_list must keep blocking direct UDP")
+	assert.False(t, lh.GetRemoteAllowList().AllowUnknownVpnAddr(nodirectIP))
+	assert.True(t, lh.shouldAdd([]netip.Addr{peerVpn}, nodirectIP), "serve_allow_list must allow storing/serving nodirectIP")
+	assert.True(t, lh.unlockedShouldAddV4(peerVpn, netAddrToProtoV4AddrPort(nodirectIP, 4242)))
+	assert.True(t, lh.unlockedShouldAddV6(peerVpn, netAddrToProtoV6AddrPort(netip.MustParseAddr("2001:db8::1"), 4242)))
+	assert.False(t, lh.shouldAdd([]netip.Addr{peerVpn}, privateIP))
+
+	// handleHostPunchNotification MUST consult remote_allow_list (not serve_allow_list),
+	// because hole-punching is an outbound direct-UDP send by this node.
+	punchConn := &recordingConn{}
+	lh.punchy = NewPunchyFromConfig(l, c, punchConn)
+	lh.punchy.punch.Store(true)
+	punchHM := newHostMap(l)
+	punchHM.preferredRanges.Store(&[]netip.Prefix{})
+	lh.punchy.Start(t.Context(), nil, punchHM, lh)
+	lhVpn := netip.MustParseAddr("10.128.0.2")
+	lhs := []netip.Addr{lhVpn}
+	lh.lighthouses.Store(&lhs)
+	lhh := lh.NewRequestHandler()
+	punchMeta := &NebulaMeta{
+		Type: NebulaMeta_HostPunchNotification,
+		Details: &NebulaMetaDetails{
+			VpnAddr: netAddrToProtoAddr(peerVpn),
+			V4AddrPorts: []*V4AddrPort{
+				netAddrToProtoV4AddrPort(nodirectIP, 4242),
+				netAddrToProtoV4AddrPort(privateIP, 4242),
+			},
+		},
+	}
+	lhh.handleHostPunchNotification(punchMeta, []netip.Addr{lhVpn}, nil)
+	// Neither nodirectIP (blocked by remote_allow_list) nor privateIP should be punched.
+	rl := NewRemoteList([]netip.Addr{peerVpn}, nil)
+	rl.unlockedSetV4(peerVpn, peerVpn, []*V4AddrPort{netAddrToProtoV4AddrPort(nodirectIP, 4242)}, func(netip.Addr, *V4AddrPort) bool { return true })
+	assert.Equal(t, 0, lh.punchy.PunchPublicRemotes(rl), "PunchPublicRemotes must respect remote_allow_list")
+	hiPunch := &HostInfo{vpnAddrs: []netip.Addr{peerVpn}}
+	hiPunch.SetRemotes(rl)
+	hiPunch.SetRemote(netip.AddrPortFrom(nodirectIP, 4242))
+	lh.punchy.punchEverything.Store(true)
+	lh.punchy.SendPunchToAll(hiPunch)
+	lh.punchy.punchEverything.Store(false)
+	lh.punchy.SendPunch(hiPunch)
+	punchConn.mu.Lock()
+	assert.Empty(t, punchConn.writes, "punchy must not send direct UDP to remote_allow_list-blocked IP")
+	punchConn.mu.Unlock()
+
+	// Empty serve_allow_list ({}) falls back to remote_allow_list (never constructs an allow-all list).
+	res = c.ReloadConfigString(`
+listen:
+  port: 4242
+lighthouse:
+  am_lighthouse: true
+  remote_allow_list:
+    0.0.0.0/0: true
+    77.234.200.0/26: false
+    "::/0": false
+  serve_allow_list: {}
+`)
+	require.NoError(t, res.Err)
+	assert.False(t, res.Failed)
+	assert.Nil(t, lh.serveAllowList.Load(), "empty serve_allow_list map must clear override and fall back")
+	assert.False(t, lh.shouldAdd([]netip.Addr{peerVpn}, nodirectIP))
+	assert.False(t, lh.shouldAdd([]netip.Addr{peerVpn}, netip.MustParseAddr("2001:db8::1")),
+		"empty serve_allow_list must not silently allow IPv6 when remote_allow_list denies ::/0")
+
+	// Restore valid serve_allow_list before testing invalid reload preservation.
+	res = c.ReloadConfigString(`
+listen:
+  port: 4242
+lighthouse:
+  am_lighthouse: true
+  remote_allow_list:
+    0.0.0.0/0: true
+    77.234.200.0/26: false
+  serve_allow_list:
+    0.0.0.0/0: true
+    192.168.0.0/16: false
+`)
+	require.NoError(t, res.Err)
+	assert.False(t, res.Failed)
+
+	// Invalid serve_allow_list on reload fails cleanly and preserves previous serve_allow_list.
+	res = c.ReloadConfigString(`
+listen:
+  port: 4242
+lighthouse:
+  am_lighthouse: true
+  remote_allow_list:
+    0.0.0.0/0: true
+    77.234.200.0/26: false
+  serve_allow_list:
+    not-a-cidr: true
+`)
+	assert.True(t, res.Failed)
+	assert.True(t, lh.shouldAdd([]netip.Addr{peerVpn}, nodirectIP))
+
+	// Removing serve_allow_list on reload falls back to remote_allow_list again.
+	res = c.ReloadConfigString(`
+listen:
+  port: 4242
+lighthouse:
+  am_lighthouse: true
+  remote_allow_list:
+    0.0.0.0/0: true
+    77.234.200.0/26: false
+`)
+	require.NoError(t, res.Err)
+	assert.False(t, res.Failed)
+	assert.False(t, lh.shouldAdd([]netip.Addr{peerVpn}, nodirectIP))
+}
+
+func TestLighthouse_ParseLighthousesWithRemoteAllowListBlocked(t *testing.T) {
+	l := test.NewLogger()
+	cs := testCertState(netip.MustParsePrefix("10.128.0.50/24"))
+	c := config.NewC(l)
+	require.NoError(t, c.LoadString(`
+static_host_map:
+  "10.128.0.1": ["198.51.100.1:4242"]
+  "10.128.0.2": ["198.51.100.2:4242"]
+  "10.128.0.3": ["198.51.100.3:4242"]
+  "10.128.0.4": ["135.181.143.4:4242"]
+  "10.128.0.5": ["77.234.200.5:4242"]
+lighthouse:
+  am_lighthouse: false
+  hosts:
+    - "10.128.0.1"
+    - "10.128.0.2"
+    - "10.128.0.3"
+    - "10.128.0.4"
+    - "10.128.0.5"
+  remote_allow_list:
+    0.0.0.0/0: true
+    135.181.143.0/24: false
+    77.234.200.0/26: false
+`))
+	lh, err := newLightHouseFromConfig(t.Context(), l, c, cs, nil, nil, nil, true)
+	require.NoError(t, err)
+	assert.Len(t, lh.GetLighthouses(), 5)
+	assert.Len(t, lh.GetStaticHostList(), 5)
+
+	// Reachable lighthouses retain their direct static remotes.
+	for _, vpn := range []string{"10.128.0.1", "10.128.0.2", "10.128.0.3"} {
+		rl := lh.QueryCache([]netip.Addr{netip.MustParseAddr(vpn)})
+		assert.Len(t, rl.CopyAddrs(nil), 1, "reachable lighthouse %s keeps direct addr", vpn)
+	}
+	// Blocked lighthouses are still valid static lighthouses with 0 direct remotes (relay fallback).
+	for _, vpn := range []string{"10.128.0.4", "10.128.0.5"} {
+		rl := lh.QueryCache([]netip.Addr{netip.MustParseAddr(vpn)})
+		assert.Empty(t, rl.CopyAddrs(nil), "remote_allow_list-blocked lighthouse %s has no direct addr", vpn)
 	}
 }

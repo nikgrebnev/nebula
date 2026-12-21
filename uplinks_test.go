@@ -52,8 +52,19 @@ func Test_ParseUplinks(t *testing.T) {
 			err: `listen.uplinks[1] "b": 0.0.0.0:4242 is already used by uplink 0 "a"`},
 		{name: "same host, both port 0", yaml: "listen: {uplinks: [{name: a}, {name: b}]}", routines: 1,
 			want: []uplinkConfig{{Name: "a", Host: "0.0.0.0"}, {Name: "b", Host: "0.0.0.0"}}},
-		{name: "lighthouse", yaml: "lighthouse: {am_lighthouse: true}\nlisten: {uplinks: [{name: a}]}", routines: 1,
-			err: "not allowed on a lighthouse"},
+		{name: "lighthouse without fixed primary port", yaml: "lighthouse: {am_lighthouse: true}\nlisten: {uplinks: [{name: u0}]}", routines: 1,
+			err: "primary uplink must set a fixed port on a lighthouse"},
+		{name: "lighthouse with fixed u0 and random u1..u3", yaml: "lighthouse: {am_lighthouse: true}\nlisten:\n  uplinks:\n    - {name: u0, port: 4242}\n    - {name: u1, port: 0}\n    - {name: u2}\n    - {name: u3, port: 4243}\n", routines: 1,
+			want: []uplinkConfig{
+				{Name: "u0", Host: "0.0.0.0", Port: 4242},
+				{Name: "u1", Host: "0.0.0.0", Port: 0},
+				{Name: "u2", Host: "0.0.0.0", Port: 0},
+				{Name: "u3", Host: "0.0.0.0", Port: 4243},
+			}},
+		{name: "lighthouse with too many uplinks", yaml: "lighthouse: {am_lighthouse: true}\nlisten: {uplinks: [{name: a, port: 4242}, {name: b}, {name: c}, {name: d}, {name: e}]}", routines: 1,
+			err: "5 entries, at most 4"},
+		{name: "lighthouse with multiple routines", yaml: "lighthouse: {am_lighthouse: true}\nlisten: {uplinks: [{name: a, port: 4242}, {name: b}]}", routines: 2,
+			err: "needs routines: 1, got 2"},
 		{name: "not a list", yaml: "listen: {uplinks: {name: a}}", routines: 1, err: "must be a list"},
 	}
 	for _, tt := range tests {

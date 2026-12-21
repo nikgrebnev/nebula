@@ -57,11 +57,15 @@ type LightHouse struct {
 	addrMap map[netip.Addr]*RemoteList
 
 	// filters remote addresses allowed for each host
-	// - When we are a lighthouse, this filters what addresses we store and
-	// respond with.
-	// - When we are not a lighthouse, this filters which addresses we accept
-	// from lighthouses.
+	// - When we are a lighthouse without serve_allow_list, this filters what
+	//   addresses we store and respond with.
+	// - Always used for direct-UDP transport checks (incoming handshakes and roaming).
 	remoteAllowList atomic.Pointer[RemoteAllowList]
+
+	// optional override for addresses stored/served in the lighthouse cache
+	// (shouldAdd / unlockedShouldAddV4 / unlockedShouldAddV6).
+	// When nil, GetServeAllowList falls back to remoteAllowList.
+	serveAllowList atomic.Pointer[RemoteAllowList]
 
 	// filters local addresses that we advertise to lighthouses
 	localAllowList atomic.Pointer[LocalAllowList]
@@ -200,11 +204,21 @@ func newLightHouseFromConfig(ctx context.Context, l *slog.Logger, c *config.C, c
 
 // lighthouseNebulaPort returns the port the node advertises with its local
 // addresses. When listen.uplinks is active, listen.port is ignored and the
-// primary uplink socket's local port is discovered instead.
+// primary uplink socket's local port (or listen.uplinks[0].port when pc is nil,
+// e.g. during configTest) is discovered instead.
 func lighthouseNebulaPort(c *config.C, pc udp.Conn, amLighthouse bool) (uint32, error) {
 	nebulaPort := uint32(c.GetInt("listen.port", 0))
 	if ups, _ := c.Get("listen.uplinks").([]any); len(ups) > 0 {
 		nebulaPort = 0
+		if pc != nil {
+			uPort, err := pc.LocalAddr()
+			if err != nil {
+				return 0, util.NewContextualError("Failed to get listening port", nil, err)
+			}
+			nebulaPort = uint32(uPort.Port())
+		} else {
+			nebulaPort = primaryUplinkPort(ups)
+		}
 	}
 	if amLighthouse && nebulaPort == 0 {
 		return 0, util.NewContextualError("lighthouse.am_lighthouse enabled on node but no port number is set in config", nil, nil)
@@ -249,6 +263,15 @@ func (lh *LightHouse) GetLighthouses() []netip.Addr {
 }
 
 func (lh *LightHouse) GetRemoteAllowList() *RemoteAllowList {
+	return lh.remoteAllowList.Load()
+}
+
+// GetServeAllowList returns lighthouse.serve_allow_list when configured,
+// falling back to lighthouse.remote_allow_list when unset.
+func (lh *LightHouse) GetServeAllowList() *RemoteAllowList {
+	if sal := lh.serveAllowList.Load(); sal != nil {
+		return sal
+	}
 	return lh.remoteAllowList.Load()
 }
 
@@ -352,6 +375,25 @@ func (lh *LightHouse) reload(c *config.C, initial bool, r *config.Reload) error 
 		lh.remoteAllowList.Store(ral)
 		if !initial {
 			lh.l.Info("lighthouse.remote_allow_list and/or lighthouse.remote_allow_ranges has changed")
+		}
+	}
+
+	if initial || c.HasChanged("lighthouse.serve_allow_list") {
+		raw := c.Get("lighthouse.serve_allow_list")
+		if rawMap, ok := raw.(map[string]any); raw == nil || (ok && len(rawMap) == 0) {
+			lh.serveAllowList.Store(nil)
+			if !initial {
+				lh.l.Info("lighthouse.serve_allow_list cleared; falling back to lighthouse.remote_allow_list")
+			}
+		} else {
+			al, err := newAllowListFromConfig(c, "lighthouse.serve_allow_list", nil)
+			if err != nil {
+				return util.NewContextualError("Invalid lighthouse.serve_allow_list", nil, err)
+			}
+			lh.serveAllowList.Store(&RemoteAllowList{AllowList: al})
+			if !initial {
+				lh.l.Info("lighthouse.serve_allow_list has changed")
+			}
 		}
 	}
 
@@ -843,9 +885,9 @@ func (lh *LightHouse) unlockedGetRemoteList(allAddrs []netip.Addr) *RemoteList {
 }
 
 func (lh *LightHouse) shouldAdd(vpnAddrs []netip.Addr, to netip.Addr) bool {
-	allow := lh.GetRemoteAllowList().AllowAll(vpnAddrs, to)
+	allow := lh.GetServeAllowList().AllowAll(vpnAddrs, to)
 	if lh.l.Enabled(context.Background(), logging.LevelTrace) {
-		lh.l.Log(context.Background(), logging.LevelTrace, "remoteAllowList.Allow",
+		lh.l.Log(context.Background(), logging.LevelTrace, "serveAllowList.Allow",
 			"vpnAddrs", vpnAddrs,
 			"udpAddr", to,
 			"allow", allow,
@@ -865,9 +907,9 @@ func (lh *LightHouse) shouldAdd(vpnAddrs []netip.Addr, to netip.Addr) bool {
 // unlockedShouldAddV4 checks if to is allowed by our allow list
 func (lh *LightHouse) unlockedShouldAddV4(vpnAddr netip.Addr, to *V4AddrPort) bool {
 	udpAddr := protoV4AddrPortToNetAddrPort(to)
-	allow := lh.GetRemoteAllowList().Allow(vpnAddr, udpAddr.Addr())
+	allow := lh.GetServeAllowList().Allow(vpnAddr, udpAddr.Addr())
 	if lh.l.Enabled(context.Background(), logging.LevelTrace) {
-		lh.l.Log(context.Background(), logging.LevelTrace, "remoteAllowList.Allow",
+		lh.l.Log(context.Background(), logging.LevelTrace, "serveAllowList.Allow",
 			"vpnAddr", vpnAddr,
 			"udpAddr", udpAddr,
 			"allow", allow,
@@ -888,9 +930,9 @@ func (lh *LightHouse) unlockedShouldAddV4(vpnAddr netip.Addr, to *V4AddrPort) bo
 // unlockedShouldAddV6 checks if to is allowed by our allow list
 func (lh *LightHouse) unlockedShouldAddV6(vpnAddr netip.Addr, to *V6AddrPort) bool {
 	udpAddr := protoV6AddrPortToNetAddrPort(to)
-	allow := lh.GetRemoteAllowList().Allow(vpnAddr, udpAddr.Addr())
+	allow := lh.GetServeAllowList().Allow(vpnAddr, udpAddr.Addr())
 	if lh.l.Enabled(context.Background(), logging.LevelTrace) {
-		lh.l.Log(context.Background(), logging.LevelTrace, "remoteAllowList.Allow",
+		lh.l.Log(context.Background(), logging.LevelTrace, "serveAllowList.Allow",
 			"vpnAddr", vpnAddr,
 			"udpAddr", udpAddr,
 			"allow", allow,

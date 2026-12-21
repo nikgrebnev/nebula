@@ -283,3 +283,61 @@ func Test_RunBulkTest_WakesIdleLinkMapPeers(t *testing.T) {
 	assert.Equal(t, "no_tunnel", rep.Results[0].State)
 	assert.Equal(t, 1, rep.Summary.NoTunnel)
 }
+
+func Test_MaybeBulkProbe_SkipsPrimaryUplinkOnMultiUplinkLighthouse(t *testing.T) {
+	l := test.NewLogger()
+	now := time.Now()
+	peer := netip.MustParseAddr("10.0.0.35")
+
+	newSetup := func(amLighthouse bool, uplinkCount int, activeUplink uint8) (*connectionManager, *HostInfo) {
+		lh := newTestLighthouse()
+		lh.amLighthouse = amLighthouse
+		ups := make([]UplinkConn, uplinkCount)
+		for i := range ups {
+			ups[i] = UplinkConn{Name: "u", Conn: &udp.NoopConn{}}
+		}
+		cm := &connectionManager{
+			l: l,
+			intf: &Interface{
+				lightHouse: lh,
+				uplinks:    ups,
+			},
+			bulkCtx: context.Background(),
+		}
+		cm.bulkProbeInterval.Store(int64(time.Minute))
+
+		hi := &HostInfo{vpnAddrs: []netip.Addr{peer}}
+		hi.SetRemoteVia(netip.MustParseAddrPort("198.51.100.4:4242"), activeUplink)
+		return cm, hi
+	}
+
+	t.Run("multi-uplink lighthouse skips background bulk probe on u0", func(t *testing.T) {
+		cm, hi := newSetup(true, 4, 0)
+		cm.maybeBulkProbe(hi, now)
+		cm.bulkBgMu.Lock()
+		busy := cm.bulkBgBusy
+		nextAt := cm.bulkBgNextAt
+		cm.bulkBgMu.Unlock()
+		assert.False(t, busy, "u0 must not launch background bulk probe")
+		assert.True(t, nextAt.IsZero(), "stagger window must not be consumed")
+		assert.True(t, hi.bulkDue(now, time.Minute), "peer remains due once migrated to u1..u3")
+	})
+
+	t.Run("multi-uplink lighthouse allows background bulk probe on u1", func(t *testing.T) {
+		cm, hi := newSetup(true, 4, 1)
+		cm.maybeBulkProbe(hi, now)
+		cm.bulkBgMu.Lock()
+		nextAt := cm.bulkBgNextAt
+		cm.bulkBgMu.Unlock()
+		assert.False(t, nextAt.IsZero(), "u1 should schedule background bulk probe")
+	})
+
+	t.Run("non-lighthouse with multiple uplinks still probes u0", func(t *testing.T) {
+		cm, hi := newSetup(false, 2, 0)
+		cm.maybeBulkProbe(hi, now)
+		cm.bulkBgMu.Lock()
+		nextAt := cm.bulkBgNextAt
+		cm.bulkBgMu.Unlock()
+		assert.False(t, nextAt.IsZero(), "non-lighthouse should probe u0 normally")
+	})
+}

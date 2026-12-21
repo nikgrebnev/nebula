@@ -558,6 +558,12 @@ func (cm *connectionManager) maybeBulkProbe(hostinfo *HostInfo, now time.Time) {
 	if !ok {
 		return
 	}
+	// On a multi-uplink lighthouse, avoid sending 34 KB background bursts over
+	// u0 (:4242): wait for path probing to migrate the tunnel onto u1..u3 (and
+	// keep :4242 under 16 KB TSPU/DPI caps if a peer stays on u0 behind NAT).
+	if cm.isMultiUplinkLighthouse() && !key.relay.IsValid() && key.uplink == 0 {
+		return
+	}
 	cm.triggerAsyncBulkProbe(hostinfo, key, now, true)
 }
 
