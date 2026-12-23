@@ -106,6 +106,7 @@ func newLighthouseMetrics() *MessageMetrics {
 			NebulaMeta_MapPush,
 			NebulaMeta_HostWhoami,
 			NebulaMeta_HostWhoamiReply,
+			NebulaMeta_PhoneSync,
 		}
 		for _, i := range used {
 			h[i] = []metrics.Counter{metrics.GetOrRegisterCounter(fmt.Sprintf("lighthouse.%s.%s", t, i.String()), nil)}

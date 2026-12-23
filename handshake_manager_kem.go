@@ -287,3 +287,53 @@ func (m *kemHandshakeManager) pendingHostsLen() int {
 func (m *kemHandshakeManager) pendingIndexesLen() int {
 	return int(m.indexed.Load() + m.responders.n.Load())
 }
+
+func (m *kemHandshakeManager) deletePendingByFilter(fn func(*HostInfo) bool) int {
+	removed := 0
+	for _, hs := range m.copyInitiators() {
+		hs.Lock()
+		if hs.phase != kemEnded {
+			checkHI := hs.hostinfo
+			if checkHI != nil && (checkHI.ConnectionState == nil || checkHI.ConnectionState.peerCert == nil) && hs.machine != nil {
+				if pc := hs.machine.PeerCert(); pc != nil {
+					checkHI = &HostInfo{
+						localIndexId:    checkHI.localIndexId,
+						remoteIndexId:   checkHI.remoteIndexId,
+						vpnAddrs:        checkHI.vpnAddrs,
+						ConnectionState: &ConnectionState{peerCert: pc},
+					}
+				}
+			}
+			if checkHI != nil && fn(checkHI) {
+				m.abandon(hs)
+				removed++
+			}
+		}
+		hs.Unlock()
+	}
+
+	m.mu.RLock()
+	responders := make([]*kemResponder, 0, int(m.responders.n.Load()))
+	for pr := m.responders.oldest; pr != nil; pr = pr.newer {
+		responders = append(responders, pr)
+	}
+	m.mu.RUnlock()
+
+	for _, pr := range responders {
+		pr.Lock()
+		if pr.state.Load() == kemResponderPending {
+			hi := pr.snapshotHostInfo()
+			if pr.machine != nil {
+				if pc := pr.machine.PeerCert(); pc != nil {
+					hi.ConnectionState = &ConnectionState{peerCert: pc}
+				}
+			}
+			if fn(hi) {
+				m.removeResponder(pr)
+				removed++
+			}
+		}
+		pr.Unlock()
+	}
+	return removed
+}

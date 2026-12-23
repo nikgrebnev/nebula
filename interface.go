@@ -50,6 +50,7 @@ type InterfaceConfig struct {
 	relayManager       *relayManager
 	punchy             *Punchy
 	isolatedExit       *isolatedExitPolicy
+	phoneIssuer        *PhoneIssuer
 
 	tryPromoteEvery uint32
 	reQueryEvery    uint32
@@ -89,6 +90,8 @@ type Interface struct {
 	exitClient            *exitClient
 	vpnPanel              *vpnPanel
 	isolatedExit          *isolatedExitPolicy
+	phoneRegistry         *PhoneRegistry
+	phoneIssuer           *PhoneIssuer
 	createTime            time.Time
 	lightHouse            *LightHouse
 	myBroadcastAddrsTable *bart.Lite
@@ -268,6 +271,7 @@ func NewInterface(ctx context.Context, c *InterfaceConfig) (*Interface, error) {
 		dnsServer:             c.DnsServer,
 		handshakeManager:      c.HandshakeManager,
 		isolatedExit:          isolatedExit,
+		phoneIssuer:           c.phoneIssuer,
 		createTime:            time.Now(),
 		lightHouse:            c.lightHouse,
 		dropLocalBroadcast:    c.DropLocalBroadcast,
@@ -814,12 +818,18 @@ func (f *Interface) GetCertState() *CertState {
 }
 
 // verifyCachedCert checks that a peer's cached certificate is still valid
-// against the current CA pool and blocklist.
+// against the current CA pool, blocklist, and phone registry.
 func (f *Interface) verifyCachedCert(now time.Time, c *cert.CachedCertificate) bool {
 	if f.pki == nil {
 		return true
 	}
-	return f.pki.GetCAPool().VerifyCachedCertificate(now, c) == nil
+	if f.pki.GetCAPool().VerifyCachedCertificate(now, c) != nil {
+		return false
+	}
+	if f.phoneRegistry != nil && f.phoneRegistry.IsRevokedCert(c) {
+		return false
+	}
+	return true
 }
 
 // shutdowner is a udp.Conn or overlay.Device whose readers can be woken without releasing their fds

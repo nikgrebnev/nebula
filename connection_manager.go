@@ -878,6 +878,12 @@ func (cm *connectionManager) isInvalidCertificate(now time.Time, hostinfo *HostI
 	caPool := cm.intf.pki.GetCAPool()
 	err := caPool.VerifyCachedCertificate(now, remoteCert)
 	if err == nil {
+		if cm.intf.phoneRegistry != nil && cm.intf.phoneRegistry.IsRevokedCert(remoteCert) {
+			hostinfo.logger(cm.l).Info("Remote certificate is revoked by phone registry, tearing down the tunnel",
+				"fingerprint", remoteCert.Fingerprint,
+			)
+			return true
+		}
 		return false //cert is still valid! yay!
 	} else if err == cert.ErrBlockListed { //avoiding errors.Is for speed
 		// Block listed certificates should always be disconnected

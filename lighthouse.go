@@ -120,6 +120,8 @@ type LightHouse struct {
 	mapPushInterval atomic.Int64
 	// isolatedExit holds the shared reloadable isolated_exit_cidrs policy.
 	isolatedExit *isolatedExitPolicy
+	// phoneRegistry holds the optional distributed phone VPN registry and kill-list.
+	phoneRegistry *PhoneRegistry
 
 	// uplinkCount is the number of listen.uplinks sockets, 0 when unset.
 	// Set once before workers start; atomic for concurrent reply handlers.
@@ -1334,6 +1336,7 @@ func (lhh *LightHouseHandler) resetMeta() *NebulaMeta {
 	details.Roster = nil
 	details.ObservedV4 = nil
 	details.ObservedV6 = nil
+	details.PhonePayload = nil
 	lhh.meta.Details = details
 
 	return lhh.meta
@@ -1427,6 +1430,9 @@ func (lhh *LightHouseHandler) handleRequest(rAddr netip.AddrPort, uplink uint8, 
 			return
 		}
 		lhh.handleHostWhoamiReply(n, fromVpnAddrs, uplink, time.Now())
+
+	case NebulaMeta_PhoneSync:
+		lhh.handlePhoneSync(n, fromVpnAddrs, w)
 	}
 }
 
@@ -1715,6 +1721,8 @@ func (lhh *LightHouseHandler) handleHostUpdateNotification(n *NebulaMeta, fromVp
 	am.unlockedSetV6(fromVpnAddrs[0], fromVpnAddrs[0], n.Details.V6AddrPorts, lhh.lh.unlockedShouldAddV6)
 	am.unlockedSetRelay(fromVpnAddrs[0], relays)
 	am.Unlock()
+
+	lhh.lh.touchPhoneLastSeen(fromVpnAddrs, time.Now())
 
 	n = lhh.resetMeta()
 	n.Type = NebulaMeta_HostUpdateNotificationAck

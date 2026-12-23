@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/slackhq/nebula/config"
@@ -22,6 +23,10 @@ import (
 
 const (
 	maxVpnPanelBodyBytes        = 64 << 10
+	maxPhonePanelBodyBytes      = 4 << 10
+	phoneSyncPollThrottle       = 15 * time.Second
+	phoneSyncManualThrottle     = 5 * time.Second
+	maxPhoneIssueTTLHours       = 87600
 	vpnPanelDesiredStateFile    = "desired.json"
 	vpnPanelPFTokenFile         = "pf.token"
 	defaultVpnNetChangeDebounce = 1 * time.Second
@@ -65,6 +70,38 @@ type vpnPanelBypassRoute struct {
 	Comment string `json:"comment,omitempty"`
 }
 
+type vpnPanelPhoneSummary struct {
+	Enabled     bool   `json:"enabled"`
+	CanIssue    bool   `json:"canIssue"`
+	ActiveCount int    `json:"activeCount"`
+	TotalCount  int    `json:"totalCount"`
+	PoolCIDR    string `json:"poolCidr,omitempty"`
+}
+
+type vpnPanelPhonesResponse struct {
+	Enabled         bool        `json:"enabled"`
+	CanIssue        bool        `json:"canIssue"`
+	PoolCIDR        string      `json:"poolCidr,omitempty"`
+	RevokeAllBefore int64       `json:"revokeAllBefore"`
+	Phones          []PhoneView `json:"phones"`
+}
+
+type vpnPanelPhoneIssueRequest struct {
+	Name     string `json:"name,omitempty"`
+	TTLHours int    `json:"ttlHours,omitempty"`
+}
+
+type vpnPanelPhoneRevokeRequest struct {
+	Scope  string `json:"scope"`
+	Target string `json:"target,omitempty"`
+}
+
+type vpnPanelPhoneRevokeResponse struct {
+	OK              bool        `json:"ok"`
+	RevokeAllBefore int64       `json:"revokeAllBefore"`
+	Phones          []PhoneView `json:"phones"`
+}
+
 type vpnPanelState struct {
 	Self               string                `json:"self,omitempty"`
 	SelfName           string                `json:"selfName,omitempty"`
@@ -73,6 +110,7 @@ type vpnPanelState struct {
 	Lighthouses        []ControlLighthouse   `json:"lighthouses"`
 	PeerSummary        vpnPanelPeerSummary   `json:"peerSummary"`
 	LocalExitNat       *statusExitNat        `json:"localExitNat,omitempty"`
+	PhoneVpn           *vpnPanelPhoneSummary `json:"phoneVpn,omitempty"`
 	OSStatus           vpnOSStatus           `json:"osStatus"`
 	ExitClient         vpnPanelExitClient    `json:"exitClient"`
 	AlwaysOn           bool                  `json:"alwaysOn"`
@@ -153,6 +191,7 @@ type vpnPanel struct {
 	netChangeDebounce  time.Duration
 	gwPollInterval     time.Duration
 	onNetworkReapplied func()
+	lastPhoneSyncReq   atomic.Int64
 
 	mu                sync.Mutex
 	cfg               vpnPanelConfig
@@ -566,6 +605,10 @@ func (p *vpnPanel) handler() http.Handler {
 	mux.HandleFunc("/api/exit/select", p.serveSelectExit)
 	mux.HandleFunc("/api/split", p.serveSplitUpdate)
 	mux.HandleFunc("/api/external-ip", p.serveExternalIP)
+	mux.HandleFunc("/api/phones", p.servePhonesList)
+	mux.HandleFunc("/api/phones/issue", p.servePhonesIssue)
+	mux.HandleFunc("/api/phones/revoke", p.servePhonesRevoke)
+	mux.HandleFunc("/api/phones/sync", p.servePhonesSync)
 	return p.securityMiddleware(mux)
 }
 
@@ -615,7 +658,7 @@ func (p *vpnPanel) serveIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
 	if r.Method == http.MethodHead {
 		return
 	}
@@ -1005,6 +1048,219 @@ func (p *vpnPanel) serveExternalIP(w http.ResponseWriter, r *http.Request) {
 	writePanelJSON(w, http.StatusOK, p.CheckExternalIP(r.Context()))
 }
 
+func (p *vpnPanel) phoneRegistryIfce() (*Interface, *PhoneRegistry) {
+	if p == nil || p.ctrl == nil || p.ctrl.f == nil || p.ctrl.f.phoneRegistry == nil {
+		return nil, nil
+	}
+	return p.ctrl.f, p.ctrl.f.phoneRegistry
+}
+
+func (p *vpnPanel) selfName() string {
+	if p == nil || p.ctrl == nil || p.ctrl.f == nil || len(p.ctrl.f.myVpnAddrs) == 0 {
+		return ""
+	}
+	return p.ctrl.certNameFor(p.ctrl.f.myVpnAddrs[0])
+}
+
+func (p *vpnPanel) phonePoolCIDR(ifce *Interface) string {
+	if ifce == nil || ifce.phoneRegistry == nil {
+		return ""
+	}
+	cfg := ifce.phoneRegistry.Config()
+	if ifce.phoneIssuer != nil {
+		if pool, err := ifce.phoneIssuer.PoolCIDR(cfg); err == nil && pool.IsValid() {
+			return pool.String()
+		}
+	}
+	if cfg.PoolCIDR.IsValid() {
+		return cfg.PoolCIDR.Masked().String()
+	}
+	return ""
+}
+
+func (p *vpnPanel) buildPhoneSummary() *vpnPanelPhoneSummary {
+	ifce, reg := p.phoneRegistryIfce()
+	if reg == nil {
+		return &vpnPanelPhoneSummary{Enabled: false}
+	}
+	phones := reg.ListPhones()
+	activeCount := 0
+	for _, ph := range phones {
+		if ph.Active {
+			activeCount++
+		}
+	}
+	return &vpnPanelPhoneSummary{
+		Enabled:     true,
+		CanIssue:    ifce.phoneIssuer != nil,
+		ActiveCount: activeCount,
+		TotalCount:  len(phones),
+		PoolCIDR:    p.phonePoolCIDR(ifce),
+	}
+}
+
+func (p *vpnPanel) servePhonesList(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		writePanelError(w, r, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	ifce, reg := p.phoneRegistryIfce()
+	if reg == nil {
+		writePanelError(w, r, http.StatusNotFound, "phone_vpn not enabled")
+		return
+	}
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		return
+	}
+	nowNs := time.Now().UnixNano()
+	prev := p.lastPhoneSyncReq.Load()
+	if prev == 0 || nowNs-prev > int64(phoneSyncPollThrottle) {
+		if p.lastPhoneSyncReq.CompareAndSwap(prev, nowNs) {
+			go reg.RequestSync()
+		}
+	}
+	phones := reg.ListPhones()
+	if phones == nil {
+		phones = []PhoneView{}
+	}
+	writePanelJSON(w, http.StatusOK, vpnPanelPhonesResponse{
+		Enabled:         true,
+		CanIssue:        ifce.phoneIssuer != nil,
+		PoolCIDR:        p.phonePoolCIDR(ifce),
+		RevokeAllBefore: reg.RevokeAllBefore(),
+		Phones:          phones,
+	})
+}
+
+func (p *vpnPanel) servePhonesIssue(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		writePanelError(w, r, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	ifce, reg := p.phoneRegistryIfce()
+	if reg == nil {
+		writePanelError(w, r, http.StatusNotFound, "phone_vpn not enabled")
+		return
+	}
+	if ifce.phoneIssuer == nil {
+		writePanelError(w, r, http.StatusBadRequest, "phone issuer is not configured on this node")
+		return
+	}
+	var req vpnPanelPhoneIssueRequest
+	if err := decodePanelJSONLimit(w, r, &req, maxPhonePanelBodyBytes); err != nil {
+		writePanelError(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	var ttl time.Duration
+	if req.TTLHours > 0 {
+		hours := req.TTLHours
+		if hours > maxPhoneIssueTTLHours {
+			hours = maxPhoneIssueTTLHours
+		}
+		ttl = time.Duration(hours) * time.Hour
+	}
+	issued, err := ifce.phoneIssuer.IssuePhone(ifce, req.Name, ttl)
+	if err != nil {
+		code := http.StatusBadRequest
+		if errors.Is(err, ErrPhonePoolExhausted) {
+			code = http.StatusConflict
+		}
+		writePanelError(w, r, code, err.Error())
+		return
+	}
+	p.l.Info("phone_vpn certificate issued",
+		"name", issued.Record.Name,
+		"ip", issued.Record.IP,
+		"fingerprint", issued.Record.Fingerprint,
+	)
+	w.Header().Set("Cache-Control", "no-store")
+	writePanelJSON(w, http.StatusOK, issued)
+}
+
+func (p *vpnPanel) servePhonesRevoke(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		writePanelError(w, r, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	_, reg := p.phoneRegistryIfce()
+	if reg == nil {
+		writePanelError(w, r, http.StatusNotFound, "phone_vpn not enabled")
+		return
+	}
+	var req vpnPanelPhoneRevokeRequest
+	if err := decodePanelJSONLimit(w, r, &req, maxPhonePanelBodyBytes); err != nil {
+		writePanelError(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	by := p.selfName()
+	var err error
+	switch req.Scope {
+	case phoneRevScopePhone:
+		if strings.TrimSpace(req.Target) == "" {
+			writePanelError(w, r, http.StatusBadRequest, "target phone fingerprint is required")
+			return
+		}
+		err = reg.RevokePhone(req.Target, by)
+	case phoneRevScopeIssuer:
+		if strings.TrimSpace(req.Target) == "" {
+			writePanelError(w, r, http.StatusBadRequest, "target issuer fingerprint is required")
+			return
+		}
+		err = reg.RevokeIssuer(req.Target, by)
+	case phoneRevScopeAll:
+		err = reg.RevokeAll(by)
+	default:
+		writePanelError(w, r, http.StatusBadRequest, "invalid revoke scope")
+		return
+	}
+	if err != nil {
+		code := http.StatusInternalServerError
+		if errors.Is(err, ErrInvalidPhoneRecord) {
+			code = http.StatusBadRequest
+		}
+		writePanelError(w, r, code, err.Error())
+		return
+	}
+	p.l.Info("phone_vpn revocation applied",
+		"scope", req.Scope,
+		"by", by,
+	)
+	phones := reg.ListPhones()
+	if phones == nil {
+		phones = []PhoneView{}
+	}
+	writePanelJSON(w, http.StatusOK, vpnPanelPhoneRevokeResponse{
+		OK:              true,
+		RevokeAllBefore: reg.RevokeAllBefore(),
+		Phones:          phones,
+	})
+}
+
+func (p *vpnPanel) servePhonesSync(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		writePanelError(w, r, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	_, reg := p.phoneRegistryIfce()
+	if reg == nil {
+		writePanelError(w, r, http.StatusNotFound, "phone_vpn not enabled")
+		return
+	}
+	nowNs := time.Now().UnixNano()
+	prev := p.lastPhoneSyncReq.Load()
+	if prev == 0 || nowNs-prev >= int64(phoneSyncManualThrottle) {
+		if p.lastPhoneSyncReq.CompareAndSwap(prev, nowNs) {
+			go reg.RequestSync()
+		}
+	}
+	writePanelJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
 func (p *vpnPanel) applyOS(req vpnOSApplyRequest) error {
 	if p.driver == nil {
 		return nil
@@ -1101,11 +1357,12 @@ func (p *vpnPanel) buildState(now time.Time) vpnPanelState {
 	if p.ctrl != nil && p.ctrl.f != nil {
 		if len(p.ctrl.f.myVpnAddrs) > 0 {
 			st.Self = p.ctrl.f.myVpnAddrs[0].String()
-			st.SelfName = p.ctrl.certNameFor(p.ctrl.f.myVpnAddrs[0])
+			st.SelfName = p.selfName()
 		}
 		if p.ctrl.f.exitNat != nil {
 			st.LocalExitNat = p.ctrl.f.exitNat.Status()
 		}
+		st.PhoneVpn = p.buildPhoneSummary()
 	}
 	return st
 }
@@ -1441,7 +1698,11 @@ func prefixesToStrings(in []netip.Prefix) []string {
 }
 
 func decodePanelJSON(w http.ResponseWriter, r *http.Request, dst any) error {
-	r.Body = http.MaxBytesReader(w, r.Body, maxVpnPanelBodyBytes)
+	return decodePanelJSONLimit(w, r, dst, maxVpnPanelBodyBytes)
+}
+
+func decodePanelJSONLimit(w http.ResponseWriter, r *http.Request, dst any, limit int64) error {
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	dec := json.NewDecoder(r.Body)
 	if err := dec.Decode(dst); err != nil {
 		return fmt.Errorf("invalid JSON body: %w", err)

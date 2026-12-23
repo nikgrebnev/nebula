@@ -521,6 +521,22 @@ func (hm *HandshakeManager) DeleteHostInfo(hostinfo *HostInfo) {
 	hm.kem.deleteHostInfo(hostinfo)
 }
 
+// DeletePendingByFilter removes in-flight pending handshakes (outbound IX/KEM
+// initiators and pending KEM responders) for which fn returns true.
+func (hm *HandshakeManager) DeletePendingByFilter(fn func(*HostInfo) bool) int {
+	if hm == nil || fn == nil {
+		return 0
+	}
+	removed := 0
+	if hm.ix != nil {
+		removed += hm.ix.deletePendingByFilter(fn)
+	}
+	if hm.kem != nil {
+		removed += hm.kem.deletePendingByFilter(fn)
+	}
+	return removed
+}
+
 // CheckAndComplete checks for any conflicts in the main hostmap and pending
 // index registry before adding hostinfo to main. If err is nil, it was added.
 // Otherwise err will be:
@@ -781,10 +797,19 @@ func (hm *HandshakeManager) validatePeerCert(via ViaSender, remoteCert *cert.Cac
 }
 
 // certVerifier returns a CertVerifier that validates certs (and optional subordinate CA chains)
-// against the current CA pool.
+// against the current CA pool and phone registry revocations.
 func (hm *HandshakeManager) certVerifier() handshake.CertVerifier {
 	return func(c cert.Certificate, issuer cert.Certificate) (*cert.CachedCertificate, error) {
-		return hm.f.pki.GetCAPool().VerifyCertificateChain(time.Now(), c, issuer)
+		verified, err := hm.f.pki.GetCAPool().VerifyCertificateChain(time.Now(), c, issuer)
+		if err != nil {
+			return nil, err
+		}
+		if hm.f.phoneRegistry != nil {
+			if hm.f.phoneRegistry.IsRevokedCert(verified) {
+				return nil, cert.ErrBlockListed
+			}
+		}
+		return verified, nil
 	}
 }
 

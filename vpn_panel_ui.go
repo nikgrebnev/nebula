@@ -41,14 +41,26 @@ button.sm{padding:2px 7px;font-size:12px}
 #toast.err{border-color:var(--bad);color:#ffa198}
 #toast.warn{border-color:var(--warn);color:#f2cc60}
 #toast.ok{border-color:var(--ok);color:#aff5b4}
-main{display:grid;grid-template-columns:repeat(12,1fr);gap:14px;padding:16px;max-width:1520px;margin:0 auto}
+main{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:14px;padding:16px;max-width:1520px;margin:0 auto}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;display:flex;flex-direction:column;gap:10px;min-width:0}
 .span-7{grid-column:span 7}.span-5{grid-column:span 5}.span-6{grid-column:span 6}.span-12{grid-column:span 12}
 @media(max-width:1080px){.span-7,.span-5,.span-6{grid-column:span 12}}
 .card h2{margin:0;font-size:14px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .sub{font-size:12px;color:var(--muted)}
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.table-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch;max-width:100%}
 .scroll{overflow:auto;max-height:320px;border:1px solid var(--line);border-radius:6px;background:var(--panel2);max-width:100%}
+@media(max-width:720px){
+  header{padding:10px 12px;gap:6px}
+  .top-actions{width:100%}
+  main{padding:10px;gap:10px}
+  .card{padding:10px}
+  button,input:not([type="checkbox"]):not([type="radio"]),select,.tabs button{min-height:44px}
+  .check{min-height:44px}
+  .row{align-items:stretch}
+  .row > input:not([type="checkbox"]):not([type="radio"]),.row > select,.row > button{width:100%;min-width:0}
+  #phoneQrBox{flex-direction:column;align-items:flex-start}
+}
 table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
 th,td{padding:5px 8px;border-bottom:1px solid #1e2832;text-align:left;white-space:nowrap}
 th{position:sticky;top:0;background:#161e26;color:var(--muted);font-weight:600;font-size:12px}
@@ -89,7 +101,7 @@ textarea{min-height:60px;resize:vertical;width:100%}
       <span id="switchMeta" class="sub"></span>
     </h2>
     <div class="sub">Strictly one active exit node (no ECMP); remaining queued exits act as warm standby.</div>
-    <div class="scroll">
+    <div class="scroll table-wrap">
       <table>
         <thead>
           <tr>
@@ -149,7 +161,7 @@ textarea{min-height:60px;resize:vertical;width:100%}
 
   <section class="card span-6">
     <h2><span>3. Split Routing</span><span class="sub">Overrides default VPN mode by longest-prefix match (LPM)</span></h2>
-    <div class="scroll">
+    <div class="scroll table-wrap">
       <table>
         <thead><tr><th>CIDR</th><th>Route</th><th>Comment</th><th></th></tr></thead>
         <tbody id="splitBody"><tr><td colspan="4" class="empty">No rules</td></tr></tbody>
@@ -171,14 +183,14 @@ textarea{min-height:60px;resize:vertical;width:100%}
     <h2><span>4. Channel Telemetry</span><span id="selfMeta" class="sub mono"></span></h2>
     <div class="kpi" id="peerSummary"></div>
     <div class="sub">Uplinks (listen.uplinks):</div>
-    <div class="scroll" style="max-height:130px">
+    <div class="scroll table-wrap" style="max-height:130px">
       <table>
         <thead><tr><th>#</th><th>Name</th><th>Local</th><th>Mark</th><th>Observed</th></tr></thead>
         <tbody id="uplinksBody"><tr><td colspan="5" class="empty">Single socket (uplinks not configured)</td></tr></tbody>
       </table>
     </div>
     <div class="sub">Lighthouses:</div>
-    <div class="scroll" style="max-height:130px">
+    <div class="scroll table-wrap" style="max-height:130px">
       <table>
         <thead><tr><th>VPN IP</th><th>Source</th><th>State</th><th>Addresses</th></tr></thead>
         <tbody id="lhBody"><tr><td colspan="4" class="empty">No lighthouse data</td></tr></tbody>
@@ -196,22 +208,70 @@ textarea{min-height:60px;resize:vertical;width:100%}
         <button id="tabBypass" type="button">Bypass subnets &amp; underlay</button>
       </div>
     </h2>
-    <div id="paneDirect" class="scroll">
+    <div id="paneDirect" class="scroll table-wrap">
       <table>
         <thead><tr><th>Name</th><th>VPN IP</th><th>Remote (underlay)</th><th>Uplink</th><th>RTT</th><th>Loss</th><th>Bulk</th></tr></thead>
         <tbody id="directPeersBody"><tr><td colspan="7" class="empty">No direct peers</td></tr></tbody>
       </table>
     </div>
-    <div id="paneRelayed" class="scroll" style="display:none">
+    <div id="paneRelayed" class="scroll table-wrap" style="display:none">
       <table>
         <thead><tr><th>Name</th><th>VPN IP</th><th>Relay / chain</th><th>RTT</th><th>Loss</th><th>Bulk</th></tr></thead>
         <tbody id="relayedPeersBody"><tr><td colspan="6" class="empty">No relayed peers</td></tr></tbody>
       </table>
     </div>
-    <div id="paneBypass" class="scroll" style="display:none">
+    <div id="paneBypass" class="scroll table-wrap" style="display:none">
       <table>
         <thead><tr><th>CIDR / IP</th><th>Source</th><th>Note</th></tr></thead>
         <tbody id="bypassRoutesBody"><tr><td colspan="3" class="empty">Empty</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="card span-12" id="phonesCard" style="display:none">
+    <h2>
+      <span class="row" style="gap:8px">
+        <span>Phones (VPN)</span>
+        <span id="phonesBadge" class="pill">0 active</span>
+        <span id="phonesPoolBadge" class="pill mono" style="display:none"></span>
+      </span>
+      <span class="row" style="gap:6px">
+        <button id="phonesSyncBtn" type="button">Refresh</button>
+        <button id="killAllPhonesBtn" class="danger" type="button">Kill ALL Phones</button>
+      </span>
+    </h2>
+    <div id="phoneIssueBar" class="row" style="display:none">
+      <input id="phoneNameInput" placeholder="Phone label (optional)" maxlength="48" style="flex:1;min-width:min(200px,100%)">
+      <button id="issuePhoneBtn" class="primary" type="button">Authorize Phone</button>
+    </div>
+    <div id="phoneQrBox" class="row" style="display:none;align-items:flex-start;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--panel2);gap:14px">
+      <img id="phoneQrImg" alt="Phone VPN QR" style="background:#fff;padding:10px;border-radius:8px;display:block;max-width:280px;width:100%;height:auto;image-rendering:pixelated">
+      <div style="flex:1;min-width:min(220px,100%);display:flex;flex-direction:column;gap:8px">
+        <div id="phoneQrMeta" class="mono"></div>
+        <details>
+          <summary style="cursor:pointer;color:var(--accent)">Bootstrap text payload (dabula1:...)</summary>
+          <pre id="phoneQrText" class="mono" style="white-space:pre-wrap;word-break:break-all;margin:8px 0;padding:8px;background:#0b1015;border:1px solid var(--line);border-radius:6px;max-width:100%"></pre>
+          <button id="copyPhoneQrBtn" class="sm" type="button">Copy payload</button>
+        </details>
+        <div class="row">
+          <button id="hidePhoneQrBtn" type="button">Hide QR</button>
+        </div>
+      </div>
+    </div>
+    <div id="phoneIssuersBar" class="row" style="display:none;gap:6px"></div>
+    <div class="scroll table-wrap">
+      <table id="phonesTable">
+        <thead>
+          <tr>
+            <th>Name</th>
+            <th>IP</th>
+            <th>Issuer</th>
+            <th>Status</th>
+            <th>Created / Expires</th>
+            <th>Action</th>
+          </tr>
+        </thead>
+        <tbody id="phonesBody"><tr><td colspan="6" class="empty">No phones registered</td></tr></tbody>
       </table>
     </div>
   </section>
@@ -227,6 +287,10 @@ textarea{min-height:60px;resize:vertical;width:100%}
   let queueDirty = false;
   let protectDirty = false;
   let activeTab = 'direct';
+  let phonesEnabled = false;
+  let phonesPollInFlight = false;
+  let activePhoneQrFp = '';
+  let activePhoneQrIssuerFp = '';
 
   const $ = id => document.getElementById(id);
   const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -439,6 +503,134 @@ textarea{min-height:60px;resize:vertical;width:100%}
     ).join('') : '<tr><td colspan="3" class="empty">Empty</td></tr>';
   }
 
+  function fmtTs(sec) {
+    if (!sec) return '—';
+    const d = new Date(sec * 1000);
+    const pad = n => String(n).padStart(2, '0');
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+
+  function renderPhonesSummary(s) {
+    const pv = s.phoneVpn;
+    const enabled = !!(pv && pv.enabled);
+    const wasEnabled = phonesEnabled;
+    phonesEnabled = enabled;
+    $('phonesCard').style.display = enabled ? '' : 'none';
+    if (!enabled) {
+      $('phoneIssueBar').style.display = 'none';
+      return;
+    }
+    $('phoneIssueBar').style.display = pv.canIssue ? '' : 'none';
+    if (!wasEnabled) {
+      const badge = $('phonesBadge');
+      badge.textContent = (pv.activeCount || 0) + ' active / ' + (pv.totalCount || 0) + ' total';
+      badge.className = 'pill ' + (pv.activeCount ? 'ok' : '');
+      const poolEl = $('phonesPoolBadge');
+      if (pv.poolCidr) {
+        poolEl.textContent = 'Pool: ' + pv.poolCidr;
+        poolEl.style.display = '';
+      } else {
+        poolEl.style.display = 'none';
+      }
+      refreshPhones();
+    }
+  }
+
+  function renderPhonesData(d) {
+    if (!d || !d.enabled) return;
+    $('phoneIssueBar').style.display = d.canIssue ? '' : 'none';
+    const list = d.phones || [];
+    const activePhones = list.filter(p => p.active);
+    const badge = $('phonesBadge');
+    badge.textContent = activePhones.length + ' active / ' + list.length + ' total';
+    badge.className = 'pill ' + (activePhones.length ? 'ok' : '');
+
+    const poolEl = $('phonesPoolBadge');
+    if (d.poolCidr) {
+      poolEl.textContent = 'Pool: ' + d.poolCidr;
+      poolEl.style.display = '';
+    } else {
+      poolEl.style.display = 'none';
+    }
+
+    const issuers = new Map();
+    for (const p of activePhones) {
+      if (!p.issuer_fingerprint) continue;
+      if (!issuers.has(p.issuer_fingerprint)) {
+        issuers.set(p.issuer_fingerprint, p.issuer_name || p.issuer_fingerprint.slice(0, 8));
+      }
+    }
+    const issuersBar = $('phoneIssuersBar');
+    if (issuers.size > 0) {
+      issuersBar.style.display = 'flex';
+      issuersBar.innerHTML = '<span class="sub">Active issuers:</span> ' + Array.from(issuers.entries()).map(([fp, label]) =>
+        '<button class="sm danger" type="button" data-kill-issuer="' + esc(fp) + '" data-issuer-label="' + esc(label) + '">Kill all from ' + esc(label) + '</button>'
+      ).join('');
+    } else {
+      issuersBar.style.display = 'none';
+      issuersBar.innerHTML = '';
+    }
+
+    if (activePhoneQrFp) {
+      const shown = list.find(p => (p.fingerprint || '') === activePhoneQrFp);
+      if (shown && shown.revoked) {
+        clearPhoneQr();
+      }
+    }
+
+    const tbody = $('phonesBody');
+    if (!list.length) {
+      tbody.innerHTML = '<tr><td colspan="6" class="empty">No phones registered</td></tr>';
+      return;
+    }
+    tbody.innerHTML = list.map(p => {
+      const fp = p.fingerprint || '';
+      const issuer = p.issuer_name || (p.issuer_fingerprint ? p.issuer_fingerprint.slice(0, 8) : '—');
+      let statusHtml = '';
+      if (p.revoked) {
+        statusHtml = '<span class="pill bad">Revoked</span>';
+      } else if (p.expired) {
+        statusHtml = '<span class="pill warn">Expired</span>';
+      } else if (p.online) {
+        statusHtml = '<span class="pill ok">Online</span> <span class="pill info">Active</span>';
+      } else {
+        statusHtml = '<span class="pill info">Active</span>';
+      }
+      const dates = fmtTs(p.created_at) + ' / ' + fmtTs(p.expires_at);
+      const killBtn = '<button class="sm danger" type="button" data-kill-phone="' + esc(fp) + '" data-phone-label="' + esc(p.name || p.ip || fp.slice(0, 8)) + '"' + (p.revoked ? ' disabled' : '') + '>Kill</button>';
+      return '<tr class="' + (p.online ? 'active-row' : '') + '">' +
+        '<td>' + esc(p.name || '—') + '</td>' +
+        '<td class="mono">' + esc(p.ip || '—') + '</td>' +
+        '<td>' + esc(issuer) + '</td>' +
+        '<td>' + statusHtml + '</td>' +
+        '<td class="mono">' + esc(dates) + '</td>' +
+        '<td>' + killBtn + '</td>' +
+        '</tr>';
+    }).join('');
+  }
+
+  async function refreshPhones() {
+    if (!phonesEnabled || phonesPollInFlight) return;
+    phonesPollInFlight = true;
+    try {
+      const d = await api('GET', '/api/phones');
+      renderPhonesData(d);
+    } catch (e) {
+      toast('Phones load error: ' + e.message, 'err');
+    } finally {
+      phonesPollInFlight = false;
+    }
+  }
+
+  function clearPhoneQr() {
+    activePhoneQrFp = '';
+    activePhoneQrIssuerFp = '';
+    $('phoneQrBox').style.display = 'none';
+    $('phoneQrImg').removeAttribute('src');
+    $('phoneQrMeta').textContent = '';
+    $('phoneQrText').textContent = '';
+  }
+
   function renderState(s) {
     renderHeader(s);
     renderExits(s);
@@ -446,6 +638,7 @@ textarea{min-height:60px;resize:vertical;width:100%}
     renderSplit(s);
     renderChannels(s);
     renderDirectHosts(s);
+    renderPhonesSummary(s);
   }
 
   function renderAll(s) {
@@ -632,8 +825,124 @@ textarea{min-height:60px;resize:vertical;width:100%}
   $('tabRelayed').onclick = () => setTab('relayed');
   $('tabBypass').onclick = () => setTab('bypass');
 
+  $('phonesSyncBtn').onclick = async () => {
+    const btn = $('phonesSyncBtn');
+    btn.disabled = true;
+    try {
+      await api('POST', '/api/phones/sync', {});
+      await refreshPhones();
+      toast('Phone registry sync requested', 'ok');
+    } catch (e) {
+      toast(e.message, 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  $('issuePhoneBtn').onclick = async () => {
+    const btn = $('issuePhoneBtn');
+    btn.disabled = true;
+    try {
+      const name = $('phoneNameInput').value.trim();
+      const res = await api('POST', '/api/phones/issue', { name });
+      const rec = res.phone || {};
+      activePhoneQrFp = rec.fp || '';
+      activePhoneQrIssuerFp = rec.ifp || '';
+      $('phoneQrImg').src = res.qrPngDataUrl || '';
+      $('phoneQrMeta').textContent = (rec.n || 'phone') + ' • ' + (rec.ip || '—') + ' • expires ' + fmtTs(rec.ea);
+      $('phoneQrText').textContent = res.qrText || '';
+      $('phoneQrBox').style.display = 'flex';
+      $('phoneNameInput').value = '';
+      toast('Phone authorized: ' + (rec.n || rec.ip || ''), 'ok');
+      await refreshPhones();
+    } catch (e) {
+      toast(e.message, 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  $('hidePhoneQrBtn').onclick = clearPhoneQr;
+
+  $('copyPhoneQrBtn').onclick = async () => {
+    const txt = $('phoneQrText').textContent;
+    if (!txt) return;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(txt);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = txt;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+      }
+      toast('Bootstrap payload copied', 'ok');
+    } catch (e) {
+      toast('Copy failed: ' + e.message, 'err');
+    }
+  };
+
+  $('phonesBody').onclick = async e => {
+    const btn = e.target.closest('button[data-kill-phone]');
+    if (!btn) return;
+    const fp = btn.getAttribute('data-kill-phone');
+    const label = btn.getAttribute('data-phone-label') || fp;
+    if (!fp || !window.confirm('Revoke phone "' + label + '" immediately?')) return;
+    btn.disabled = true;
+    try {
+      await api('POST', '/api/phones/revoke', { scope: 'phone', target: fp });
+      if (activePhoneQrFp && activePhoneQrFp === fp) {
+        clearPhoneQr();
+      }
+      toast('Phone revoked: ' + label, 'ok');
+      await refreshPhones();
+    } catch (err) {
+      btn.disabled = false;
+      toast(err.message, 'err');
+    }
+  };
+
+  $('phoneIssuersBar').onclick = async e => {
+    const btn = e.target.closest('button[data-kill-issuer]');
+    if (!btn) return;
+    const fp = btn.getAttribute('data-kill-issuer');
+    const label = btn.getAttribute('data-issuer-label') || fp;
+    if (!fp || !window.confirm('Kill ALL phones issued by "' + label + '"?')) return;
+    btn.disabled = true;
+    try {
+      await api('POST', '/api/phones/revoke', { scope: 'issuer', target: fp });
+      if (activePhoneQrIssuerFp && activePhoneQrIssuerFp === fp) {
+        clearPhoneQr();
+      }
+      toast('Issuer revoked: ' + label, 'warn');
+      await refreshPhones();
+    } catch (err) {
+      btn.disabled = false;
+      toast(err.message, 'err');
+    }
+  };
+
+  $('killAllPhonesBtn').onclick = async () => {
+    if (!window.confirm('Kill ALL authorized phones across the mesh?')) return;
+    const btn = $('killAllPhonesBtn');
+    btn.disabled = true;
+    try {
+      await api('POST', '/api/phones/revoke', { scope: 'all' });
+      clearPhoneQr();
+      toast('All phones revoked', 'warn');
+      await refreshPhones();
+    } catch (e) {
+      toast(e.message, 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
   refresh();
   setInterval(refresh, 3000);
+  setInterval(() => { if (phonesEnabled) refreshPhones(); }, 5000);
 })();
 </script>
 </body>

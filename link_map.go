@@ -356,5 +356,6 @@ func (lhh *LightHouseHandler) handleLinkReport(n *NebulaMeta, fromVpnAddrs []net
 	if n.Details.OriginName != "" {
 		lhh.lh.linkMap.setOriginName(fromVpnAddrs[0], n.Details.OriginName)
 	}
+	lhh.lh.touchPhoneLastSeen(fromVpnAddrs, now)
 	return ok
 }

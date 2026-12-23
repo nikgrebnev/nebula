@@ -738,6 +738,62 @@ func (m *ixHandshakeManager) deleteHostInfo(hostinfo *HostInfo) {
 	}
 }
 
+func (m *ixHandshakeManager) deletePendingByFilter(fn func(*HostInfo) bool) int {
+	m.RLock()
+	seen := make(map[*ixOutbound]struct{}, len(m.vpnIps)+len(m.indexes))
+	cands := make([]*ixOutbound, 0, len(m.vpnIps))
+	for _, hh := range m.vpnIps {
+		if _, dup := seen[hh]; !dup {
+			seen[hh] = struct{}{}
+			cands = append(cands, hh)
+		}
+	}
+	for _, hh := range m.indexes {
+		if _, dup := seen[hh]; !dup {
+			seen[hh] = struct{}{}
+			cands = append(cands, hh)
+		}
+	}
+	m.RUnlock()
+
+	removed := 0
+	for _, hh := range cands {
+		hh.Lock()
+		hi := hh.hostinfo
+		checkHI := hi
+		if hi != nil && (hi.ConnectionState == nil || hi.ConnectionState.peerCert == nil) && hh.machine != nil {
+			if pc := hh.machine.PeerCert(); pc != nil {
+				checkHI = &HostInfo{
+					localIndexId:    hi.localIndexId,
+					remoteIndexId:   hi.remoteIndexId,
+					vpnAddrs:        hi.vpnAddrs,
+					ConnectionState: &ConnectionState{peerCert: pc},
+				}
+			}
+		}
+		if checkHI != nil && fn(checkHI) {
+			m.Lock()
+			present := false
+			for _, addr := range hi.vpnAddrs {
+				if m.vpnIps[addr] == hh {
+					present = true
+					break
+				}
+			}
+			if !present && m.indexes[hi.localIndexId] == hh {
+				present = true
+			}
+			if present {
+				m.unlockedDelete(hh)
+				removed++
+			}
+			m.Unlock()
+		}
+		hh.Unlock()
+	}
+	return removed
+}
+
 func (m *ixHandshakeManager) unlockedDelete(hh *ixOutbound) {
 	hostinfo := hh.hostinfo
 	for _, addr := range hostinfo.vpnAddrs {

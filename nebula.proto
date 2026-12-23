@@ -20,6 +20,8 @@ message NebulaMeta {
     // MapPush delivers one origin's link-map row from a lighthouse to a node.
     MapPush = 12;
     LinkReportForward = 13;
+    // PhoneSync carries phone VPN registry, revocation, and snapshot sync messages.
+    PhoneSync = 14;
   }
 
   MessageType Type = 1;
@@ -52,6 +54,8 @@ message NebulaMetaDetails {
   repeated LighthouseEntry Roster = 15;
   // Origin certificate name (<= 64 bytes) for display/diagnostics.
   string OriginName = 16;
+  // Compact JSON payload for PhoneSync registry and revocation messages.
+  bytes PhonePayload = 17;
 
   repeated V4AddrPort V4AddrPorts = 2;
   repeated V6AddrPort V6AddrPorts = 4;

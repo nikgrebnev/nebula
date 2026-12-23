@@ -45,16 +45,17 @@ button:hover{border-color:var(--accent)}
 .seg button{border:0;border-right:1px solid var(--line);border-radius:0;padding:3px 9px;font-size:12px;background:#1c252f;color:var(--muted)}
 .seg button:last-child{border-right:0}
 .seg button.active{background:rgba(88,166,255,.22);color:#fff}
-main{display:grid;grid-template-columns:minmax(360px,540px) 1fr;gap:16px;padding:16px}
-@media(max-width:1100px){main{grid-template-columns:1fr}}
-section{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;overflow:hidden}
+main{display:grid;grid-template-columns:minmax(360px,540px) minmax(0,1fr);gap:16px;padding:16px}
+@media(max-width:1100px){main{grid-template-columns:minmax(0,1fr)}}
+section{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;overflow:hidden;min-width:0}
 section h2{margin:0 0 10px;font-size:14px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
 .muted{color:var(--muted);font-size:12px}
-#graph{width:100%;height:460px;display:block;background:#0b1015;border-radius:6px}
+#graph{width:100%;height:460px;display:block;background:#0b1015;border-radius:6px;touch-action:manipulation}
 .edge{stroke-opacity:.55;transition:stroke-opacity .15s}.edge.dim{stroke-opacity:.07}.edge.hi{stroke-opacity:1;stroke-width:2.6}.edge.path{stroke-opacity:1;stroke-width:3.2}
-.node{cursor:pointer}.node circle{stroke-width:2;transition:r .15s}.node.sel circle{stroke:#fff;stroke-width:3}
+.node{cursor:pointer;touch-action:manipulation}.node circle{stroke-width:2;transition:r .15s}.node.sel circle{stroke:#fff;stroke-width:3}
 .node text{fill:var(--txt);font-size:11px;font-family:ui-monospace,monospace;pointer-events:none;text-anchor:middle}
-.scroll{overflow:auto;max-height:480px}
+.table-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch;max-width:100%}
+.scroll{overflow:auto;max-height:480px;max-width:100%}
 table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
 th,td{padding:4px 6px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
 th{position:sticky;top:0;background:var(--panel);z-index:2;color:var(--muted);font-weight:600}
@@ -89,10 +90,18 @@ button.primary:disabled{opacity:.55;cursor:wait}
 .b-idle{background:#222d38;color:var(--muted)}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px;padding:0 16px 16px}
 @media(max-width:900px){.grid2{grid-template-columns:1fr}}
-#detail{margin-top:10px;padding:8px 10px;background:#0b1015;border-radius:6px;font-family:ui-monospace,monospace;font-size:12px;min-height:42px;white-space:pre-wrap}
+#detail{margin-top:10px;padding:8px 10px;background:#0b1015;border-radius:6px;font-family:ui-monospace,monospace;font-size:12px;min-height:42px;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word}
 .legend{display:flex;gap:10px;flex-wrap:wrap;margin-top:8px;font-size:11px;color:var(--muted)}
 .legend span{display:inline-flex;align-items:center;gap:4px}
 .sw{width:10px;height:10px;border-radius:2px;display:inline-block}
+@media(max-width:720px){
+  header{padding:10px 12px;gap:8px}
+  .controls{margin-left:0;width:100%}
+  main{padding:10px;gap:10px}
+  .bulk-wrap,.grid2{padding:0 10px 10px;gap:10px}
+  button,select,.seg button{min-height:44px}
+  #graph{height:min(68vw,380px);min-height:260px}
+}
 </style>
 </head>
 <body>
@@ -134,7 +143,7 @@ button.primary:disabled{opacity:.55;cursor:wait}
       </span>
       <span class="muted" id="matMeta"></span>
     </h2>
-    <div class="scroll"><table id="matrix"></table></div>
+    <div class="scroll table-wrap"><table id="matrix"></table></div>
     <div class="legend" id="matLegend"></div>
   </section>
 </main>
@@ -142,18 +151,18 @@ button.primary:disabled{opacity:.55;cursor:wait}
 <div class="bulk-wrap">
   <section>
     <h2><span>32 KB real-data probe (from this node)</span><span class="muted" id="bulkMeta">click "Test 32 KB" or wait for background staggered probe</span></h2>
-    <div class="scroll"><table id="bulkTbl"></table></div>
+    <div class="scroll table-wrap"><table id="bulkTbl"></table></div>
   </section>
 </div>
 
 <div class="grid2">
   <section>
     <h2><span>Local peers &amp; uplinks</span><span class="muted" id="uplinkMeta"></span></h2>
-    <div class="scroll"><table id="peersTbl"></table></div>
+    <div class="scroll table-wrap"><table id="peersTbl"></table></div>
   </section>
   <section>
     <h2><span>Computed detours &amp; lighthouses</span><span class="muted" id="detMeta"></span></h2>
-    <div class="scroll">
+    <div class="scroll table-wrap">
       <table id="lhTbl"></table>
       <table id="detTbl" style="margin-top:10px"></table>
     </div>

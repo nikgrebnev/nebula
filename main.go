@@ -351,6 +351,18 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 	if err != nil {
 		return nil, util.ContextualizeIfNeeded("Failed to configure vpn_panel", err)
 	}
+
+	phoneVpnCfg, err := parsePhoneVpnConfig(c)
+	if err != nil {
+		return nil, util.ContextualizeIfNeeded("Failed to configure phone_vpn", err)
+	}
+	var phoneIssuer *PhoneIssuer
+	if phoneVpnCfg.Enabled {
+		phoneIssuer, err = newPhoneIssuerFromConfig(phoneVpnCfg)
+		if err != nil {
+			return nil, util.ContextualizeIfNeeded("Failed to configure phone_vpn issuer", err)
+		}
+	}
 	var vpnOS vpnOSDriver
 	vpnStartupRecovered := false
 	if !configTest && vpnPanelCfg.Enabled {
@@ -375,6 +387,17 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 
 		ifce.writers = udpConns
 		lightHouse.ifce = ifce
+
+		if phoneVpnCfg.Enabled {
+			phoneReg, err := newPhoneRegistry(l, phoneVpnCfg, ifce, lightHouse)
+			if err != nil {
+				return nil, util.ContextualizeIfNeeded("Failed to initialize phone_vpn", err)
+			}
+			ifce.phoneRegistry = phoneReg
+			ifce.phoneIssuer = phoneIssuer
+			lightHouse.phoneRegistry = phoneReg
+			c.RegisterReloadCallback(phoneReg.reloadConfig)
+		}
 
 		if exitNatPol != nil {
 			ifce.exitNat, err = newExitNatForInterface(ctx, l, c, ifce, exitNatPol)
@@ -435,6 +458,7 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 				"egress_proxy.enabled", "egress_proxy.listen",
 				"proxy_router.enabled",
 				"vpn_panel.enabled", "vpn_panel.listen", "vpn_panel.state_dir",
+				"phone_vpn.enabled", "phone_vpn.state_file",
 			)
 			r.RestartRequiredIfChanged(osStartupOnlyKeys...)
 		})
@@ -523,6 +547,9 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		exitClientStart:        ifce.exitClient.Start,
 		hostDNSStart:           hd.Start,
 		hostDNSRestore:         hd.Restore,
+	}
+	if ifce.phoneRegistry != nil {
+		ctrl.phoneRegistryStart = ifce.phoneRegistry.StartPhoneRegistryWorker
 	}
 
 	status, err := newStatusServerFromConfig(ctx, l, c, ctrl, buildVersion)

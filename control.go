@@ -69,6 +69,7 @@ type Control struct {
 	connectionManagerStart func(context.Context)
 	linkReportStart        func(context.Context)
 	mapPushStart           func(context.Context)
+	phoneRegistryStart     func(context.Context)
 	exitClientStart        func(context.Context)
 
 	bulkMu         sync.Mutex
@@ -179,6 +180,9 @@ func (c *Control) Start() error {
 	}
 	if c.mapPushStart != nil {
 		go c.mapPushStart(c.ctx)
+	}
+	if c.phoneRegistryStart != nil {
+		go c.phoneRegistryStart(c.ctx)
 	}
 	if c.lighthouseStart != nil {
 		c.lighthouseStart()
