@@ -28,6 +28,18 @@ func (rm *relayManager) handleChainHop(v cert.Version, h *HostInfo, f *Interface
 		rm.handshakeWith(f, target)
 		return
 	}
+	if f != nil {
+		fromHost := rm.hostmap.QueryVpnAddr(from)
+		if fromHost != nil && f.isAnyIsolatedExitAddr(fromHost.vpnAddrs) && !f.isAllowedIsolatedTarget(target) {
+			rm.refuseChain(key, now, "isolated exit peer target is not allowed")
+			return
+		}
+		if f.isAnyIsolatedExitAddr(peer.vpnAddrs) &&
+			(!f.isAllowedIsolatedSender(from, nil) || (fromHost != nil && f.isAnyIsolatedExitAddr(fromHost.vpnAddrs))) {
+			rm.refuseChain(key, now, "isolated exit peer source is not allowed")
+			return
+		}
+	}
 	if !peer.GetRemote().IsValid() {
 		rm.refuseChain(key, now, "no direct tunnel to the target")
 		return
@@ -75,6 +87,12 @@ func (rm *relayManager) chainHopRefusal(v cert.Version, h *HostInfo, f *Interfac
 		return "not a relay"
 	case !slices.ContainsFunc(h.vpnAddrs, rm.isChainPeer):
 		return "sender is not in chain_peers"
+	case f != nil && f.isAnyIsolatedExitAddr(h.vpnAddrs):
+		return "previous relay is isolated"
+	case f != nil && f.isIsolatedExitAddr(key.from) && !f.isAllowedIsolatedTarget(key.to):
+		return "isolated exit peer target is not allowed"
+	case f != nil && f.isIsolatedExitAddr(key.to) && !f.isAllowedIsolatedSender(key.from, nil):
+		return "isolated exit peer source is not allowed"
 	case v == cert.Version1 && !(key.from.Is4() && key.to.Is4()):
 		return "v1 chain with an ipv6 address"
 	}

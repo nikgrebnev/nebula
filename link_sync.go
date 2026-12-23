@@ -152,7 +152,11 @@ func (lhh *LightHouseHandler) handleLinkReportForward(n *NebulaMeta, fromVpnAddr
 	if len(links) > linkReportMaxEntries {
 		links = links[:linkReportMaxEntries]
 	}
-	ok := lhh.lh.linkMap.apply(origin, n.Details.Seq, n.Details.Flags, links, now)
+	flags := n.Details.Flags
+	if lhh.lh.isIsolatedExitAddr(origin) {
+		flags &^= linkFlagExitNat | linkFlagAmRelay | linkFlagChainReady
+	}
+	ok := lhh.lh.linkMap.apply(origin, n.Details.Seq, flags, links, now)
 	if n.Details.OriginName != "" {
 		lhh.lh.linkMap.setOriginName(origin, n.Details.OriginName)
 	}

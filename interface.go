@@ -49,6 +49,7 @@ type InterfaceConfig struct {
 	version            string
 	relayManager       *relayManager
 	punchy             *Punchy
+	isolatedExit       *isolatedExitPolicy
 
 	tryPromoteEvery uint32
 	reQueryEvery    uint32
@@ -87,6 +88,7 @@ type Interface struct {
 	proxyRouter           *proxyRouter
 	exitClient            *exitClient
 	vpnPanel              *vpnPanel
+	isolatedExit          *isolatedExitPolicy
 	createTime            time.Time
 	lightHouse            *LightHouse
 	myBroadcastAddrsTable *bart.Lite
@@ -162,6 +164,8 @@ type Interface struct {
 	// metricNoPathDropped counts outbound packets discarded because the peer has
 	// no direct remote and no resolved relay.
 	metricNoPathDropped metrics.Counter
+	// metricIsolatedDropped counts packets dropped by isolated_exit_cidrs data-plane isolation.
+	metricIsolatedDropped metrics.Counter
 
 	l *slog.Logger
 }
@@ -250,6 +254,10 @@ func NewInterface(ctx context.Context, c *InterfaceConfig) (*Interface, error) {
 	}
 
 	cs := c.pki.getCertState()
+	isolatedExit := c.isolatedExit
+	if isolatedExit == nil {
+		isolatedExit = &isolatedExitPolicy{}
+	}
 	ifce := &Interface{
 		ctx:                   ctx,
 		pki:                   c.pki,
@@ -259,6 +267,7 @@ func NewInterface(ctx context.Context, c *InterfaceConfig) (*Interface, error) {
 		firewall:              c.Firewall,
 		dnsServer:             c.DnsServer,
 		handshakeManager:      c.HandshakeManager,
+		isolatedExit:          isolatedExit,
 		createTime:            time.Now(),
 		lightHouse:            c.lightHouse,
 		dropLocalBroadcast:    c.DropLocalBroadcast,
@@ -282,9 +291,10 @@ func NewInterface(ctx context.Context, c *InterfaceConfig) (*Interface, error) {
 		udpRelayTxErrLimiter:  udpRelayTxErrLimiter,
 		txOversizeLimiter:     txOversizeLimiter,
 
-		metricHandshakes:    metrics.GetOrRegisterHistogram("handshakes", nil, metrics.NewExpDecaySample(1028, 0.015)),
-		metricTxDropped:     metrics.GetOrRegisterCounter("udp.tx.dropped", nil),
-		metricNoPathDropped: metrics.GetOrRegisterCounter("hostinfo.no_path.dropped", nil),
+		metricHandshakes:      metrics.GetOrRegisterHistogram("handshakes", nil, metrics.NewExpDecaySample(1028, 0.015)),
+		metricTxDropped:       metrics.GetOrRegisterCounter("udp.tx.dropped", nil),
+		metricNoPathDropped:   metrics.GetOrRegisterCounter("hostinfo.no_path.dropped", nil),
+		metricIsolatedDropped: metrics.GetOrRegisterCounter("isolated_exit.dropped", nil),
 		messageMetrics:      c.MessageMetrics,
 		cachedPacketMetrics: &cachedPacketMetrics{
 			sent:    metrics.GetOrRegisterCounter("hostinfo.cached_packets.sent", nil),
@@ -611,6 +621,7 @@ func (f *Interface) flushSendBatch(sb *batch.SendBatch, q int) {
 
 func (f *Interface) RegisterConfigChangeCallbacks(c *config.C) {
 	c.RegisterReloadCallback(f.reloadFirewall)
+	c.RegisterReloadCallback(f.reloadIsolatedExit)
 	for _, reload := range []func(*config.C){
 		f.reloadSendRecvError, f.reloadAcceptRecvError, f.reloadDisconnectInvalid, f.reloadMisc,
 		warnUplinksReload(f.l),
@@ -658,6 +669,9 @@ func (f *Interface) reloadFirewall(c *config.C, r *config.Reload) {
 		f.l.Error("Error while creating firewall during reload", "error", err)
 		r.Failed()
 		return
+	}
+	if f.exitNat == nil {
+		fw.SetExitNatEnabled(false)
 	}
 
 	oldFw := f.firewall

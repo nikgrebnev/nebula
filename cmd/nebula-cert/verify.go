@@ -13,9 +13,10 @@ import (
 )
 
 type verifyFlags struct {
-	set      *flag.FlagSet
-	caPath   *string
-	certPath *string
+	set        *flag.FlagSet
+	caPath     *string
+	certPath   *string
+	issuerPath *string
 }
 
 func newVerifyFlags() *verifyFlags {
@@ -23,6 +24,7 @@ func newVerifyFlags() *verifyFlags {
 	vf.set.Usage = func() {}
 	vf.caPath = vf.set.String("ca", "", "Required: path to a file containing one or more ca certificates")
 	vf.certPath = vf.set.String("crt", "", "Required: path to a file containing one or more certificates")
+	vf.issuerPath = vf.set.String("issuer", "", "Optional: path to a file containing one or more subordinate CA certificates")
 	return &vf
 }
 
@@ -44,6 +46,7 @@ func verify(args []string, out io.Writer, errOut io.Writer) error {
 	if err := reserveInputs(&claims,
 		"ca", *vf.caPath,
 		"crt", *vf.certPath,
+		"issuer", *vf.issuerPath,
 	); err != nil {
 		return err
 	}
@@ -65,12 +68,45 @@ func verify(args []string, out io.Writer, errOut io.Writer) error {
 		return errors.New("no valid CA certificates present")
 	}
 
+	explicitIssuers := make(map[string]cert.Certificate)
+	var singleExplicitIssuer cert.Certificate
+	if *vf.issuerPath != "" {
+		rawIssuer, err := readInput("issuer", *vf.issuerPath, &claims)
+		if err != nil {
+			return fmt.Errorf("unable to read issuer: %w", err)
+		}
+		issuerScanner := cert.NewPEMScanner(bytes.NewReader(rawIssuer))
+		for issuerScanner.Scan() {
+			ic, _, err := cert.UnmarshalCertificateFromPEM(issuerScanner.Bytes())
+			if err != nil {
+				return fmt.Errorf("error while parsing issuer: %w", err)
+			}
+			if err := cert.CheckKnownCurve(ic); err != nil {
+				return fmt.Errorf("error while parsing issuer: %w", err)
+			}
+			fp, err := ic.Fingerprint()
+			if err != nil {
+				return fmt.Errorf("error computing issuer fingerprint: %w", err)
+			}
+			explicitIssuers[fp] = ic
+			singleExplicitIssuer = ic
+		}
+		if err := issuerScanner.Err(); err != nil {
+			return fmt.Errorf("error while parsing issuer: %w: %w", cert.ErrInvalidPEMBlock, err)
+		}
+		if len(explicitIssuers) == 0 {
+			return errors.New("no valid certificates found in issuer")
+		}
+	}
+
 	rawCert, err := readInput("crt", *vf.certPath, &claims)
 	if err != nil {
 		return fmt.Errorf("unable to read crt: %w", err)
 	}
-	var errs []error
-	var checked int
+
+	var leaves []cert.Certificate
+	var subCAs []cert.Certificate
+	bundledIssuers := make(map[string]cert.Certificate)
 	scanner := cert.NewPEMScanner(bytes.NewReader(rawCert))
 	for i := 1; scanner.Scan(); i++ {
 		c, _, err := cert.UnmarshalCertificateFromPEM(scanner.Bytes())
@@ -84,8 +120,56 @@ func verify(args []string, out io.Writer, errOut io.Writer) error {
 			fmt.Fprintf(errOut, "skipping crt: certificate %d: %s\n", i, err)
 			continue
 		}
-		checked++
-		_, err = caPool.VerifyCertificate(time.Now(), c)
+		if c.IsCA() && c.Issuer() != "" {
+			fp, err := c.Fingerprint()
+			if err != nil {
+				return fmt.Errorf("error computing issuer fingerprint: %w", err)
+			}
+			bundledIssuers[fp] = c
+			subCAs = append(subCAs, c)
+		} else {
+			leaves = append(leaves, c)
+		}
+	}
+
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("error while parsing crt: %w: %w", cert.ErrInvalidPEMBlock, err)
+	}
+
+	if len(leaves) == 0 && len(subCAs) == 0 {
+		return errors.New("no valid certificates found in crt")
+	}
+
+	var errs []error
+	now := time.Now()
+	if len(leaves) == 0 {
+		// Allow verifying a standalone subordinate CA certificate directly against the root pool.
+		for _, sc := range subCAs {
+			if _, err := caPool.VerifyCertificate(now, sc); err != nil {
+				switch {
+				case errors.Is(err, cert.ErrCaNotFound):
+					errs = append(errs, fmt.Errorf("error while verifying certificate v%d %s with issuer %s: %w", sc.Version(), cert.QuoteName(sc.Name()), sc.Issuer(), err))
+				default:
+					errs = append(errs, fmt.Errorf("error while verifying certificate %+v: %w", sc, err))
+				}
+			}
+		}
+		return errors.Join(errs...)
+	}
+
+	for _, c := range leaves {
+		var issuer cert.Certificate
+		if len(explicitIssuers) > 0 {
+			if ic, ok := explicitIssuers[c.Issuer()]; ok {
+				issuer = ic
+			} else if len(explicitIssuers) == 1 {
+				issuer = singleExplicitIssuer
+			}
+		} else if ic, ok := bundledIssuers[c.Issuer()]; ok {
+			issuer = ic
+		}
+
+		_, err = caPool.VerifyCertificateChain(now, c, issuer)
 		if err != nil {
 			switch {
 			case errors.Is(err, cert.ErrCaNotFound):
@@ -94,14 +178,6 @@ func verify(args []string, out io.Writer, errOut io.Writer) error {
 				errs = append(errs, fmt.Errorf("error while verifying certificate %+v: %w", c, err))
 			}
 		}
-	}
-
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("error while parsing crt: %w: %w", cert.ErrInvalidPEMBlock, err)
-	}
-
-	if checked == 0 {
-		return errors.New("no valid certificates found in crt")
 	}
 
 	return errors.Join(errs...)

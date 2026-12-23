@@ -113,10 +113,25 @@ type CachedCertificate struct {
 
 	// A place to store a 2nd fingerprint if the certificate could have one, such as with P256
 	fingerprint2 string
+
+	// 2-level subordinate CA chain metadata (zero values for 1-level root-signed certificates)
+	IssuerFingerprint string
+	issuerCert        Certificate
+	issuerFp2         string
+	rootFingerprint   string
 }
 
 func (cc *CachedCertificate) String() string {
 	return cc.Certificate.String()
+}
+
+// RootFingerprint returns the trusted root CA fingerprint for a 2-level
+// subordinate CA chain, or "" for a 1-level root-signed certificate.
+func (cc *CachedCertificate) RootFingerprint() string {
+	if cc == nil {
+		return ""
+	}
+	return cc.rootFingerprint
 }
 
 // Recombine will attempt to unmarshal a certificate received in a handshake.
@@ -169,6 +184,23 @@ func recombine(v Version, rawCertBytes, publicKey []byte, curve Curve, keyValida
 	}
 
 	return c, nil
+}
+
+// UnmarshalCertificate unmarshals a standalone wire-encoded certificate (with its public key
+// included, as produced by Certificate.Marshal). VersionPre1 (0) defaults to Version1.
+func UnmarshalCertificate(v Version, rawCertBytes []byte) (Certificate, error) {
+	if len(rawCertBytes) == 0 {
+		return nil, ErrNoPayload
+	}
+
+	switch v {
+	case VersionPre1, Version1:
+		return unmarshalCertificateV1(rawCertBytes, nil)
+	case Version2:
+		return unmarshalCertificateV2(rawCertBytes, nil)
+	default:
+		return nil, ErrUnknownVersion
+	}
 }
 
 // CalculateAlternateFingerprint calculates a 2nd fingerprint representation for certificates on curves whose

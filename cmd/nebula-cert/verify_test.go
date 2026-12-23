@@ -30,7 +30,9 @@ func Test_verifyHelp(t *testing.T) {
 			"  -ca string\n"+
 			"    \tRequired: path to a file containing one or more ca certificates\n"+
 			"  -crt string\n"+
-			"    \tRequired: path to a file containing one or more certificates\n",
+			"    \tRequired: path to a file containing one or more certificates\n"+
+			"  -issuer string\n"+
+			"    \tOptional: path to a file containing one or more subordinate CA certificates\n",
 		ob.String(),
 	)
 }

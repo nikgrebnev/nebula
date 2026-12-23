@@ -23,9 +23,9 @@ import (
 type IndexAllocator func() (uint32, error)
 
 // CertVerifier is called by the Machine after reconstructing the peer's
-// certificate from the handshake. The verifier performs all validation
-// (CA trust, expiry, policy checks, allow lists).
-type CertVerifier func(cert.Certificate) (*cert.CachedCertificate, error)
+// certificate (and optional subordinate CA issuer certificate) from the handshake.
+// The verifier performs all validation (CA trust, chain constraints, expiry, blocklist).
+type CertVerifier func(leaf cert.Certificate, issuer cert.Certificate) (*cert.CachedCertificate, error)
 
 // Result contains the results of a successful handshake.
 // Returned by ProcessPacket when the handshake is complete.
@@ -406,7 +406,9 @@ func (m *Machine) processPayload(msg []byte, flags msgFlags) error {
 	}
 
 	hasCertData := len(payload.Cert) > 0
-	if hasCertData != flags.expectsCert {
+	if hasCertData != flags.expectsCert ||
+		(!flags.expectsCert && len(payload.IssuerCert) > 0) ||
+		(len(payload.IssuerCert) == 0 && payload.IssuerCertVersion != 0) {
 		m.failed = true
 		return ErrUnexpectedContent
 	}
@@ -477,7 +479,24 @@ func (m *Machine) validateCert(payload Payload) error {
 		}
 	}
 
-	verified, err := m.verifier(rc)
+	var issuerCert cert.Certificate
+	if len(payload.IssuerCert) > 0 {
+		if len(payload.IssuerCert) > maxIssuerCertSize {
+			m.failed = true
+			return fmt.Errorf("issuer cert exceeds maximum size: %d bytes", len(payload.IssuerCert))
+		}
+		issuerVer := cert.Version(payload.IssuerCertVersion)
+		if issuerVer == cert.VersionPre1 {
+			issuerVer = cert.Version1
+		}
+		issuerCert, err = cert.UnmarshalCertificate(issuerVer, payload.IssuerCert)
+		if err != nil {
+			m.failed = true
+			return fmt.Errorf("unmarshal issuer cert: %w", err)
+		}
+	}
+
+	verified, err := m.verifier(rc, issuerCert)
 	if err != nil {
 		m.failed = true
 		return fmt.Errorf("verify cert: %w", err)
@@ -519,6 +538,10 @@ func (m *Machine) marshalOutgoing(flags msgFlags) ([]byte, error) {
 		}
 		p.Cert = cred.Bytes
 		p.CertVersion = uint32(cred.Cert.Version())
+		if cred.IssuerCert != nil && len(cred.IssuerBytes) > 0 {
+			p.IssuerCert = cred.IssuerBytes
+			p.IssuerCertVersion = uint32(cred.IssuerCert.Version())
+		}
 		m.result.MyCert = cred.Cert
 	}
 

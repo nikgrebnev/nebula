@@ -38,7 +38,8 @@ type SignerLambda func(certBytes []byte) ([]byte, error)
 
 // Sign will create a sealed certificate using details provided by the TBSCertificate as long as those
 // details do not violate constraints of the signing certificate.
-// If the TBSCertificate is a CA then signer must be nil.
+// Self-signed root CAs pass a nil signer with IsCA=true; subordinate CAs pass a self-signed root CA signer
+// with IsCA=true. Signing a 3rd-level CA with a subordinate CA is rejected.
 func (t *TBSCertificate) Sign(signer Certificate, curve Curve, key []byte) (Certificate, error) {
 	ci, err := curveFor(t.Curve)
 	if err != nil {
@@ -63,13 +64,35 @@ func (t *TBSCertificate) SignWith(signer Certificate, curve Curve, sp SignerLamb
 	}
 
 	if signer != nil {
-		if t.IsCA {
-			return nil, fmt.Errorf("can not sign a CA certificate with another")
+		if !signer.IsCA() {
+			return nil, fmt.Errorf("signing certificate %s: %w", QuoteName(signer.Name()), ErrNotCA)
 		}
 
-		err := checkCAConstraints(signer, t.NotBefore, t.NotAfter, t.Groups, t.Networks, t.UnsafeNetworks)
-		if err != nil {
-			return nil, err
+		if t.IsCA {
+			if signer.Issuer() != "" {
+				return nil, fmt.Errorf("can not sign a CA certificate with a subordinate CA")
+			}
+			if !signer.CheckSignature(signer.PublicKey()) {
+				return nil, fmt.Errorf("signing certificate %s: %w", QuoteName(signer.Name()), ErrNotSelfSigned)
+			}
+			if signer.Curve() != t.Curve {
+				return nil, ErrCurveMismatch
+			}
+			if err := checkSubCAConstraints(signer, t.NotBefore, t.NotAfter, t.Groups, t.Networks, t.UnsafeNetworks); err != nil {
+				return nil, err
+			}
+		} else if signer.Issuer() != "" {
+			if signer.Curve() != t.Curve {
+				return nil, ErrCurveMismatch
+			}
+			if err := checkSubCALeafConstraints(signer, t.NotBefore, t.NotAfter, t.Groups, t.Networks, t.UnsafeNetworks); err != nil {
+				return nil, err
+			}
+		} else {
+			err := checkCAConstraints(signer, t.NotBefore, t.NotAfter, t.Groups, t.Networks, t.UnsafeNetworks)
+			if err != nil {
+				return nil, err
+			}
 		}
 
 		issuer, err := signer.Fingerprint()

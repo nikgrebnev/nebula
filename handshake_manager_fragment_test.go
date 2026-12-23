@@ -69,7 +69,7 @@ func testMachine(t *testing.T, initiator bool) *handshake.Machine {
 	require.NoError(t, err)
 	machine, err := handshake.NewMachine(cert.Version2,
 		func(cert.Version) *handshake.Credential { return cred },
-		func(cert.Certificate) (*cert.CachedCertificate, error) {
+		func(cert.Certificate, cert.Certificate) (*cert.CachedCertificate, error) {
 			return nil, errors.New("not verified in this test")
 		},
 		func() (uint32, error) { return 1, nil }, initiator, header.HandshakeIXPSK0)

@@ -594,6 +594,27 @@ func (rm *relayManager) handleCreateRelayRequest(v cert.Version, h *HostInfo, f 
 
 	// Is the target of the relay me?
 	if f.myVpnAddrsTable.Contains(target) {
+		// On a terminal relay request, h is the forwarding relay R (never the
+		// originator A behind R). An isolated exit peer can never act as a relay,
+		// so reject any terminal request arriving directly from an isolated peer
+		// (this also blocks an isolated peer from spoofing a non-isolated `from`).
+		if f.isAnyIsolatedExitAddr(h.vpnAddrs) {
+			logMsg.Info("Refusing terminal relay request sent by isolated exit peer")
+			return
+		}
+		var fromHost *HostInfo
+		if rm.hostmap != nil {
+			fromHost = rm.hostmap.QueryVpnAddr(from)
+		}
+		if (f.isIsolatedExitAddr(from) || (fromHost != nil && f.isAnyIsolatedExitAddr(fromHost.vpnAddrs))) && !f.isAllowedIsolatedTarget(target) {
+			logMsg.Info("Refusing terminal relay request from isolated exit peer: target is not an allowed isolated target")
+			return
+		}
+		if (f.isIsolatedExitAddr(target) || f.isAnyIsolatedExitAddr(f.myVpnAddrs)) &&
+			(!f.isAllowedIsolatedSender(from, nil) || (fromHost != nil && f.isAnyIsolatedExitAddr(fromHost.vpnAddrs))) {
+			logMsg.Info("Refusing terminal relay request to isolated exit peer from non-allowed source")
+			return
+		}
 		existingRelay, ok := h.relayState.QueryRelayForByIp(from)
 		if ok {
 			switch existingRelay.State {
@@ -684,11 +705,23 @@ func (rm *relayManager) handleCreateRelayRequest(v cert.Version, h *HostInfo, f 
 			logMsg.Info("Discarding relay request where relayFrom is not the sending peer")
 			return
 		}
+		if (f.isIsolatedExitAddr(from) || f.isAnyIsolatedExitAddr(h.vpnAddrs)) && !f.isAllowedIsolatedTarget(target) {
+			logMsg.Info("Refusing relay request from isolated exit peer to non-allowed target")
+			return
+		}
+		if f.isIsolatedExitAddr(target) && !f.isAllowedIsolatedSender(from, h.vpnAddrs) {
+			logMsg.Info("Refusing relay request to isolated exit peer from non-allowed source")
+			return
+		}
 		peer := rm.hostmap.QueryVpnAddr(target)
 		if peer == nil {
 			// Try to establish a connection to this host. If we get a future relay request,
 			// we'll be ready!
 			rm.handshakeWith(f, target)
+			return
+		}
+		if f.isAnyIsolatedExitAddr(peer.vpnAddrs) && !f.isAllowedIsolatedSender(from, h.vpnAddrs) {
+			logMsg.Info("Refusing relay request to isolated exit peer from non-allowed source")
 			return
 		}
 		if !peer.GetRemote().IsValid() {

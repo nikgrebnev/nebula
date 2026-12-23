@@ -3,6 +3,7 @@ package nebula
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -26,6 +27,16 @@ import (
 
 type FirewallInterface interface {
 	AddRule(incoming bool, proto uint8, startPort int32, endPort int32, groups []string, host string, cidr, localCidr string, caName string, caSha string) error
+}
+
+// FirewallRuleOptions holds optional per-rule modifiers extending AddRule while
+// preserving the existing AddRule signature for callers and tests.
+type FirewallRuleOptions struct {
+	ExitNatOnly bool
+}
+
+type firewallRuleOptionsInterface interface {
+	AddRuleWithOptions(incoming bool, proto uint8, startPort int32, endPort int32, groups []string, host string, cidr, localCidr string, caName string, caSha string, opts FirewallRuleOptions) error
 }
 
 type conn struct {
@@ -56,7 +67,9 @@ type Firewall struct {
 
 	// routableNetworks describes the vpn addresses as well as any unsafe networks issued to us in the certificate.
 	// The vpn addresses are a full bit match while the unsafe networks only match the prefix
-	routableNetworks *bart.Lite
+	routableNetworks      *bart.Lite
+	myVpnAddrsTable       *bart.Lite
+	myBroadcastAddrsTable *bart.Lite
 
 	// assignedNetworks is a list of vpn networks assigned to us in the certificate.
 	assignedNetworks []netip.Prefix
@@ -70,10 +83,17 @@ type Firewall struct {
 	source string
 
 	defaultLocalCIDRAny bool
+	exitNatEnabled      bool
 	incomingMetrics     firewallMetrics
 	outgoingMetrics     firewallMetrics
 
 	l *slog.Logger
+}
+
+var ipv4LimitedBroadcast = netip.AddrFrom4([4]byte{255, 255, 255, 255})
+
+func (f *Firewall) SetExitNatEnabled(enabled bool) {
+	f.exitNatEnabled = enabled
 }
 
 type firewallMetrics struct {
@@ -131,8 +151,12 @@ type firewallGroups struct {
 type firewallPort map[int32]*FirewallCA
 
 type firewallLocalCIDR struct {
-	Any       bool
-	LocalCIDR *bart.Lite
+	Any                   bool
+	LocalCIDR             *bart.Lite
+	ExitNatAny            bool
+	ExitNatLocalCIDR      *bart.Lite
+	myVpnAddrsTable       *bart.Lite
+	myBroadcastAddrsTable *bart.Lite
 }
 
 // NewFirewall creates a new Firewall object. A TimerWheel is created for you from the provided timeouts.
@@ -156,10 +180,19 @@ func NewFirewall(l *slog.Logger, tcpTimeout, UDPTimeout, defaultTimeout time.Dur
 	}
 
 	routableNetworks := new(bart.Lite)
+	myVpnAddrsTable := new(bart.Lite)
+	myBroadcastAddrsTable := new(bart.Lite)
 	var assignedNetworks []netip.Prefix
 	for _, network := range c.Networks() {
 		nprefix := netip.PrefixFrom(network.Addr(), network.Addr().BitLen())
 		routableNetworks.Insert(nprefix)
+		myVpnAddrsTable.Insert(nprefix)
+		if network.Addr().Is4() && network.Bits() < 32 {
+			b := network.Addr().As4()
+			v := binary.BigEndian.Uint32(b[:]) | (uint32(0xffffffff) >> uint(network.Bits()))
+			binary.BigEndian.PutUint32(b[:], v)
+			myBroadcastAddrsTable.Insert(netip.PrefixFrom(netip.AddrFrom4(b), 32))
+		}
 		assignedNetworks = append(assignedNetworks, network)
 	}
 
@@ -173,15 +206,17 @@ func NewFirewall(l *slog.Logger, tcpTimeout, UDPTimeout, defaultTimeout time.Dur
 			Conns:      make(map[firewall.Packet]*conn),
 			TimerWheel: NewTimerWheel[firewall.Packet](tmin, tmax),
 		},
-		InRules:          newFirewallTable(),
-		OutRules:         newFirewallTable(),
-		TCPTimeout:       tcpTimeout,
-		UDPTimeout:       UDPTimeout,
-		DefaultTimeout:   defaultTimeout,
-		routableNetworks: routableNetworks,
-		assignedNetworks: assignedNetworks,
-		unsafeNetworks:   unsafeNetworks,
-		l:                l,
+		InRules:               newFirewallTable(),
+		OutRules:              newFirewallTable(),
+		TCPTimeout:            tcpTimeout,
+		UDPTimeout:            UDPTimeout,
+		DefaultTimeout:        defaultTimeout,
+		routableNetworks:      routableNetworks,
+		myVpnAddrsTable:       myVpnAddrsTable,
+		myBroadcastAddrsTable: myBroadcastAddrsTable,
+		assignedNetworks:      assignedNetworks,
+		unsafeNetworks:        unsafeNetworks,
+		l:                     l,
 
 		incomingMetrics: firewallMetrics{
 			droppedLocalAddr:  metrics.GetOrRegisterCounter("firewall.incoming.dropped.local_addr", nil),
@@ -228,8 +263,15 @@ func NewFirewallFromConfig(l *slog.Logger, cs *CertState, c *config.C) (*Firewal
 		certificate,
 		//TODO: max_connections
 	)
+	if cs.myVpnAddrsTable != nil {
+		fw.myVpnAddrsTable = cs.myVpnAddrsTable
+	}
+	if cs.myVpnBroadcastAddrsTable != nil {
+		fw.myBroadcastAddrsTable = cs.myVpnBroadcastAddrsTable
+	}
 
 	fw.defaultLocalCIDRAny = c.GetBool("firewall.default_local_cidr_any", false)
+	fw.exitNatEnabled = c.GetBool("exit_nat.enabled", false)
 
 	inboundAction := c.GetString("firewall.inbound_action", "drop")
 	switch inboundAction {
@@ -269,10 +311,19 @@ func NewFirewallFromConfig(l *slog.Logger, cs *CertState, c *config.C) (*Firewal
 
 // AddRule properly creates the in memory rule structure for a firewall table.
 func (f *Firewall) AddRule(incoming bool, proto uint8, startPort int32, endPort int32, groups []string, host string, cidr, localCidr, caName string, caSha string) error {
+	return f.AddRuleWithOptions(incoming, proto, startPort, endPort, groups, host, cidr, localCidr, caName, caSha, FirewallRuleOptions{})
+}
+
+// AddRuleWithOptions creates an in-memory firewall rule with optional modifiers such as exit_nat_only.
+func (f *Firewall) AddRuleWithOptions(incoming bool, proto uint8, startPort int32, endPort int32, groups []string, host string, cidr, localCidr, caName string, caSha string, opts FirewallRuleOptions) error {
 	var (
 		ft *FirewallTable
 		fp firewallPort
 	)
+
+	if opts.ExitNatOnly && !incoming {
+		return errors.New("exit_nat_only is only valid on inbound firewall rules")
+	}
 
 	if incoming {
 		ft = f.InRules
@@ -304,17 +355,24 @@ func (f *Firewall) AddRule(incoming bool, proto uint8, startPort int32, endPort 
 		"incoming: %v, proto: %v, startPort: %v, endPort: %v, groups: %v, host: %v, ip: %v, localIp: %v, caName: %v, caSha: %s",
 		incoming, proto, startPort, endPort, groups, host, cidr, localCidr, caName, caSha,
 	)
+	if opts.ExitNatOnly {
+		ruleString += ", exitNatOnly: true"
+	}
 	f.rules += ruleString + "\n"
 
 	direction := "incoming"
 	if !incoming {
 		direction = "outgoing"
 	}
+	logRule := m{"direction": direction, "proto": proto, "startPort": startPort, "endPort": endPort, "groups": groups, "host": host, "cidr": cidr, "localCidr": localCidr, "caName": caName, "caSha": caSha}
+	if opts.ExitNatOnly {
+		logRule["exitNatOnly"] = true
+	}
 	f.l.Info("Firewall rule added",
-		"firewallRule", m{"direction": direction, "proto": proto, "startPort": startPort, "endPort": endPort, "groups": groups, "host": host, "cidr": cidr, "localCidr": localCidr, "caName": caName, "caSha": caSha},
+		"firewallRule", logRule,
 	)
 
-	return fp.addRule(f, startPort, endPort, groups, host, cidr, localCidr, caName, caSha)
+	return fp.addRuleWithOptions(f, startPort, endPort, groups, host, cidr, localCidr, caName, caSha, opts)
 }
 
 // GetRuleHash returns a hash representation of all inbound and outbound rules
@@ -361,6 +419,10 @@ func AddFirewallRulesFromConfig(l *slog.Logger, inbound bool, c *config.C, fw Fi
 
 		if r.Code != "" && r.Port != "" {
 			return fmt.Errorf("%s rule #%v; only one of port or code should be provided", table, i)
+		}
+
+		if r.ExitNatOnly && !inbound {
+			return fmt.Errorf("%s rule #%v; exit_nat_only is only valid on firewall.inbound rules", table, i)
 		}
 
 		if r.Host == "" && len(r.Groups) == 0 && r.Cidr == "" && r.LocalCidr == "" && r.CAName == "" && r.CASha == "" {
@@ -424,7 +486,15 @@ func AddFirewallRulesFromConfig(l *slog.Logger, inbound bool, c *config.C, fw Fi
 			)
 		}
 
-		err = fw.AddRule(inbound, proto, startPort, endPort, r.Groups, r.Host, r.Cidr, r.LocalCidr, r.CAName, r.CASha)
+		if r.ExitNatOnly {
+			fwo, ok := fw.(firewallRuleOptionsInterface)
+			if !ok {
+				return fmt.Errorf("%s rule #%v; firewall implementation does not support exit_nat_only", table, i)
+			}
+			err = fwo.AddRuleWithOptions(inbound, proto, startPort, endPort, r.Groups, r.Host, r.Cidr, r.LocalCidr, r.CAName, r.CASha, FirewallRuleOptions{ExitNatOnly: true})
+		} else {
+			err = fw.AddRule(inbound, proto, startPort, endPort, r.Groups, r.Host, r.Cidr, r.LocalCidr, r.CAName, r.CASha)
+		}
 		if err != nil {
 			return fmt.Errorf("%s rule #%v; `%s`", table, i, err)
 		}
@@ -494,7 +564,7 @@ func (f *Firewall) Drop(fp firewall.Packet, incoming bool, h *HostInfo, caPool *
 	}
 
 	// We now know which firewall table to check against
-	if !table.match(fp, incoming, h.ConnectionState.peerCert, caPool) {
+	if !table.matchWithExitNat(fp, incoming, h.ConnectionState.peerCert, caPool, f.exitNatEnabled) {
 		f.metrics(incoming).droppedNoRule.Inc(1)
 		return ErrNoMatchingRule
 	}
@@ -560,7 +630,7 @@ func (f *Firewall) inConns(fp firewall.Packet, h *HostInfo, caPool *cert.CAPool,
 		}
 
 		// We now know which firewall table to check against
-		if !table.match(fp, c.incoming, h.ConnectionState.peerCert, caPool) {
+		if !table.matchWithExitNat(fp, c.incoming, h.ConnectionState.peerCert, caPool, f.exitNatEnabled) {
 			if f.l.Enabled(context.Background(), slog.LevelDebug) {
 				h.logger(f.l).Debug("dropping old conntrack entry, does not match new ruleset",
 					"fwPacket", fp,
@@ -657,21 +727,25 @@ func (f *Firewall) evict(p firewall.Packet) {
 }
 
 func (ft *FirewallTable) match(p firewall.Packet, incoming bool, c *cert.CachedCertificate, caPool *cert.CAPool) bool {
-	if ft.AnyProto.match(p, incoming, c, caPool) {
+	return ft.matchWithExitNat(p, incoming, c, caPool, false)
+}
+
+func (ft *FirewallTable) matchWithExitNat(p firewall.Packet, incoming bool, c *cert.CachedCertificate, caPool *cert.CAPool, exitNatEnabled bool) bool {
+	if ft.AnyProto.match(p, incoming, c, caPool, exitNatEnabled) {
 		return true
 	}
 
 	switch p.Protocol {
 	case iputil.IPProtocolTCP:
-		if ft.TCP.match(p, incoming, c, caPool) {
+		if ft.TCP.match(p, incoming, c, caPool, exitNatEnabled) {
 			return true
 		}
 	case iputil.IPProtocolUDP:
-		if ft.UDP.match(p, incoming, c, caPool) {
+		if ft.UDP.match(p, incoming, c, caPool, exitNatEnabled) {
 			return true
 		}
 	case iputil.IPProtocolICMP, iputil.IPProtocolICMPv6:
-		if ft.ICMP.match(p, incoming, c, caPool) {
+		if ft.ICMP.match(p, incoming, c, caPool, exitNatEnabled) {
 			return true
 		}
 	}
@@ -680,6 +754,10 @@ func (ft *FirewallTable) match(p firewall.Packet, incoming bool, c *cert.CachedC
 }
 
 func (fp firewallPort) addRule(f *Firewall, startPort int32, endPort int32, groups []string, host string, cidr, localCidr, caName string, caSha string) error {
+	return fp.addRuleWithOptions(f, startPort, endPort, groups, host, cidr, localCidr, caName, caSha, FirewallRuleOptions{})
+}
+
+func (fp firewallPort) addRuleWithOptions(f *Firewall, startPort int32, endPort int32, groups []string, host string, cidr, localCidr, caName string, caSha string, opts FirewallRuleOptions) error {
 	if startPort > endPort {
 		return fmt.Errorf("start port was lower than end port")
 	}
@@ -692,7 +770,7 @@ func (fp firewallPort) addRule(f *Firewall, startPort int32, endPort int32, grou
 			}
 		}
 
-		if err := fp[i].addRule(f, groups, host, cidr, localCidr, caName, caSha); err != nil {
+		if err := fp[i].addRule(f, groups, host, cidr, localCidr, caName, caSha, opts); err != nil {
 			return err
 		}
 	}
@@ -700,7 +778,7 @@ func (fp firewallPort) addRule(f *Firewall, startPort int32, endPort int32, grou
 	return nil
 }
 
-func (fp firewallPort) match(p firewall.Packet, incoming bool, c *cert.CachedCertificate, caPool *cert.CAPool) bool {
+func (fp firewallPort) match(p firewall.Packet, incoming bool, c *cert.CachedCertificate, caPool *cert.CAPool, exitNatEnabled bool) bool {
 	// We don't have any allowed ports, bail
 	if fp == nil {
 		return false
@@ -710,7 +788,7 @@ func (fp firewallPort) match(p firewall.Packet, incoming bool, c *cert.CachedCer
 	if p.Protocol == iputil.IPProtocolICMP || p.Protocol == iputil.IPProtocolICMPv6 {
 		// port numbers are re-used for connection tracking of ICMP,
 		// but we don't want to actually filter on them.
-		return fp[firewall.PortAny].match(p, c, caPool)
+		return fp[firewall.PortAny].match(p, c, caPool, exitNatEnabled)
 	}
 
 	var port int32
@@ -723,14 +801,14 @@ func (fp firewallPort) match(p firewall.Packet, incoming bool, c *cert.CachedCer
 		port = int32(p.RemotePort)
 	}
 
-	if fp[port].match(p, c, caPool) {
+	if fp[port].match(p, c, caPool, exitNatEnabled) {
 		return true
 	}
 
-	return fp[firewall.PortAny].match(p, c, caPool)
+	return fp[firewall.PortAny].match(p, c, caPool, exitNatEnabled)
 }
 
-func (fc *FirewallCA) addRule(f *Firewall, groups []string, host string, cidr, localCidr, caName, caSha string) error {
+func (fc *FirewallCA) addRule(f *Firewall, groups []string, host string, cidr, localCidr, caName, caSha string, opts FirewallRuleOptions) error {
 	fr := func() *FirewallRule {
 		return &FirewallRule{
 			Hosts:  make(map[string]*firewallLocalCIDR),
@@ -744,14 +822,14 @@ func (fc *FirewallCA) addRule(f *Firewall, groups []string, host string, cidr, l
 			fc.Any = fr()
 		}
 
-		return fc.Any.addRule(f, groups, host, cidr, localCidr)
+		return fc.Any.addRule(f, groups, host, cidr, localCidr, opts)
 	}
 
 	if caSha != "" {
 		if _, ok := fc.CAShas[caSha]; !ok {
 			fc.CAShas[caSha] = fr()
 		}
-		err := fc.CAShas[caSha].addRule(f, groups, host, cidr, localCidr)
+		err := fc.CAShas[caSha].addRule(f, groups, host, cidr, localCidr, opts)
 		if err != nil {
 			return err
 		}
@@ -761,7 +839,7 @@ func (fc *FirewallCA) addRule(f *Firewall, groups []string, host string, cidr, l
 		if _, ok := fc.CANames[caName]; !ok {
 			fc.CANames[caName] = fr()
 		}
-		err := fc.CANames[caName].addRule(f, groups, host, cidr, localCidr)
+		err := fc.CANames[caName].addRule(f, groups, host, cidr, localCidr, opts)
 		if err != nil {
 			return err
 		}
@@ -770,30 +848,49 @@ func (fc *FirewallCA) addRule(f *Firewall, groups []string, host string, cidr, l
 	return nil
 }
 
-func (fc *FirewallCA) match(p firewall.Packet, c *cert.CachedCertificate, caPool *cert.CAPool) bool {
+func (fc *FirewallCA) match(p firewall.Packet, c *cert.CachedCertificate, caPool *cert.CAPool, exitNatEnabled bool) bool {
 	if fc == nil {
 		return false
 	}
 
-	if fc.Any.match(p, c) {
+	if fc.Any.match(p, c, exitNatEnabled) {
 		return true
 	}
 
 	if t, ok := fc.CAShas[c.Certificate.Issuer()]; ok {
-		if t.match(p, c) {
+		if t.match(p, c, exitNatEnabled) {
 			return true
 		}
 	}
 
-	s, err := caPool.GetCAForCert(c.Certificate)
-	if err != nil {
-		return false
+	rootFp := c.RootFingerprint()
+	if rootFp != "" {
+		if t, ok := fc.CAShas[rootFp]; ok {
+			if t.match(p, c, exitNatEnabled) {
+				return true
+			}
+		}
 	}
 
-	return fc.CANames[s.Certificate.Name()].match(p, c)
+	if caPool != nil {
+		if s, err := caPool.GetCAForCert(c.Certificate); err == nil {
+			if fc.CANames[s.Certificate.Name()].match(p, c, exitNatEnabled) {
+				return true
+			}
+		}
+		if rootFp != "" {
+			if root, ok := caPool.CAs[rootFp]; ok {
+				if fc.CANames[root.Certificate.Name()].match(p, c, exitNatEnabled) {
+					return true
+				}
+			}
+		}
+	}
+
+	return false
 }
 
-func (fr *FirewallRule) addRule(f *Firewall, groups []string, host, cidr, localCidr string) error {
+func (fr *FirewallRule) addRule(f *Firewall, groups []string, host, cidr, localCidr string, opts FirewallRuleOptions) error {
 	flc := func() *firewallLocalCIDR {
 		return &firewallLocalCIDR{
 			LocalCIDR: new(bart.Lite),
@@ -805,12 +902,12 @@ func (fr *FirewallRule) addRule(f *Firewall, groups []string, host, cidr, localC
 			fr.Any = flc()
 		}
 
-		return fr.Any.addRule(f, localCidr)
+		return fr.Any.addRule(f, localCidr, opts)
 	}
 
 	if len(groups) > 0 {
 		nlc := flc()
-		err := nlc.addRule(f, localCidr)
+		err := nlc.addRule(f, localCidr, opts)
 		if err != nil {
 			return err
 		}
@@ -826,7 +923,7 @@ func (fr *FirewallRule) addRule(f *Firewall, groups []string, host, cidr, localC
 		if nlc == nil {
 			nlc = flc()
 		}
-		err := nlc.addRule(f, localCidr)
+		err := nlc.addRule(f, localCidr, opts)
 		if err != nil {
 			return err
 		}
@@ -842,7 +939,7 @@ func (fr *FirewallRule) addRule(f *Firewall, groups []string, host, cidr, localC
 		if nlc == nil {
 			nlc = flc()
 		}
-		err = nlc.addRule(f, localCidr)
+		err = nlc.addRule(f, localCidr, opts)
 		if err != nil {
 			return err
 		}
@@ -872,13 +969,13 @@ func (fr *FirewallRule) isAny(groups []string, host string, cidr string) bool {
 	return false
 }
 
-func (fr *FirewallRule) match(p firewall.Packet, c *cert.CachedCertificate) bool {
+func (fr *FirewallRule) match(p firewall.Packet, c *cert.CachedCertificate, exitNatEnabled bool) bool {
 	if fr == nil {
 		return false
 	}
 
 	// Shortcut path for if groups, hosts, or cidr contained an `any`
-	if fr.Any.match(p, c) {
+	if fr.Any.match(p, c, exitNatEnabled) {
 		return true
 	}
 
@@ -895,21 +992,21 @@ func (fr *FirewallRule) match(p firewall.Packet, c *cert.CachedCertificate) bool
 			found = true
 		}
 
-		if found && sg.LocalCIDR.match(p, c) {
+		if found && sg.LocalCIDR.match(p, c, exitNatEnabled) {
 			return true
 		}
 	}
 
 	if fr.Hosts != nil {
 		if flc, ok := fr.Hosts[c.Certificate.Name()]; ok {
-			if flc.match(p, c) {
+			if flc.match(p, c, exitNatEnabled) {
 				return true
 			}
 		}
 	}
 
 	for _, v := range fr.CIDR.Supernets(netip.PrefixFrom(p.RemoteAddr, p.RemoteAddr.BitLen())) {
-		if v.match(p, c) {
+		if v.match(p, c, exitNatEnabled) {
 			return true
 		}
 	}
@@ -917,7 +1014,35 @@ func (fr *FirewallRule) match(p firewall.Packet, c *cert.CachedCertificate) bool
 	return false
 }
 
-func (flc *firewallLocalCIDR) addRule(f *Firewall, localCidr string) error {
+func (flc *firewallLocalCIDR) addRule(f *Firewall, localCidr string, opts FirewallRuleOptions) error {
+	if opts.ExitNatOnly {
+		flc.myVpnAddrsTable = f.myVpnAddrsTable
+		flc.myBroadcastAddrsTable = f.myBroadcastAddrsTable
+		if localCidr == "any" {
+			flc.ExitNatAny = true
+			return nil
+		}
+		if flc.ExitNatLocalCIDR == nil {
+			flc.ExitNatLocalCIDR = new(bart.Lite)
+		}
+		if localCidr == "" {
+			if len(f.unsafeNetworks) == 0 || f.defaultLocalCIDRAny {
+				flc.ExitNatAny = true
+				return nil
+			}
+			for _, network := range f.assignedNetworks {
+				flc.ExitNatLocalCIDR.Insert(network)
+			}
+			return nil
+		}
+		c, err := netip.ParsePrefix(localCidr)
+		if err != nil {
+			return err
+		}
+		flc.ExitNatLocalCIDR.Insert(c)
+		return nil
+	}
+
 	if localCidr == "any" {
 		flc.Any = true
 		return nil
@@ -944,7 +1069,7 @@ func (flc *firewallLocalCIDR) addRule(f *Firewall, localCidr string) error {
 	return nil
 }
 
-func (flc *firewallLocalCIDR) match(p firewall.Packet, c *cert.CachedCertificate) bool {
+func (flc *firewallLocalCIDR) match(p firewall.Packet, c *cert.CachedCertificate, exitNatEnabled bool) bool {
 	if flc == nil {
 		return false
 	}
@@ -953,19 +1078,35 @@ func (flc *firewallLocalCIDR) match(p firewall.Packet, c *cert.CachedCertificate
 		return true
 	}
 
-	return flc.LocalCIDR.Contains(p.LocalAddr)
+	if flc.LocalCIDR != nil && flc.LocalCIDR.Contains(p.LocalAddr) {
+		return true
+	}
+
+	if exitNatEnabled && (flc.ExitNatAny || (flc.ExitNatLocalCIDR != nil && flc.ExitNatLocalCIDR.Contains(p.LocalAddr))) {
+		dst := p.LocalAddr.Unmap()
+		if (flc.myVpnAddrsTable != nil && flc.myVpnAddrsTable.Contains(dst)) ||
+			(flc.myBroadcastAddrsTable != nil && flc.myBroadcastAddrsTable.Contains(dst)) ||
+			dst == ipv4LimitedBroadcast ||
+			dst.IsMulticast() {
+			return false
+		}
+		return true
+	}
+
+	return false
 }
 
 type rule struct {
-	Port      string
-	Code      string
-	Proto     string
-	Host      string
-	Groups    []string
-	Cidr      string
-	LocalCidr string
-	CAName    string
-	CASha     string
+	Port        string
+	Code        string
+	Proto       string
+	Host        string
+	Groups      []string
+	Cidr        string
+	LocalCidr   string
+	CAName      string
+	CASha       string
+	ExitNatOnly bool
 }
 
 func convertRule(l *slog.Logger, p any, table string, i int) (rule, error) {
@@ -992,6 +1133,22 @@ func convertRule(l *slog.Logger, p any, table string, i int) (rule, error) {
 	r.LocalCidr = toString("local_cidr", m)
 	r.CAName = toString("ca_name", m)
 	r.CASha = toString("ca_sha", m)
+
+	if raw, ok := m["exit_nat_only"]; ok && raw != nil {
+		b, ok := config.AsBool(raw)
+		if !ok {
+			if s, isStr := raw.(string); isStr {
+				if parsed, err := strconv.ParseBool(s); err == nil {
+					b = parsed
+					ok = true
+				}
+			}
+		}
+		if !ok {
+			return r, fmt.Errorf("exit_nat_only must be a boolean, got %v", raw)
+		}
+		r.ExitNatOnly = b
+	}
 
 	// A null value, `group:` with nothing after it, is the same as no group
 	var singleGroup string

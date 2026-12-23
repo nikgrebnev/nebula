@@ -50,8 +50,8 @@ func newTestCertStateWithCipher(
 }
 
 func testVerifier(pool *cert.CAPool) CertVerifier {
-	return func(c cert.Certificate) (*cert.CachedCertificate, error) {
-		return pool.VerifyCertificate(time.Now(), c)
+	return func(c cert.Certificate, issuer cert.Certificate) (*cert.CachedCertificate, error) {
+		return pool.VerifyCertificateChain(time.Now(), c, issuer)
 	}
 }
 

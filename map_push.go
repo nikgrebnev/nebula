@@ -137,14 +137,45 @@ func (lh *LightHouse) pushRowsTo(w *mapPushWorker, t netip.Addr, rows []linkRowV
 		marks = make(map[netip.Addr]sentMark)
 		w.sent[t] = marks
 	}
+	isolated := lh.isIsolatedExitAddr(t) || lh.isAnyIsolatedExitAddr(hi.vpnAddrs)
+	var allowed func(netip.Addr) bool
+	if isolated {
+		var exitNatInSnapshot map[netip.Addr]struct{}
+		if !lh.hasExplicitIsolatedAllowedTargets() {
+			exitNatInSnapshot = make(map[netip.Addr]struct{})
+			for _, r := range rows {
+				if r.Flags&linkFlagExitNat != 0 && !lh.isIsolatedExitAddr(r.Origin) {
+					exitNatInSnapshot[r.Origin.Unmap()] = struct{}{}
+				}
+			}
+		}
+		allowed = func(addr netip.Addr) bool {
+			addr = addr.Unmap()
+			if lh.isIsolatedExitAddr(addr) {
+				return false
+			}
+			if _, ok := exitNatInSnapshot[addr]; ok {
+				return true
+			}
+			return lh.isAllowedIsolatedTargetAt(addr, now)
+		}
+	}
 	sent, due := 0, 0
 	for _, r := range rows {
 		if r.Origin == t {
 			continue // the node inserts its own row locally when reporting
 		}
+		if isolated && !allowed(r.Origin) {
+			delete(marks, r.Origin)
+			continue
+		}
 		m, ok := marks[r.Origin]
 		if rowDue(m, ok, r, interval, now) {
-			sent += lh.sendRow(w, hi, r, now)
+			toSend := r
+			if isolated {
+				toSend = filterRowForIsolatedTarget(r, t, allowed)
+			}
+			sent += lh.sendRow(w, hi, toSend, now)
 			marks[r.Origin] = sentMark{seq: r.Seq, updated: r.Updated, at: now}
 			due++
 		}
@@ -154,6 +185,20 @@ func (lh *LightHouse) pushRowsTo(w *mapPushWorker, t netip.Addr, rows []linkRowV
 		lh.l.Debug("Map pushed", "target", t, "rows", due, "messages", sent)
 	}
 	return sent
+}
+
+// filterRowForIsolatedTarget returns a shallow copy of r whose Entries retain
+// only direct links to target itself or to allowed isolated targets so internal
+// server overlay addresses are never leaked in a lighthouse or exit row.
+func filterRowForIsolatedTarget(r linkRowView, target netip.Addr, allowed func(netip.Addr) bool) linkRowView {
+	var kept []linkEntryView
+	for _, e := range r.Entries {
+		if e.Peer == target || allowed(e.Peer) {
+			kept = append(kept, e)
+		}
+	}
+	r.Entries = kept
+	return r
 }
 
 // pruneMarks drops marks for origins that have expired from the link map so

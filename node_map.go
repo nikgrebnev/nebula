@@ -42,7 +42,11 @@ func (lhh *LightHouseHandler) handleMapPush(n *NebulaMeta, fromVpnAddrs []netip.
 	if lh.isMyVpnAddr(origin) {
 		return
 	}
-	lh.nodeMap.apply(origin, n.Details.Seq, n.Details.Flags, n.Details.Links, now)
+	flags := n.Details.Flags
+	if lh.isIsolatedExitAddr(origin) {
+		flags &^= linkFlagExitNat | linkFlagAmRelay | linkFlagChainReady
+	}
+	lh.nodeMap.apply(origin, n.Details.Seq, flags, n.Details.Links, now)
 	if n.Details.OriginName != "" {
 		lh.nodeMap.setOriginName(origin, n.Details.OriginName)
 	}

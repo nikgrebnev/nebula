@@ -78,8 +78,8 @@ func hybridMsg1WithIndex(t *testing.T, ca cert.Certificate, initiator *CertState
 	pool := cert.NewCAPool()
 	require.NoError(t, pool.AddCA(ca))
 	m, err := handshake.NewMachine(cert.Version2, initiator.GetCredential,
-		func(c cert.Certificate) (*cert.CachedCertificate, error) {
-			return pool.VerifyCertificate(time.Now(), c)
+		func(c cert.Certificate, issuer cert.Certificate) (*cert.CachedCertificate, error) {
+			return pool.VerifyCertificateChain(time.Now(), c, issuer)
 		},
 		func() (uint32, error) { return index, nil }, true, header.HandshakeIX1MLKEM)
 	require.NoError(t, err)
@@ -94,8 +94,8 @@ func hybridMsg2(t *testing.T, ca cert.Certificate, responder *CertState, msg1 []
 	pool := cert.NewCAPool()
 	require.NoError(t, pool.AddCA(ca))
 	rm, err := handshake.NewMachine(cert.Version2, responder.GetCredential,
-		func(c cert.Certificate) (*cert.CachedCertificate, error) {
-			return pool.VerifyCertificate(time.Now(), c)
+		func(c cert.Certificate, issuer cert.Certificate) (*cert.CachedCertificate, error) {
+			return pool.VerifyCertificateChain(time.Now(), c, issuer)
 		},
 		func() (uint32, error) { return 888, nil }, false, header.HandshakeIX1MLKEM)
 	require.NoError(t, err)
@@ -570,8 +570,8 @@ func TestHybridForgedMsg2(t *testing.T) {
 
 	pool := cert.NewCAPool()
 	require.NoError(t, pool.AddCA(ca))
-	verifier := func(c cert.Certificate) (*cert.CachedCertificate, error) {
-		return pool.VerifyCertificate(time.Now(), c)
+	verifier := func(c cert.Certificate, issuer cert.Certificate) (*cert.CachedCertificate, error) {
+		return pool.VerifyCertificateChain(time.Now(), c, issuer)
 	}
 
 	respAddr := netip.MustParseAddr("10.0.0.1")
@@ -820,8 +820,8 @@ func TestHybridResponderMsg4(t *testing.T) {
 		pool := cert.NewCAPool()
 		require.NoError(t, pool.AddCA(ca))
 		im, err := handshake.NewMachine(cert.Version2, initCS.GetCredential,
-			func(c cert.Certificate) (*cert.CachedCertificate, error) {
-				return pool.VerifyCertificate(time.Now(), c)
+			func(c cert.Certificate, issuer cert.Certificate) (*cert.CachedCertificate, error) {
+				return pool.VerifyCertificateChain(time.Now(), c, issuer)
 			},
 			func() (uint32, error) { return 777, nil }, true, header.HandshakeIXPSK0)
 		require.NoError(t, err)

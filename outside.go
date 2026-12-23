@@ -609,8 +609,31 @@ func (f *Interface) handleOutsideMessagePacket(hostinfo *HostInfo, messageCounte
 		return
 	}
 
+	if f.isIsolatedExitAddr(rxc.fwPacket.RemoteAddr) || f.isAnyIsolatedExitAddr(hostinfo.vpnAddrs) {
+		if f.exitNat == nil {
+			f.incIsolatedDropped()
+			if f.l.Enabled(context.Background(), slog.LevelDebug) {
+				hostinfo.logger(f.l).Debug("dropping inbound packet from isolated exit peer: exit_nat disabled", "fwPacket", rxc.fwPacket)
+			}
+			return
+		}
+		dst := rxc.fwPacket.LocalAddr.Unmap()
+		if (f.myVpnAddrsTable != nil && f.myVpnAddrsTable.Contains(dst)) ||
+			(f.myBroadcastAddrsTable != nil && f.myBroadcastAddrsTable.Contains(dst)) ||
+			dst == ipv4LimitedBroadcast ||
+			dst.IsMulticast() {
+			f.incIsolatedDropped()
+			if f.l.Enabled(context.Background(), slog.LevelDebug) {
+				hostinfo.logger(f.l).Debug("dropping inbound packet from isolated exit peer to local/broadcast/multicast destination", "fwPacket", rxc.fwPacket)
+			}
+			return
+		}
+		f.exitNat.HandleInboundIsolated(out, rxc.fwPacket.RemoteAddr, dst)
+		return
+	}
+
 	if f.exitNat != nil {
-		dst := rxc.fwPacket.LocalAddr
+		dst := rxc.fwPacket.LocalAddr.Unmap()
 		if !f.myVpnAddrsTable.Contains(dst) && !f.myBroadcastAddrsTable.Contains(dst) && !dst.IsMulticast() {
 			if f.exitNat.HandleInbound(out, rxc.fwPacket.RemoteAddr, dst) {
 				return

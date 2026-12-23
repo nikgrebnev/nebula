@@ -256,12 +256,29 @@ func (e *exitNat) AdvertisesDefaultExit(unsafeNets []netip.Prefix) bool {
 // Returns true when exit_nat owns the destination (even if dropped by deny_cidrs)
 // so owned traffic never leaks into the host kernel TUN device.
 func (e *exitNat) HandleInbound(raw []byte, srcVpnIP, dstIP netip.Addr) bool {
+	return e.handleInbound(raw, srcVpnIP, dstIP, false)
+}
+
+// HandleInboundIsolated inspects one firewall-approved inbound overlay packet
+// from an isolated exit peer. It enforces exit_nat.isolated_deny_cidrs in
+// addition to normal exit_nat deny rules and always drops rather than falling
+// through to the host kernel TUN device (always returning true).
+func (e *exitNat) HandleInboundIsolated(raw []byte, srcVpnIP, dstIP netip.Addr) bool {
+	return e.handleInbound(raw, srcVpnIP, dstIP, true)
+}
+
+func (e *exitNat) handleInbound(raw []byte, srcVpnIP, dstIP netip.Addr, isolated bool) bool {
 	pol := e.policy.Load()
 	dst := dstIP.Unmap()
 	if pol.hasAllowList && !pol.allowTable.Contains(dst) {
+		if isolated {
+			e.droppedDenied.Add(1)
+			e.metricDroppedDenied.Inc(1)
+			return true
+		}
 		return false
 	}
-	if e.isDenied(pol, dst) {
+	if e.isDenied(pol, dst) || (isolated && pol.isolatedDenyTable != nil && pol.isolatedDenyTable.Contains(dst)) {
 		e.droppedDenied.Add(1)
 		e.metricDroppedDenied.Inc(1)
 		return true

@@ -172,8 +172,17 @@ func (rm *relayManager) chainRefusal(v cert.Version, h *HostInfo, f *Interface, 
 		return "bad next relay"
 	case !rm.isChainPeer(next):
 		return "next relay is not in chain_peers"
+	case f != nil && (f.isIsolatedExitAddr(key.from) || f.isAnyIsolatedExitAddr(h.vpnAddrs)) && !f.isAllowedIsolatedTarget(key.to):
+		return "isolated exit peer target is not allowed"
+	case f != nil && f.isIsolatedExitAddr(key.to) && !f.isAllowedIsolatedSender(key.from, h.vpnAddrs):
+		return "isolated exit peer source is not allowed"
 	case v == cert.Version1 && !(key.from.Is4() && key.to.Is4() && next.Is4()):
 		return "v1 chain with an ipv6 address"
+	}
+	if f != nil && rm.hostmap != nil {
+		if peer := rm.hostmap.QueryVpnAddr(key.to); peer != nil && f.isAnyIsolatedExitAddr(peer.vpnAddrs) && !f.isAllowedIsolatedSender(key.from, h.vpnAddrs) {
+			return "isolated exit peer source is not allowed"
+		}
 	}
 	return ""
 }

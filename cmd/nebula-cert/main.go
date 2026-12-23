@@ -85,6 +85,8 @@ func main() {
 		err = keygen(args[1:], os.Stdout, os.Stderr)
 	case "sign":
 		err = signCert(args[1:], os.Stdout, os.Stderr, StdinPasswordReader{})
+	case "sign-subca":
+		err = signSubCA(args[1:], os.Stdout, os.Stderr, StdinPasswordReader{})
 	case "print":
 		err = printCert(args[1:], os.Stdout, os.Stderr)
 	case "verify":
@@ -118,6 +120,8 @@ func handleError(mode string, e error, out io.Writer) int {
 			keygenHelp(out)
 		case "sign":
 			signHelp(out)
+		case "sign-subca":
+			signSubCAHelp(out)
 		case "print":
 			printHelp(out)
 		case "verify":
@@ -143,6 +147,7 @@ func help(err string, out io.Writer) {
 	fmt.Fprintln(out, "    "+caSummary())
 	fmt.Fprintln(out, "    "+keygenSummary())
 	fmt.Fprintln(out, "    "+signSummary())
+	fmt.Fprintln(out, "    "+signSubCASummary())
 	fmt.Fprintln(out, "    "+printSummary())
 	fmt.Fprintln(out, "    "+verifySummary())
 	fmt.Fprintln(out, "")

@@ -95,8 +95,8 @@ func awaitingMsg4HybridInitiator(t *testing.T) (*handshake.Machine, *handshake.M
 	t.Helper()
 	ca, _, caKey, _ := cert_test.NewTestCaCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, time.Time{}, time.Time{}, nil, nil, nil)
 	pool := cert_test.NewTestCAPool(ca)
-	verify := func(c cert.Certificate) (*cert.CachedCertificate, error) {
-		return pool.VerifyCertificate(time.Now(), c)
+	verify := func(c cert.Certificate, issuer cert.Certificate) (*cert.CachedCertificate, error) {
+		return pool.VerifyCertificateChain(time.Now(), c, issuer)
 	}
 
 	makeCred := func(name, cidr string) *handshake.Credential {

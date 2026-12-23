@@ -284,6 +284,24 @@ func (m *linkMap) snapshot(now time.Time) []linkRowView {
 	return out
 }
 
+// hasExitNatFlag reports whether addr has a non-expired row advertising
+// linkFlagExitNat. Safe for concurrent use from packet and control paths.
+func (m *linkMap) hasExitNatFlag(addr netip.Addr) bool {
+	return m.hasExitNatFlagAt(addr, time.Now())
+}
+
+func (m *linkMap) hasExitNatFlagAt(addr netip.Addr, now time.Time) bool {
+	if m == nil || !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap()
+	m.mu.RLock()
+	row := m.rows[addr]
+	ok := row != nil && now.Sub(row.updated) <= linkMapTTL && row.flags&linkFlagExitNat != 0
+	m.mu.RUnlock()
+	return ok
+}
+
 func (r *linkRow) view(origin netip.Addr, now time.Time) linkRowView {
 	v := linkRowView{Origin: origin, Name: r.name, Seq: r.seq, Updated: r.updated, Flags: r.flags}
 	for k, s := range r.entries {
@@ -329,7 +347,12 @@ func (lhh *LightHouseHandler) handleLinkReport(n *NebulaMeta, fromVpnAddrs []net
 	if len(links) > linkReportMaxEntries {
 		links = links[:linkReportMaxEntries]
 	}
-	ok := lhh.lh.linkMap.apply(fromVpnAddrs[0], n.Details.Seq, n.Details.Flags, links, now)
+	flags := n.Details.Flags
+	if lhh.lh.isAnyIsolatedExitAddr(fromVpnAddrs) {
+		flags &^= linkFlagExitNat | linkFlagAmRelay | linkFlagChainReady
+		n.Details.Flags = flags
+	}
+	ok := lhh.lh.linkMap.apply(fromVpnAddrs[0], n.Details.Seq, flags, links, now)
 	if n.Details.OriginName != "" {
 		lhh.lh.linkMap.setOriginName(fromVpnAddrs[0], n.Details.OriginName)
 	}

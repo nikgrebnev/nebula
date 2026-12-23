@@ -8,28 +8,36 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
+// maxIssuerCertSize caps the wire-encoded subordinate CA certificate sent in a handshake payload.
+const maxIssuerCertSize = 4096
+
 var (
 	errInvalidHandshakeMessage = errors.New("invalid handshake message")
 	errInvalidHandshakeDetails = errors.New("invalid handshake details")
+	errIssuerCertTooLarge      = errors.New("issuer cert exceeds maximum size")
 )
 
 // Payload represents the decoded fields of a handshake message.
 // Wire format is protobuf-compatible with NebulaHandshake{Details: NebulaHandshakeDetails{...}}.
 type Payload struct {
-	Cert           []byte
-	InitiatorIndex uint32
-	ResponderIndex uint32
-	Time           uint64
-	CertVersion    uint32
+	Cert              []byte
+	InitiatorIndex    uint32
+	ResponderIndex    uint32
+	Time              uint64
+	CertVersion       uint32
+	IssuerCert        []byte
+	IssuerCertVersion uint32
 }
 
 // Proto field numbers for NebulaHandshakeDetails
 const (
-	fieldCert           = 1 // bytes
-	fieldInitiatorIndex = 2 // uint32
-	fieldResponderIndex = 3 // uint32
-	fieldTime           = 5 // uint64
-	fieldCertVersion    = 8 // uint32
+	fieldCert              = 1  // bytes
+	fieldInitiatorIndex    = 2  // uint32
+	fieldResponderIndex    = 3  // uint32
+	fieldTime              = 5  // uint64
+	fieldCertVersion       = 8  // uint32
+	fieldIssuerCert        = 11 // bytes
+	fieldIssuerCertVersion = 12 // uint32
 )
 
 func payloadDetailsSize(p Payload) int {
@@ -48,6 +56,12 @@ func payloadDetailsSize(p Payload) int {
 	}
 	if p.CertVersion != 0 {
 		n += protowire.SizeTag(fieldCertVersion) + protowire.SizeVarint(uint64(p.CertVersion))
+	}
+	if len(p.IssuerCert) > 0 {
+		n += protowire.SizeTag(fieldIssuerCert) + protowire.SizeBytes(len(p.IssuerCert))
+		if p.IssuerCertVersion != 0 {
+			n += protowire.SizeTag(fieldIssuerCertVersion) + protowire.SizeVarint(uint64(p.IssuerCertVersion))
+		}
 	}
 	return n
 }
@@ -81,6 +95,14 @@ func MarshalPayload(out []byte, p Payload) []byte {
 	if p.CertVersion != 0 {
 		out = protowire.AppendTag(out, fieldCertVersion, protowire.VarintType)
 		out = protowire.AppendVarint(out, uint64(p.CertVersion))
+	}
+	if len(p.IssuerCert) > 0 {
+		out = protowire.AppendTag(out, fieldIssuerCert, protowire.BytesType)
+		out = protowire.AppendBytes(out, p.IssuerCert)
+		if p.IssuerCertVersion != 0 {
+			out = protowire.AppendTag(out, fieldIssuerCertVersion, protowire.VarintType)
+			out = protowire.AppendVarint(out, uint64(p.IssuerCertVersion))
+		}
 	}
 
 	return out
@@ -182,6 +204,29 @@ func unmarshalPayloadDetails(p *Payload, b []byte) error {
 				return errInvalidHandshakeDetails
 			}
 			p.CertVersion = uint32(v)
+			b = b[n:]
+		case fieldIssuerCert:
+			if typ != protowire.BytesType {
+				return errInvalidHandshakeDetails
+			}
+			v, n := protowire.ConsumeBytes(b)
+			if n < 0 {
+				return errInvalidHandshakeDetails
+			}
+			if len(v) > maxIssuerCertSize {
+				return errIssuerCertTooLarge
+			}
+			p.IssuerCert = append([]byte(nil), v...)
+			b = b[n:]
+		case fieldIssuerCertVersion:
+			if typ != protowire.VarintType {
+				return errInvalidHandshakeDetails
+			}
+			v, n := protowire.ConsumeVarint(b)
+			if n < 0 || v > math.MaxUint32 {
+				return errInvalidHandshakeDetails
+			}
+			p.IssuerCertVersion = uint32(v)
 			b = b[n:]
 		default:
 			n := protowire.ConsumeFieldValue(num, typ, b)

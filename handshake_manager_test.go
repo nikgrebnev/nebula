@@ -269,8 +269,8 @@ func TestBlocklistedHandshakeLogLevelAndCounter(t *testing.T) {
 
 	initiator, err := handshake.NewMachine(cert.Version2,
 		func(cert.Version) *handshake.Credential { return initiatorCredential },
-		func(c cert.Certificate) (*cert.CachedCertificate, error) {
-			return pool.VerifyCertificate(time.Now(), c)
+		func(c cert.Certificate, issuer cert.Certificate) (*cert.CachedCertificate, error) {
+			return pool.VerifyCertificateChain(time.Now(), c, issuer)
 		},
 		func() (uint32, error) { return 1, nil }, true, header.HandshakeIXPSK0)
 	require.NoError(t, err)
@@ -304,8 +304,8 @@ func TestBlocklistedHandshakeLogLevelAndCounter(t *testing.T) {
 	cleanPool := ct.NewTestCAPool(ca)
 	responder, err := handshake.NewMachine(cert.Version2,
 		func(cert.Version) *handshake.Credential { return responderCredential },
-		func(c cert.Certificate) (*cert.CachedCertificate, error) {
-			return cleanPool.VerifyCertificate(time.Now(), c)
+		func(c cert.Certificate, issuer cert.Certificate) (*cert.CachedCertificate, error) {
+			return cleanPool.VerifyCertificateChain(time.Now(), c, issuer)
 		},
 		func() (uint32, error) { return 2, nil }, false, header.HandshakeIXPSK0)
 	require.NoError(t, err)
@@ -559,8 +559,8 @@ func TestResponderPendingFollowsMachine(t *testing.T) {
 	responder := certState("responder", "10.0.0.1/24")
 	msg1From := func(cs *CertState) ([]byte, *header.H) {
 		m, err := handshake.NewMachine(cert.Version2, cs.GetCredential,
-			func(c cert.Certificate) (*cert.CachedCertificate, error) {
-				return pool.VerifyCertificate(time.Now(), c)
+			func(c cert.Certificate, issuer cert.Certificate) (*cert.CachedCertificate, error) {
+				return pool.VerifyCertificateChain(time.Now(), c, issuer)
 			},
 			func() (uint32, error) { return 777, nil }, true, header.HandshakeIXPSK0)
 		require.NoError(t, err)
@@ -625,8 +625,8 @@ func TestContinueAsResponderRemoteAllowList(t *testing.T) {
 
 	responderCS := certState("responder", "10.0.0.1/24")
 	initiatorCS := certState("initiator", "10.0.0.2/24")
-	verifier := func(c cert.Certificate) (*cert.CachedCertificate, error) {
-		return pool.VerifyCertificate(time.Now(), c)
+	verifier := func(c cert.Certificate, issuer cert.Certificate) (*cert.CachedCertificate, error) {
+		return pool.VerifyCertificateChain(time.Now(), c, issuer)
 	}
 
 	initM, err := handshake.NewMachine(cert.Version2, initiatorCS.GetCredential, verifier, func() (uint32, error) { return 11, nil }, true, header.HandshakeIXPSK0)

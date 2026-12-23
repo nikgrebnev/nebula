@@ -118,6 +118,8 @@ type LightHouse struct {
 	syncWith atomic.Pointer[[]netip.Addr]
 	// mapPushInterval is lighthouse.map_push_interval in nanoseconds (0 = disabled).
 	mapPushInterval atomic.Int64
+	// isolatedExit holds the shared reloadable isolated_exit_cidrs policy.
+	isolatedExit *isolatedExitPolicy
 
 	// uplinkCount is the number of listen.uplinks sockets, 0 when unset.
 	// Set once before workers start; atomic for concurrent reply handlers.
@@ -143,6 +145,10 @@ func newLightHouseFromConfig(ctx context.Context, l *slog.Logger, c *config.C, c
 	if err != nil {
 		return nil, err
 	}
+	isolatedExit, err := newIsolatedExitPolicyFromConfig(c)
+	if err != nil {
+		return nil, err
+	}
 
 	h := LightHouse{
 		ctx:                ctx,
@@ -158,6 +164,7 @@ func newLightHouseFromConfig(ctx context.Context, l *slog.Logger, c *config.C, c
 		updateTrigger:      make(chan struct{}, 1),
 		queryChan:          make(chan netip.Addr, c.GetUint32("handshakes.query_buffer", 1024)),
 		queryDropped:       metrics.GetOrRegisterCounter("lighthouse.query.dropped", nil),
+		isolatedExit:       isolatedExit,
 		l:                  l,
 		roster:             newLhRoster(),
 	}
@@ -1457,6 +1464,32 @@ func (lhh *LightHouseHandler) handleHostQuery(n *NebulaMeta, fromVpnAddrs []neti
 	if lhh.lh.myVpnAddrsTable.Contains(queryVpnAddr) {
 		if lhh.l.Enabled(context.Background(), slog.LevelDebug) {
 			lhh.l.Debug("Ignoring HostQuery for one of my own addresses",
+				"fromVpnAddrs", fromVpnAddrs,
+				"queryVpnAddr", queryVpnAddr,
+			)
+		}
+		return
+	}
+
+	// Isolated exit peers may only resolve lighthouses, live exit_nat nodes,
+	// and explicitly allowed targets, and only those allowed targets may resolve
+	// or punch isolated exit peers. Dropping here suppresses both HostQueryReply
+	// and HostPunchNotification.
+	now := time.Now()
+	if lhh.lh.isAnyIsolatedExitAddr(fromVpnAddrs) && !lhh.lh.isAllowedIsolatedTargetAt(queryVpnAddr, now) {
+		if lhh.l.Enabled(context.Background(), slog.LevelDebug) {
+			lhh.l.Debug("Ignoring HostQuery from isolated exit peer for non-allowed target",
+				"fromVpnAddrs", fromVpnAddrs,
+				"queryVpnAddr", queryVpnAddr,
+			)
+		}
+		return
+	}
+	if lhh.lh.isIsolatedExitAddr(queryVpnAddr) && !slices.ContainsFunc(fromVpnAddrs, func(a netip.Addr) bool {
+		return lhh.lh.isAllowedIsolatedTargetAt(a, now)
+	}) {
+		if lhh.l.Enabled(context.Background(), slog.LevelDebug) {
+			lhh.l.Debug("Ignoring HostQuery for isolated exit peer from non-allowed source",
 				"fromVpnAddrs", fromVpnAddrs,
 				"queryVpnAddr", queryVpnAddr,
 			)

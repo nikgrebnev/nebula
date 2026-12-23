@@ -78,6 +78,16 @@ func (f *Interface) consumeInsidePacket(pkt tio.Packet, fwPacket *firewall.Parse
 		return
 	}
 
+	// Host TUN processes must never initiate traffic to isolated exit peers;
+	// only userspace exit_nat replies reach them via SendMessageToVpnAddr.
+	if f.isIsolatedExitAddr(fwPacket.RemoteAddr) {
+		f.incIsolatedDropped()
+		if f.l.Enabled(context.Background(), slog.LevelDebug) {
+			f.l.Debug("dropping outbound TUN packet to isolated exit peer", "fwPacket", fwPacket)
+		}
+		return
+	}
+
 	hostinfo, ready := f.getOrHandshakeConsiderRouting(&fwPacket.Packet, func(hh *HandshakeHostInfo) {
 		// borrowed: SegmentSuperpacket builds each segment in the kernel-supplied pkt
 		// bytes underneath. cachePacket explicitly copies its argument (handshake_manager.go cachePacket),

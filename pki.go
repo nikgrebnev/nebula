@@ -30,9 +30,10 @@ import (
 )
 
 type PKI struct {
-	cs     atomic.Pointer[CertState]
-	caPool atomic.Pointer[cert.CAPool]
-	l      *slog.Logger
+	cs               atomic.Pointer[CertState]
+	caPool           atomic.Pointer[cert.CAPool]
+	dynamicBlocklist *cert.DynamicBlocklist
+	l                *slog.Logger
 }
 
 type CertState struct {
@@ -58,7 +59,10 @@ type CertState struct {
 var errCertNeedsRestart = errors.New("a restart is required to use the new cert")
 
 func NewPKIFromConfig(l *slog.Logger, c *config.C) (*PKI, error) {
-	pki := &PKI{l: l}
+	pki := &PKI{
+		l:                l,
+		dynamicBlocklist: cert.NewDynamicBlocklist(),
+	}
 	err := pki.reload(c, true, nil)
 	if err != nil {
 		return nil, err
@@ -88,6 +92,11 @@ func NewPKIFromConfig(l *slog.Logger, c *config.C) (*PKI, error) {
 
 func (p *PKI) GetCAPool() *cert.CAPool {
 	return p.caPool.Load()
+}
+
+// DynamicBlocklist returns the thread-safe runtime blocklist attached to every loaded CAPool.
+func (p *PKI) DynamicBlocklist() *cert.DynamicBlocklist {
+	return p.dynamicBlocklist
 }
 
 func (p *PKI) getCertState() *CertState {
@@ -229,8 +238,12 @@ func (p *PKI) reloadCerts(c *config.C, initial bool) *util.ContextualError {
 }
 
 func (p *PKI) reloadCAPool(c *config.C) *util.ContextualError {
+	if p.dynamicBlocklist == nil {
+		p.dynamicBlocklist = cert.NewDynamicBlocklist()
+	}
 	caPool, err := loadCAPoolFromConfig(p.l, c)
 	if caPool != nil {
+		caPool.SetDynamicBlocklist(p.dynamicBlocklist)
 		p.caPool.Store(caPool)
 		p.l.Debug("Trusted CA fingerprints", "fingerprints", caPool.GetFingerprints())
 	}
@@ -349,11 +362,12 @@ func newCertStateFromConfig(l *slog.Logger, c *config.C, cipher string) (*CertSt
 	}
 
 	var v1, v2 cert.Certificate
+	var bundledIssuers []cert.Certificate
 	var skipped []error
 	scanner := cert.NewPEMScanner(bytes.NewReader(rawCert))
 	for i := 1; scanner.Scan(); i++ {
-		// Load the certificate
-		crt, _, err := loadCertificate(scanner.Bytes())
+		// Load the certificate (leaf or bundled subordinate CA issuer)
+		crt, isSubCA, err := loadCertificateOrSubCA(scanner.Bytes())
 		if errors.Is(err, cert.ErrUnknownVersion) || errors.Is(err, cert.ErrUnknownCurve) {
 			err = fmt.Errorf("certificate %d: %w", i, err)
 			l.Warn("Skipping a certificate in pki.cert that this version of nebula does not support", "error", err)
@@ -365,6 +379,11 @@ func newCertStateFromConfig(l *slog.Logger, c *config.C, cipher string) (*CertSt
 
 		if fips140.Enforced() && !crt.Curve().FIPSApproved() {
 			return nil, fmt.Errorf("pki: use of %s is not allowed in FIPS 140-only mode", crt.Curve())
+		}
+
+		if isSubCA {
+			bundledIssuers = append(bundledIssuers, crt)
+			continue
 		}
 
 		switch crt.Version() {
@@ -387,10 +406,91 @@ func newCertStateFromConfig(l *slog.Logger, c *config.C, cipher string) (*CertSt
 	}
 
 	if v1 == nil && v2 == nil {
+		if len(bundledIssuers) > 0 {
+			return nil, fmt.Errorf("host certificate is a CA certificate")
+		}
 		if len(skipped) > 0 {
 			return nil, fmt.Errorf("no valid certificates found in pki.cert, skipped: %w", errors.Join(skipped...))
 		}
 		return nil, errors.New("no certificates found in pki.cert")
+	}
+
+	var explicitIssuers []cert.Certificate
+	if issuerPathOrPEM := c.GetString("pki.issuer_cert", ""); issuerPathOrPEM != "" {
+		var rawIssuer []byte
+		if strings.Contains(issuerPathOrPEM, "-----BEGIN") {
+			rawIssuer = []byte(issuerPathOrPEM)
+		} else {
+			rawIssuer, err = os.ReadFile(issuerPathOrPEM)
+			if err != nil {
+				return nil, fmt.Errorf("unable to read pki.issuer_cert file %s: %s", issuerPathOrPEM, err)
+			}
+		}
+
+		issuerScanner := cert.NewPEMScanner(bytes.NewReader(rawIssuer))
+		for issuerScanner.Scan() {
+			ic, err := loadIssuerCertificate(issuerScanner.Bytes())
+			if err != nil {
+				return nil, err
+			}
+			if fips140.Enforced() && !ic.Curve().FIPSApproved() {
+				return nil, fmt.Errorf("pki: use of %s is not allowed in FIPS 140-only mode", ic.Curve())
+			}
+			explicitIssuers = append(explicitIssuers, ic)
+		}
+		if err := issuerScanner.Err(); err != nil {
+			return nil, fmt.Errorf("error while unmarshaling pki.issuer_cert: %w: %w", cert.ErrInvalidPEMBlock, err)
+		}
+		if len(explicitIssuers) == 0 {
+			return nil, errors.New("no certificates found in pki.issuer_cert")
+		}
+	}
+
+	issuerByFp := make(map[string]cert.Certificate, len(bundledIssuers)+len(explicitIssuers))
+	for _, ic := range bundledIssuers {
+		fp, err := ic.Fingerprint()
+		if err != nil {
+			return nil, fmt.Errorf("error computing issuer certificate fingerprint: %w", err)
+		}
+		issuerByFp[fp] = ic
+	}
+	for _, ic := range explicitIssuers {
+		fp, err := ic.Fingerprint()
+		if err != nil {
+			return nil, fmt.Errorf("error computing issuer certificate fingerprint: %w", err)
+		}
+		issuerByFp[fp] = ic
+	}
+
+	usedIssuers := make(map[string]bool, len(issuerByFp))
+	matchIssuer := func(leaf cert.Certificate) (cert.Certificate, error) {
+		if leaf == nil || len(issuerByFp) == 0 {
+			return nil, nil
+		}
+		ic, ok := issuerByFp[leaf.Issuer()]
+		if !ok {
+			return nil, nil
+		}
+		if ic.Curve() != leaf.Curve() {
+			return nil, fmt.Errorf("issuer certificate curve does not match host certificate: %w", cert.ErrCurveMismatch)
+		}
+		if !leaf.CheckSignature(ic.PublicKey()) {
+			return nil, fmt.Errorf("host certificate signature does not match issuer certificate: %w", cert.ErrSignatureMismatch)
+		}
+		usedIssuers[leaf.Issuer()] = true
+		return ic, nil
+	}
+
+	v1Issuer, err := matchIssuer(v1)
+	if err != nil {
+		return nil, err
+	}
+	v2Issuer, err := matchIssuer(v2)
+	if err != nil {
+		return nil, err
+	}
+	if len(usedIssuers) != len(issuerByFp) {
+		return nil, errors.New("issuer certificate fingerprint does not match host certificate issuer")
 	}
 
 	useInitiatingVersion := uint32(1)
@@ -414,10 +514,14 @@ func newCertStateFromConfig(l *slog.Logger, c *config.C, cipher string) (*CertSt
 		return nil, fmt.Errorf("unknown pki.initiating_version: %v", rawInitiatingVersion)
 	}
 
-	return newCertState(initiatingVersion, v1, v2, isPkcs11, curve, rawKey, cipher)
+	return newCertStateWithIssuers(initiatingVersion, v1, v2, v1Issuer, v2Issuer, isPkcs11, curve, rawKey, cipher)
 }
 
 func newCertState(dv cert.Version, v1, v2 cert.Certificate, pkcs11backed bool, privateKeyCurve cert.Curve, privateKey []byte, cipher string) (*CertState, error) {
+	return newCertStateWithIssuers(dv, v1, v2, nil, nil, pkcs11backed, privateKeyCurve, privateKey, cipher)
+}
+
+func newCertStateWithIssuers(dv cert.Version, v1, v2, v1Issuer, v2Issuer cert.Certificate, pkcs11backed bool, privateKeyCurve cert.Curve, privateKey []byte, cipher string) (*CertState, error) {
 	cs := CertState{
 		privateKey:               privateKey,
 		pkcs11Backed:             pkcs11backed,
@@ -454,17 +558,17 @@ func newCertState(dv cert.Version, v1, v2 cert.Certificate, pkcs11backed bool, p
 		return nil, err
 	}
 
-	newCred := handshake.NewCredential
+	newCred := handshake.NewCredentialWithIssuer
 	if pkcs11backed {
 		// NOTE: We do not currently have a method to verify a public private key pair when the private key is in an hsm
-		newCred = handshake.NewHardwareCredential
+		newCred = handshake.NewHardwareCredentialWithIssuer
 	} else if err := crt.VerifyPrivateKey(privateKeyCurve, privateKey); err != nil {
 		return nil, fmt.Errorf("private key is not a pair with public key in nebula cert: %w", err)
 	}
 
 	if v1 != nil {
 		cs.v1Cert = v1
-		cs.v1Credential, err = newCred(v1, privateKey, cf)
+		cs.v1Credential, err = newCred(v1, v1Issuer, privateKey, cf)
 		if err != nil {
 			return nil, err
 		}
@@ -476,7 +580,7 @@ func newCertState(dv cert.Version, v1, v2 cert.Certificate, pkcs11backed bool, p
 
 	if v2 != nil {
 		cs.v2Cert = v2
-		cs.v2Credential, err = newCred(v2, privateKey, cf)
+		cs.v2Credential, err = newCred(v2, v2Issuer, privateKey, cf)
 		if err != nil {
 			return nil, err
 		}
@@ -531,30 +635,88 @@ func loadPrivateKey(privPathOrPEM string) (rawKey []byte, curve cert.Curve, isPk
 }
 
 func loadCertificate(b []byte) (cert.Certificate, []byte, error) {
-	c, b, err := cert.UnmarshalCertificateFromPEM(b)
+	c, rest, err := cert.UnmarshalCertificateFromPEM(b)
 	if errors.Is(err, cert.ErrUnknownVersion) {
-		return nil, b, err
+		return nil, rest, err
 	} else if err != nil {
-		return nil, b, fmt.Errorf("error while unmarshaling pki.cert: %w", err)
+		return nil, rest, fmt.Errorf("error while unmarshaling pki.cert: %w", err)
 	}
 
 	if err := cert.CheckKnownCurve(c); err != nil {
-		return nil, b, err
+		return nil, rest, err
 	}
 
 	if c.Expired(time.Now()) {
-		return nil, b, fmt.Errorf("nebula certificate for this host is expired")
+		return nil, rest, fmt.Errorf("nebula certificate for this host is expired")
 	}
 
 	if len(c.Networks()) == 0 {
-		return nil, b, fmt.Errorf("no networks encoded in certificate")
+		return nil, rest, fmt.Errorf("no networks encoded in certificate")
 	}
 
 	if c.IsCA() {
-		return nil, b, fmt.Errorf("host certificate is a CA certificate")
+		return nil, rest, fmt.Errorf("host certificate is a CA certificate")
 	}
 
-	return c, b, nil
+	return c, rest, nil
+}
+
+func loadCertificateOrSubCA(b []byte) (cert.Certificate, bool, error) {
+	c, _, err := cert.UnmarshalCertificateFromPEM(b)
+	if errors.Is(err, cert.ErrUnknownVersion) {
+		return nil, false, err
+	} else if err != nil {
+		return nil, false, fmt.Errorf("error while unmarshaling pki.cert: %w", err)
+	}
+
+	if err := cert.CheckKnownCurve(c); err != nil {
+		return nil, false, err
+	}
+
+	if c.IsCA() {
+		if c.Issuer() == "" {
+			return nil, false, fmt.Errorf("host certificate is a CA certificate")
+		}
+		if c.Expired(time.Now()) {
+			return nil, false, fmt.Errorf("issuer certificate for this host is expired")
+		}
+		return c, true, nil
+	}
+
+	if c.Expired(time.Now()) {
+		return nil, false, fmt.Errorf("nebula certificate for this host is expired")
+	}
+
+	if len(c.Networks()) == 0 {
+		return nil, false, fmt.Errorf("no networks encoded in certificate")
+	}
+
+	return c, false, nil
+}
+
+func loadIssuerCertificate(b []byte) (cert.Certificate, error) {
+	c, _, err := cert.UnmarshalCertificateFromPEM(b)
+	if err != nil {
+		return nil, fmt.Errorf("error while unmarshaling pki.issuer_cert: %w", err)
+	}
+
+	if err := cert.CheckKnownCurve(c); err != nil {
+		return nil, err
+	}
+
+	if !c.IsCA() {
+		return nil, fmt.Errorf("pki.issuer_cert %s: %w", cert.QuoteName(c.Name()), cert.ErrNotCA)
+	}
+
+	if c.Issuer() == "" {
+		return nil, fmt.Errorf("pki.issuer_cert %s must be a subordinate CA signed by a root CA", cert.QuoteName(c.Name()))
+	}
+
+	if c.Expired(time.Now()) {
+		return nil, fmt.Errorf("issuer certificate for this host is expired")
+	}
+
+	return c, nil
 }
 
 func loadCAPoolFromConfig(l *slog.Logger, c *config.C) (*cert.CAPool, error) {

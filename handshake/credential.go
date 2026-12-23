@@ -16,6 +16,8 @@ import (
 type Credential struct {
 	Cert        cert.Certificate  // the certificate
 	Bytes       []byte            // pre-marshaled certificate bytes
+	IssuerCert  cert.Certificate  // optional subordinate CA certificate for 2-level chains
+	IssuerBytes []byte            // pre-marshaled issuer certificate bytes (preserving its public key)
 	privateKey  []byte            // static private key (classical curves only)
 	publicKey   []byte            // static public key (classical curves only)
 	cipherSuite noise.CipherSuite // cipherSuite is the Noise cipher suite used for handshakes
@@ -29,13 +31,25 @@ type Credential struct {
 // hybrid curve by the DH private key, matching Cert.PublicKey(), and is prepared
 // once into the static-key-bound ML-KEM suite.
 func NewCredential(c cert.Certificate, privateKey []byte, cipher noise.CipherFunc) (*Credential, error) {
-	return newCredential(c, privateKey, cipher, false)
+	return newCredential(c, nil, privateKey, cipher, false)
+}
+
+// NewCredentialWithIssuer is like NewCredential, but attaches an optional subordinate CA
+// certificate to be sent alongside c during handshakes.
+func NewCredentialWithIssuer(c cert.Certificate, issuer cert.Certificate, privateKey []byte, cipher noise.CipherFunc) (*Credential, error) {
+	return newCredential(c, issuer, privateKey, cipher, false)
 }
 
 // NewHardwareCredential creates a Credential backed by a PKCS#11 hardware key.
 // Curves that do not support PKCS#11 keys (including all KEM curves) return an error.
 func NewHardwareCredential(c cert.Certificate, privateKey []byte, cipher noise.CipherFunc) (*Credential, error) {
-	return newCredential(c, privateKey, cipher, true)
+	return newCredential(c, nil, privateKey, cipher, true)
+}
+
+// NewHardwareCredentialWithIssuer is like NewHardwareCredential, but attaches an optional
+// subordinate CA certificate to be sent alongside c during handshakes.
+func NewHardwareCredentialWithIssuer(c cert.Certificate, issuer cert.Certificate, privateKey []byte, cipher noise.CipherFunc) (*Credential, error) {
+	return newCredential(c, issuer, privateKey, cipher, true)
 }
 
 func curveToHash(curve cert.Curve) (noise.HashFunc, error) {
@@ -80,7 +94,7 @@ func curveToDHFunc(curve cert.Curve, pkcs11 bool) (noise.DHFunc, error) {
 	}
 }
 
-func newCredential(c cert.Certificate, privateKey []byte, cipher noise.CipherFunc, pkcs11 bool) (*Credential, error) {
+func newCredential(c cert.Certificate, issuer cert.Certificate, privateKey []byte, cipher noise.CipherFunc, pkcs11 bool) (*Credential, error) {
 	curve := c.Curve()
 	hash, err := curveToHash(curve)
 	if err != nil {
@@ -92,9 +106,19 @@ func newCredential(c cert.Certificate, privateKey []byte, cipher noise.CipherFun
 		return nil, fmt.Errorf("error marshalling certificate for handshake: %w", err)
 	}
 
+	var issuerBytes []byte
+	if issuer != nil {
+		issuerBytes, err = issuer.Marshal()
+		if err != nil {
+			return nil, fmt.Errorf("error marshalling issuer certificate for handshake: %w", err)
+		}
+	}
+
 	hc := &Credential{
-		Cert:  c,
-		Bytes: hsBytes,
+		Cert:        c,
+		Bytes:       hsBytes,
+		IssuerCert:  issuer,
+		IssuerBytes: issuerBytes,
 	}
 	if curve.KEM() {
 		if pkcs11 {

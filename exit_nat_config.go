@@ -37,7 +37,7 @@ var defaultExitNatDenyCIDRs = []string{
 
 var (
 	exitNatLoopbackTable    = mustBuildPrefixTable([]string{"127.0.0.0/8", "::1/128"})
-	exitNatAlwaysDenyTable  = mustBuildPrefixTable([]string{"0.0.0.0/8", "::/128", "224.0.0.0/4", "ff00::/8"})
+	exitNatAlwaysDenyTable  = mustBuildPrefixTable([]string{"0.0.0.0/8", "::/128", "224.0.0.0/4", "ff00::/8", "255.255.255.255/32"})
 	exitNatDefaultDenyTable = mustBuildPrefixTable(defaultExitNatDenyCIDRs)
 )
 
@@ -45,18 +45,19 @@ var (
 // Instances are immutable once constructed and swapped via atomic.Pointer so
 // the packet path never takes a lock.
 type exitNatPolicy struct {
-	mtu             int
-	mark            int
-	hasAllowList    bool
-	allowHasDefault bool
-	allowTable      *bart.Lite
-	denyTable       *bart.Lite
-	maxTCPConns     int
-	maxUDPSessions  int
-	tcpDialTimeout  time.Duration
-	tcpIdleTimeout  time.Duration
-	udpIdleTimeout  time.Duration
-	icmpEnabled     bool
+	mtu               int
+	mark              int
+	hasAllowList      bool
+	allowHasDefault   bool
+	allowTable        *bart.Lite
+	denyTable         *bart.Lite
+	isolatedDenyTable *bart.Lite
+	maxTCPConns       int
+	maxUDPSessions    int
+	tcpDialTimeout    time.Duration
+	tcpIdleTimeout    time.Duration
+	udpIdleTimeout    time.Duration
+	icmpEnabled       bool
 }
 
 // statusExitNat reports live exit_nat state and counters for /status.json.
@@ -162,6 +163,18 @@ func parseExitNatCIDRs(c *config.C, p *exitNatPolicy) error {
 		p.hasAllowList = true
 		p.allowHasDefault = hasDef
 		p.allowTable = tbl
+	}
+
+	isolatedDenyCIDRs, err := c.GetStringSliceStrict("exit_nat.isolated_deny_cidrs")
+	if err != nil {
+		return err
+	}
+	if len(isolatedDenyCIDRs) > 0 {
+		tbl, err := parseExitNatPrefixTable("exit_nat.isolated_deny_cidrs", isolatedDenyCIDRs)
+		if err != nil {
+			return err
+		}
+		p.isolatedDenyTable = tbl
 	}
 
 	// Distinguish omitted deny_cidrs (apply safe RFC1918 defaults) from an

@@ -48,8 +48,8 @@ func runTestHandshake(t *testing.T) (initR, respR *handshake.Result) {
 		}
 	}
 
-	verifier := func(c cert.Certificate) (*cert.CachedCertificate, error) {
-		return caPool.VerifyCertificate(time.Now(), c)
+	verifier := func(c cert.Certificate, issuer cert.Certificate) (*cert.CachedCertificate, error) {
+		return caPool.VerifyCertificateChain(time.Now(), c, issuer)
 	}
 
 	initCreds := makeCreds("initiator", []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")})

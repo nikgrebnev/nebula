@@ -780,10 +780,11 @@ func (hm *HandshakeManager) validatePeerCert(via ViaSender, remoteCert *cert.Cac
 	return vpnAddrs, anyVpnAddrsInCommon, true
 }
 
-// certVerifier returns a CertVerifier that validates certs against the current CA pool.
+// certVerifier returns a CertVerifier that validates certs (and optional subordinate CA chains)
+// against the current CA pool.
 func (hm *HandshakeManager) certVerifier() handshake.CertVerifier {
-	return func(c cert.Certificate) (*cert.CachedCertificate, error) {
-		return hm.f.pki.GetCAPool().VerifyCertificate(time.Now(), c)
+	return func(c cert.Certificate, issuer cert.Certificate) (*cert.CachedCertificate, error) {
+		return hm.f.pki.GetCAPool().VerifyCertificateChain(time.Now(), c, issuer)
 	}
 }
 

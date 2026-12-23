@@ -75,8 +75,8 @@ func makeBenchMsg1(b *testing.B, ca cert.Certificate, cs *CertState, index uint3
 	pool := cert.NewCAPool()
 	require.NoError(b, pool.AddCA(ca))
 	m, err := handshake.NewMachine(cert.Version2, cs.GetCredential,
-		func(c cert.Certificate) (*cert.CachedCertificate, error) {
-			return pool.VerifyCertificate(time.Now(), c)
+		func(c cert.Certificate, issuer cert.Certificate) (*cert.CachedCertificate, error) {
+			return pool.VerifyCertificateChain(time.Now(), c, issuer)
 		},
 		func() (uint32, error) { return index, nil }, true, header.HandshakeIX1MLKEM)
 	require.NoError(b, err)
