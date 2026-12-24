@@ -18,7 +18,6 @@ import (
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/config"
 	"github.com/slackhq/nebula/overlay"
-	"github.com/slackhq/nebula/udp"
 )
 
 const (
@@ -114,17 +113,20 @@ func renderAndroidConfigYAML(qr string, dataDir string) (string, error) {
 }
 
 var (
-	activeMu   sync.Mutex
-	activeNode *Node
+	activeMu        sync.Mutex
+	activeStarting  bool
+	activeNode      *Node
+	activeMultiNode *MultiNode
 )
 
 // Node owns a running Nebula mobile instance and its platform callbacks.
 type Node struct {
-	mu      sync.Mutex
-	ctrl    *nebula.Control
-	cb      PlatformCallback
-	stopped bool
-	waitCh  chan struct{}
+	mu           sync.Mutex
+	ctrl         *nebula.Control
+	cb           PlatformCallback
+	protectToken uint64
+	stopped      bool
+	waitCh       chan struct{}
 }
 
 // StartNode decodes the dabula1: QR payload, attaches the Android TUN file
@@ -142,20 +144,16 @@ func StartNode(qr string, tunFd int, dataDir string, cb PlatformCallback) (*Node
 	}
 
 	activeMu.Lock()
-	if activeNode != nil {
+	if activeStarting || activeNode != nil || activeMultiNode != nil {
 		activeMu.Unlock()
 		_ = syscall.Close(tunFd)
 		return nil, errors.New("nebula mobile node is already running")
 	}
+	activeStarting = true
+	activeMu.Unlock()
 
 	logger := newCallbackLogger(cb)
-	if cb != nil {
-		udp.RegisterProtectFn(func(fd int) bool {
-			return cb.ProtectSocket(fd)
-		})
-	} else {
-		udp.RegisterProtectFn(nil)
-	}
+	protectToken := acquireProtect(cb)
 
 	fd := tunFd
 	var fdTaken atomic.Bool
@@ -163,8 +161,9 @@ func StartNode(qr string, tunFd int, dataDir string, cb PlatformCallback) (*Node
 		if !fdTaken.Load() && fd >= 0 {
 			_ = syscall.Close(fd)
 		}
-		udp.RegisterProtectFn(nil)
-		activeNode = nil
+		releaseProtect(protectToken)
+		activeMu.Lock()
+		activeStarting = false
 		activeMu.Unlock()
 	}
 
@@ -199,10 +198,13 @@ func StartNode(qr string, tunFd int, dataDir string, cb PlatformCallback) (*Node
 	}
 
 	n := &Node{
-		ctrl:   ctrl,
-		cb:     cb,
-		waitCh: make(chan struct{}),
+		ctrl:         ctrl,
+		cb:           cb,
+		protectToken: protectToken,
+		waitCh:       make(chan struct{}),
 	}
+	activeMu.Lock()
+	activeStarting = false
 	activeNode = n
 	activeMu.Unlock()
 
@@ -231,6 +233,7 @@ func (n *Node) Stop() error {
 	n.stopped = true
 	ctrl := n.ctrl
 	cb := n.cb
+	protectToken := n.protectToken
 	waitCh := n.waitCh
 	n.mu.Unlock()
 
@@ -243,10 +246,10 @@ func (n *Node) Stop() error {
 
 	activeMu.Lock()
 	if activeNode == n {
-		udp.RegisterProtectFn(nil)
 		activeNode = nil
 	}
 	activeMu.Unlock()
+	releaseProtect(protectToken)
 
 	if cb != nil {
 		cb.OnStateChanged("stopped")

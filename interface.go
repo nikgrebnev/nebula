@@ -170,7 +170,36 @@ type Interface struct {
 	// metricIsolatedDropped counts packets dropped by isolated_exit_cidrs data-plane isolation.
 	metricIsolatedDropped metrics.Counter
 
+	trafficSample atomic.Pointer[TrafficSampleFunc]
+
 	l *slog.Logger
+}
+
+// TrafficSampleFunc is invoked once per accepted plaintext IP packet entering or
+// leaving a peer tunnel. Implementations must not retain packet past return.
+type TrafficSampleFunc func(outbound bool, peerIP netip.Addr, packet []byte)
+
+func (f *Interface) setTrafficSampleCallback(fn TrafficSampleFunc) {
+	if f == nil {
+		return
+	}
+	if fn == nil {
+		f.trafficSample.Store(nil)
+		return
+	}
+	f.trafficSample.Store(&fn)
+}
+
+func (f *Interface) sampleTraffic(outbound bool, hostinfo *HostInfo, packet []byte) {
+	ptr := f.trafficSample.Load()
+	if ptr == nil {
+		return
+	}
+	fn := *ptr
+	if fn == nil || hostinfo == nil || len(hostinfo.vpnAddrs) == 0 {
+		return
+	}
+	fn(outbound, hostinfo.vpnAddrs[0], packet)
 }
 
 type EncWriter interface {

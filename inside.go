@@ -162,6 +162,7 @@ func (f *Interface) sendInsideEncrypt(hostinfo *HostInfo, ci *ConnectionState, s
 		return nil
 	}
 
+	f.sampleTraffic(true, hostinfo, seg)
 	return out
 }
 
@@ -475,6 +476,10 @@ func (f *Interface) sendMessageNow(t header.MessageType, st header.MessageSubTyp
 			)
 		}
 		return
+	}
+
+	if hostinfo.ConnectionState != nil && hostinfo.ConnectionState.eKey != nil {
+		f.sampleTraffic(true, hostinfo, p)
 	}
 
 	f.sendNoMetrics(header.Message, st, hostinfo.ConnectionState, hostinfo, netip.AddrPort{}, p, nb, out, 0)

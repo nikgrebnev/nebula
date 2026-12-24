@@ -645,6 +645,15 @@ func (c *Control) SetConnectionUIDResolver(fn ConnectionUIDResolver) {
 	c.f.exitClient.SetConnectionUIDResolver(fn)
 }
 
+// SetTrafficSampleCallback configures an optional per-packet traffic sampling
+// callback on the underlying interface. Passing nil disables sampling.
+func (c *Control) SetTrafficSampleCallback(fn TrafficSampleFunc) {
+	if c == nil || c.f == nil {
+		return
+	}
+	c.f.setTrafficSampleCallback(fn)
+}
+
 // SetAppExitRules replaces the per-app UID exit override table on exitClient.
 func (c *Control) SetAppExitRules(rules []AppExitRule) error {
 	if c == nil || c.f == nil || c.f.exitClient == nil {

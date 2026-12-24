@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io/fs"
 	"log/slog"
 	"net/netip"
 	"strings"
@@ -287,28 +288,34 @@ func TestNode_NilAndStoppedSafety(t *testing.T) {
 
 func TestGomobileExportedAPICompatibility(t *testing.T) {
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, "mobile.go", nil, 0)
+	pkgs, err := parser.ParseDir(fset, ".", func(info fs.FileInfo) bool {
+		return !strings.HasSuffix(info.Name(), "_test.go")
+	}, 0)
 	require.NoError(t, err)
+	pkg, ok := pkgs["mobile"]
+	require.True(t, ok, "mobile package not found")
 
 	exportedStructs := map[string]bool{}
 	exportedIfaces := map[string]bool{}
-	for _, decl := range file.Decls {
-		gd, ok := decl.(*ast.GenDecl)
-		if !ok || gd.Tok != token.TYPE {
-			continue
-		}
-		for _, spec := range gd.Specs {
-			ts := spec.(*ast.TypeSpec)
-			if !ts.Name.IsExported() {
+	for _, file := range pkg.Files {
+		for _, decl := range file.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.TYPE {
 				continue
 			}
-			switch ts.Type.(type) {
-			case *ast.StructType:
-				exportedStructs[ts.Name.Name] = true
-			case *ast.InterfaceType:
-				exportedIfaces[ts.Name.Name] = true
-			default:
-				t.Fatalf("unsupported exported type definition %s", ts.Name.Name)
+			for _, spec := range gd.Specs {
+				ts := spec.(*ast.TypeSpec)
+				if !ts.Name.IsExported() {
+					continue
+				}
+				switch ts.Type.(type) {
+				case *ast.StructType:
+					exportedStructs[ts.Name.Name] = true
+				case *ast.InterfaceType:
+					exportedIfaces[ts.Name.Name] = true
+				default:
+					t.Fatalf("unsupported exported type definition %s", ts.Name.Name)
+				}
 			}
 		}
 	}
@@ -365,33 +372,35 @@ func TestGomobileExportedAPICompatibility(t *testing.T) {
 		return ok && id.IsExported()
 	}
 
-	for _, decl := range file.Decls {
-		switch d := decl.(type) {
-		case *ast.FuncDecl:
-			if d.Name.IsExported() && isExportedReceiver(d.Recv) {
-				checkFuncType(d.Name.Name, d.Type)
-			}
-		case *ast.GenDecl:
-			if d.Tok != token.TYPE {
-				continue
-			}
-			for _, spec := range d.Specs {
-				ts := spec.(*ast.TypeSpec)
-				if !ts.Name.IsExported() {
+	for _, file := range pkg.Files {
+		for _, decl := range file.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Name.IsExported() && isExportedReceiver(d.Recv) {
+					checkFuncType(d.Name.Name, d.Type)
+				}
+			case *ast.GenDecl:
+				if d.Tok != token.TYPE {
 					continue
 				}
-				switch typ := ts.Type.(type) {
-				case *ast.StructType:
-					for _, f := range typ.Fields.List {
-						for _, nm := range f.Names {
-							assert.False(t, nm.IsExported(), "struct %s field %s must not be exported or must be gomobile-safe", ts.Name.Name, nm.Name)
-						}
+				for _, spec := range d.Specs {
+					ts := spec.(*ast.TypeSpec)
+					if !ts.Name.IsExported() {
+						continue
 					}
-				case *ast.InterfaceType:
-					for _, m := range typ.Methods.List {
-						ft, ok := m.Type.(*ast.FuncType)
-						require.True(t, ok)
-						checkFuncType(ts.Name.Name+"."+m.Names[0].Name, ft)
+					switch typ := ts.Type.(type) {
+					case *ast.StructType:
+						for _, f := range typ.Fields.List {
+							for _, nm := range f.Names {
+								assert.False(t, nm.IsExported(), "struct %s field %s must not be exported or must be gomobile-safe", ts.Name.Name, nm.Name)
+							}
+						}
+					case *ast.InterfaceType:
+						for _, m := range typ.Methods.List {
+							ft, ok := m.Type.(*ast.FuncType)
+							require.True(t, ok)
+							checkFuncType(ts.Name.Name+"."+m.Names[0].Name, ft)
+						}
 					}
 				}
 			}
