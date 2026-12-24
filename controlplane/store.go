@@ -15,6 +15,13 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
+var (
+	// ErrRevConflict is returned by Store.SaveIfRev when the stored revision does not match expectedRev.
+	ErrRevConflict = errors.New("topology revision conflict")
+	// ErrValidation indicates topology schema or compiled config validation failed.
+	ErrValidation = errors.New("topology validation failed")
+)
+
 const (
 	topologyFileName = "topology.yaml"
 	historyDirName   = "history"
@@ -97,18 +104,51 @@ func (s *Store) Load() (*Topology, error) {
 	return s.loadFileLocked(s.topologyPath)
 }
 
+// LoadWithRaw reads, parses, and validates topology.yaml along with its exact raw bytes
+// under a single read lock so callers receive a consistent snapshot.
+func (s *Store) LoadWithRaw() (*Topology, []byte, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	data, err := os.ReadFile(s.topologyPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read %s: %w", s.topologyPath, err)
+	}
+	topo, err := ParseTopology(data)
+	if err != nil {
+		return nil, nil, fmt.Errorf("parse %s: %w", s.topologyPath, err)
+	}
+	if err := topo.Validate(); err != nil {
+		return nil, nil, fmt.Errorf("validate %s: %w", s.topologyPath, err)
+	}
+	return topo, data, nil
+}
+
 // Save validates topo, assigns a strictly monotonic revision, optionally validates
 // every active node via the configured ConfigValidator, writes an atomic snapshot
 // into history/rev-NNNN.yaml, and atomically replaces topology.yaml.
 func (s *Store) Save(topo *Topology) (uint64, error) {
+	return s.SaveIfRev(topo, nil)
+}
+
+// SaveIfRev atomically verifies expectedRev (when non-nil) against the current max
+// revision under the store write lock before validating and persisting topo.
+func (s *Store) SaveIfRev(topo *Topology, expectedRev *uint64) (uint64, error) {
 	if topo == nil {
-		return 0, errors.New("topology is nil")
+		return 0, fmt.Errorf("%w: topology is nil", ErrValidation)
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return s.saveLocked(topo)
+	oldRev, err := s.currentMaxRevLocked()
+	if err != nil {
+		return 0, err
+	}
+	if expectedRev != nil && *expectedRev != oldRev {
+		return oldRev, fmt.Errorf("%w: expected rev %d, current is %d", ErrRevConflict, *expectedRev, oldRev)
+	}
+
+	return s.saveLockedWithOldRev(topo, oldRev)
 }
 
 // ListRevisions returns metadata for all historical revisions sorted ascending by Rev.
@@ -148,7 +188,10 @@ func (s *Store) saveLocked(topo *Topology) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
+	return s.saveLockedWithOldRev(topo, oldRev)
+}
 
+func (s *Store) saveLockedWithOldRev(topo *Topology, oldRev uint64) (uint64, error) {
 	var nextRev uint64
 	if topo.Rev > oldRev {
 		nextRev = topo.Rev
@@ -164,14 +207,14 @@ func (s *Store) saveLocked(topo *Topology) (uint64, error) {
 	candidate.Rev = nextRev
 
 	if err := candidate.Validate(); err != nil {
-		return 0, fmt.Errorf("validate topology: %w", err)
+		return 0, fmt.Errorf("%w: %v", ErrValidation, err)
 	}
 
 	if s.validator != nil {
 		co := s.compileOpts
 		co.Validator = s.validator
 		if _, err := CompileAll(&candidate, co); err != nil {
-			return 0, fmt.Errorf("validate compiled node configs: %w", err)
+			return 0, fmt.Errorf("%w: compiled node configs: %v", ErrValidation, err)
 		}
 	}
 
