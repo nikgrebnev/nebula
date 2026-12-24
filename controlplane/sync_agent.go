@@ -41,6 +41,7 @@ var (
 	ErrNoPendingBundle        = errors.New("no pending config bundle awaiting approval")
 	ErrConfigValidationFailed = errors.New("config validation failed")
 	ErrRestartNotConfigured   = errors.New("structural config change requires RestartApply or OnRestartRequired callback")
+	ErrRestartInitiated       = errors.New("process restart initiated")
 )
 
 // HotApplyFunc applies hot-reloadable configuration fields without restarting the tunnel.
@@ -777,6 +778,14 @@ func (a *SyncAgent) applyBundleLocked(ctx context.Context, bundle *SignedConfigB
 		applyErr = a.cfg.OnRestartRequired(ctx, a.cfg.ConfigPath, fmt.Sprintf("structural config update to rev %d", bundle.Rev))
 	}
 	if applyErr != nil {
+		if errors.Is(applyErr, ErrRestartInitiated) {
+			return &SyncPollResult{
+				Action:    SyncActionRestarted,
+				Rev:       previousRev,
+				TargetRev: bundle.Rev,
+				Bundle:    cloneSignedBundle(bundle),
+			}, nil
+		}
 		reason := fmt.Sprintf("restart apply failed: %v", applyErr)
 		if rbErr := a.executeRollbackLocked(ctx, pending, reason, false); rbErr != nil {
 			return nil, a.recordError(rbErr)

@@ -452,7 +452,7 @@ func (m *BootstrapManager) handlePublicEnroll(w http.ResponseWriter, r *http.Req
 		switch {
 		case errors.Is(err, ErrSignerNotConfigured):
 			writeBootstrapError(w, http.StatusServiceUnavailable, "enrollment signer unavailable")
-		case errors.Is(err, ErrInvalidEnrollRequest):
+		case errors.Is(err, ErrInvalidEnrollRequest), errors.Is(err, ErrRenewalInvalidReq):
 			writeBootstrapError(w, http.StatusBadRequest, "invalid enrollment request")
 		case errors.Is(err, ErrTokenNotFound), errors.Is(err, ErrTokenExpired), errors.Is(err, ErrTokenAlreadyUsed):
 			writeBootstrapError(w, http.StatusUnauthorized, "invalid or expired enrollment token")

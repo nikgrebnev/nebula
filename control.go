@@ -79,6 +79,13 @@ type Control struct {
 	mapPushStart           func(context.Context)
 	phoneRegistryStart     func(context.Context)
 	exitClientStart        func(context.Context)
+	meshDNSStart           func()
+	meshDNSClose           func()
+	controlPlaneStart      func()
+	controlPlaneClose      func()
+	syncAgentStart         func()
+	syncAgentClose         func()
+	runtimeWG              sync.WaitGroup
 	panelListenAddr        func() string
 	statusListenAddr       func() string
 	statusListen           string
@@ -202,6 +209,27 @@ func (c *Control) Start() error {
 	if c.exitClientStart != nil {
 		c.exitClientStart(c.ctx)
 	}
+	if c.meshDNSStart != nil {
+		c.runtimeWG.Add(1)
+		go func() {
+			defer c.runtimeWG.Done()
+			c.meshDNSStart()
+		}()
+	}
+	if c.controlPlaneStart != nil {
+		c.runtimeWG.Add(1)
+		go func() {
+			defer c.runtimeWG.Done()
+			c.controlPlaneStart()
+		}()
+	}
+	if c.syncAgentStart != nil {
+		c.runtimeWG.Add(1)
+		go func() {
+			defer c.runtimeWG.Done()
+			c.syncAgentStart()
+		}()
+	}
 
 	c.f.triggerShutdown = func() { go c.Stop() }
 
@@ -235,6 +263,7 @@ func (c *Control) Stop() {
 		c.closeVpnPanel()
 		c.restoreHostDNS()
 		c.cancel()
+		c.closeControlPlaneRuntime()
 		c.state = StateStopped
 		if err := c.f.Close(); err != nil {
 			c.l.Error("Close interface failed", "error", err)
@@ -257,6 +286,7 @@ func (c *Control) Stop() {
 
 	// Closing tunnels can be slow with a large hostmap, don't hold the lock for it
 	c.cancel()
+	c.closeControlPlaneRuntime()
 	c.CloseAllTunnels(false)
 
 	c.stateLock.Lock()
@@ -279,6 +309,20 @@ func (c *Control) closeVpnPanel() {
 	if c.vpnPanelClose != nil {
 		c.vpnPanelClose()
 	}
+}
+
+// closeControlPlaneRuntime stops sync_agent, control_plane, and mesh_dns cleanly.
+func (c *Control) closeControlPlaneRuntime() {
+	if c.syncAgentClose != nil {
+		c.syncAgentClose()
+	}
+	if c.controlPlaneClose != nil {
+		c.controlPlaneClose()
+	}
+	if c.meshDNSClose != nil {
+		c.meshDNSClose()
+	}
+	c.runtimeWG.Wait()
 }
 
 // Wait blocks until nebula has fully stopped, either via Stop or an internal fatal error,

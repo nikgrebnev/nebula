@@ -357,6 +357,21 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 	if err != nil {
 		return nil, util.ContextualizeIfNeeded("Failed to configure phone_vpn", err)
 	}
+
+	meshDNSCfg, err := parseMeshDNSConfig(c)
+	if err != nil {
+		return nil, util.ContextualizeIfNeeded("Failed to configure mesh_dns", err)
+	}
+
+	controlPlaneCfg, err := parseControlPlaneRuntimeConfig(c)
+	if err != nil {
+		return nil, util.ContextualizeIfNeeded("Failed to configure control_plane", err)
+	}
+
+	syncAgentCfg, err := parseSyncAgentRuntimeConfig(c)
+	if err != nil {
+		return nil, util.ContextualizeIfNeeded("Failed to configure sync_agent", err)
+	}
 	var phoneIssuer *PhoneIssuer
 	if phoneVpnCfg.Enabled {
 		phoneIssuer, err = newPhoneIssuerFromConfig(phoneVpnCfg)
@@ -626,6 +641,10 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 				l.Error("Failed to close vpn_panel", "error", err)
 			}
 		}
+	}
+
+	if err := wireControlPlaneRuntime(ctx, l, c, ifce, meshDNSCfg, controlPlaneCfg, syncAgentCfg, buildVersion, ctrl); err != nil {
+		return nil, util.ContextualizeIfNeeded("Failed to initialize control_plane runtime", err)
 	}
 
 	return ctrl, nil

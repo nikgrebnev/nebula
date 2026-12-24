@@ -2,6 +2,7 @@ package controlplane
 
 import (
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -713,6 +714,32 @@ func (s *Server) handleSyncAck(w http.ResponseWriter, r *http.Request) {
 		"ok":           true,
 		"current_rev":  topo.Rev,
 		"force_rotate": forceRotate,
+	})
+}
+
+func (s *Server) handleSyncRenewKey(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if s.renewalSvc == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "certificate renewal unavailable")
+		return
+	}
+	dhPub, sig, err := s.renewalSvc.SignedDHPublicKey(s.signingKey)
+	if err != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "certificate renewal key unavailable")
+		return
+	}
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"dh_public_key": base64.StdEncoding.EncodeToString(dhPub),
+		"signature":     base64.StdEncoding.EncodeToString(sig),
 	})
 }
 

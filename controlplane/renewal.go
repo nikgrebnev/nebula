@@ -3,8 +3,12 @@ package controlplane
 import (
 	"bytes"
 	"context"
+	"crypto/ecdh"
 	"crypto/ed25519"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
@@ -15,13 +19,16 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	renewSignDomain = "dabula-renew-v1\n"
+	renewSignDomain    = "dabula-renew-v1\n"
+	renewDHKeyDomain   = "dabula-renew-dh-v1\n"
+	renewDHKDFLabel    = "dabula-renew-x25519-v1"
 
 	DefaultRenewMaxClockSkew  = 5 * time.Minute
 	DefaultRenewNonceTTL      = 11 * time.Minute
@@ -183,11 +190,106 @@ func ParseEd25519PrivateKeyPEM(rawPEM string) (ed25519.PrivateKey, error) {
 	return priv, nil
 }
 
+// DeriveRenewalDHKey deterministically derives a constant-time X25519 key from
+// signingKey.Seed() when non-empty, or generates a fresh ephemeral X25519 key.
+func DeriveRenewalDHKey(signingKey ed25519.PrivateKey) (*ecdh.PrivateKey, error) {
+	if len(signingKey) == ed25519.PrivateKeySize {
+		h := sha256.New()
+		_, _ = h.Write(signingKey.Seed())
+		_, _ = h.Write([]byte(renewDHKDFLabel))
+		sum := h.Sum(nil)
+		return ecdh.X25519().NewPrivateKey(sum)
+	}
+	return ecdh.X25519().GenerateKey(rand.Reader)
+}
+
+// SignDHPublicKey signs a 32-byte X25519 public key using the Control Plane's Ed25519 signing key.
+func SignDHPublicKey(signingKey ed25519.PrivateKey, dhPub []byte) ([]byte, error) {
+	if len(signingKey) != ed25519.PrivateKeySize {
+		return nil, ErrInvalidPrivateKey
+	}
+	if _, err := ecdh.X25519().NewPublicKey(dhPub); err != nil {
+		return nil, fmt.Errorf("invalid X25519 public key: %w", err)
+	}
+	msg := make([]byte, 0, len(renewDHKeyDomain)+len(dhPub))
+	msg = append(msg, renewDHKeyDomain...)
+	msg = append(msg, dhPub...)
+	return ed25519.Sign(signingKey, msg), nil
+}
+
+// VerifySignedDHPublicKey verifies the Ed25519 signature over a Control Plane X25519 public key.
+func VerifySignedDHPublicKey(pub ed25519.PublicKey, dhPub, sig []byte) error {
+	if len(pub) != ed25519.PublicKeySize {
+		return ErrInvalidPublicKey
+	}
+	if _, err := ecdh.X25519().NewPublicKey(dhPub); err != nil {
+		return fmt.Errorf("%w: invalid X25519 public key: %v", ErrRenewalProofFailed, err)
+	}
+	if len(sig) != ed25519.SignatureSize {
+		return fmt.Errorf("%w: invalid DH key signature length", ErrRenewalProofFailed)
+	}
+	msg := make([]byte, 0, len(renewDHKeyDomain)+len(dhPub))
+	msg = append(msg, renewDHKeyDomain...)
+	msg = append(msg, dhPub...)
+	if !ed25519.Verify(pub, msg, sig) {
+		return fmt.Errorf("%w: DH public key signature verification failed", ErrRenewalProofFailed)
+	}
+	return nil
+}
+
+// ComputeX25519RenewalProof derives a constant-time X25519 shared secret with cpDHPub32
+// and computes HMAC-SHA256(shared, canonicalPayload).
+func ComputeX25519RenewalProof(nodePrivRaw32, cpDHPub32, canonicalPayload []byte) ([]byte, error) {
+	nodePriv, err := ecdh.X25519().NewPrivateKey(nodePrivRaw32)
+	if err != nil {
+		return nil, fmt.Errorf("invalid node X25519 private key: %w", err)
+	}
+	cpPub, err := ecdh.X25519().NewPublicKey(cpDHPub32)
+	if err != nil {
+		return nil, fmt.Errorf("invalid control plane X25519 public key: %w", err)
+	}
+	shared, err := nodePriv.ECDH(cpPub)
+	if err != nil {
+		return nil, fmt.Errorf("X25519 key agreement failed: %w", err)
+	}
+	mac := hmac.New(sha256.New, shared)
+	_, _ = mac.Write(canonicalPayload)
+	return mac.Sum(nil), nil
+}
+
+// VerifyX25519RenewalProof verifies an HMAC-SHA256 proof derived from X25519 ECDH
+// in constant time.
+func VerifyX25519RenewalProof(cpDHPriv *ecdh.PrivateKey, nodePubRaw32, canonicalPayload, sig []byte) error {
+	if cpDHPriv == nil {
+		return fmt.Errorf("%w: control plane DH key unavailable", ErrRenewalProofFailed)
+	}
+	if len(sig) != sha256.Size {
+		return fmt.Errorf("%w: invalid X25519 renewal proof size", ErrRenewalProofFailed)
+	}
+	nodePub, err := ecdh.X25519().NewPublicKey(nodePubRaw32)
+	if err != nil {
+		return fmt.Errorf("%w: invalid node X25519 public key: %v", ErrRenewalProofFailed, err)
+	}
+	shared, err := cpDHPriv.ECDH(nodePub)
+	if err != nil {
+		return fmt.Errorf("%w: X25519 key agreement failed: %v", ErrRenewalProofFailed, err)
+	}
+	mac := hmac.New(sha256.New, shared)
+	_, _ = mac.Write(canonicalPayload)
+	expected := mac.Sum(nil)
+	if subtle.ConstantTimeCompare(expected, sig) != 1 {
+		return fmt.Errorf("%w: X25519 proof verification failed", ErrRenewalProofFailed)
+	}
+	return nil
+}
+
 // RenewalServiceConfig configures Control Plane in-mesh certificate renewal verification and signing.
 type RenewalServiceConfig struct {
 	Store            *Store
 	Renewer          CertRenewer
 	ProofVerifier    ProofVerifier
+	SigningKey       ed25519.PrivateKey
+	DHPrivateKey     *ecdh.PrivateKey
 	MaxClockSkew     time.Duration // default 5m
 	NonceTTL         time.Duration // minimum 2*MaxClockSkew + 1m (default 11m)
 	PruneInterval    time.Duration // default 30s
@@ -202,6 +304,7 @@ type RenewalService struct {
 	store         *Store
 	renewer       CertRenewer
 	proofVerifier ProofVerifier
+	dhPriv        *ecdh.PrivateKey
 	maxClockSkew  time.Duration
 	nonceTTL      time.Duration
 	pruneInterval time.Duration
@@ -245,10 +348,19 @@ func NewRenewalService(cfg RenewalServiceConfig) *RenewalService {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	dhPriv := cfg.DHPrivateKey
+	if dhPriv == nil {
+		var err error
+		dhPriv, err = DeriveRenewalDHKey(cfg.SigningKey)
+		if err != nil {
+			dhPriv, _ = ecdh.X25519().GenerateKey(rand.Reader)
+		}
+	}
 	return &RenewalService{
 		store:         cfg.Store,
 		renewer:       cfg.Renewer,
 		proofVerifier: cfg.ProofVerifier,
+		dhPriv:        dhPriv,
 		maxClockSkew:  maxSkew,
 		nonceTTL:      nonceTTL,
 		pruneInterval: pruneInterval,
@@ -257,6 +369,35 @@ func NewRenewalService(cfg RenewalServiceConfig) *RenewalService {
 		nowFn:         nowFn,
 		seenByNode:    make(map[string]map[string]time.Time),
 	}
+}
+
+// DHPrivateKey returns the server's X25519 private key used for constant-time renewal proofs.
+func (s *RenewalService) DHPrivateKey() *ecdh.PrivateKey {
+	if s == nil {
+		return nil
+	}
+	return s.dhPriv
+}
+
+// DHPublicKey returns a copy of the server's 32-byte X25519 public key.
+func (s *RenewalService) DHPublicKey() []byte {
+	if s == nil || s.dhPriv == nil {
+		return nil
+	}
+	return slices.Clone(s.dhPriv.PublicKey().Bytes())
+}
+
+// SignedDHPublicKey returns the server's 32-byte X25519 public key signed by signingKey.
+func (s *RenewalService) SignedDHPublicKey(signingKey ed25519.PrivateKey) (dhPub, sig []byte, err error) {
+	dhPub = s.DHPublicKey()
+	if len(dhPub) == 0 {
+		return nil, nil, ErrRenewalNotConfigured
+	}
+	sig, err = SignDHPublicKey(signingKey, dhPub)
+	if err != nil {
+		return nil, nil, err
+	}
+	return dhPub, sig, nil
 }
 
 // Renew loads the topology from Store, validates the node and request, enforces
@@ -499,6 +640,7 @@ type RenewalAgentConfig struct {
 	BackoffMax         time.Duration // default 30m
 	HTTPClient         *http.Client
 	CertNotAfter       func() time.Time
+	CurrentCertPEM     func() string
 	GenerateKeyPair    KeyPairGeneratorFunc
 	SignWithCurrentKey SignCurrentKeyFunc
 	ApplyRenewedCert   CertApplyFunc
@@ -710,8 +852,14 @@ func (a *RenewalAgent) checkOnce(ctx context.Context, explicitForce bool) (*Rene
 		return nil, a.recordError(ctx, errors.New("renewal signer returned empty signature"))
 	}
 
+	var currentCertPEM string
+	if a.cfg.CurrentCertPEM != nil {
+		currentCertPEM = strings.TrimSpace(a.cfg.CurrentCertPEM())
+	}
+
 	reqBody := RenewRequest{
 		NodeID:          a.cfg.NodeID,
+		CurrentCertPEM:  currentCertPEM,
 		NewPublicKeyPEM: pubKeyPEM,
 		Curve:           strings.TrimSpace(a.cfg.Curve),
 		Timestamp:       ts,

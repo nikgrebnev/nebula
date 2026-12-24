@@ -330,6 +330,7 @@ type EnrollResponse struct {
 // RenewRequest proves possession of the current key and requests signing of a fresh locally generated public key.
 type RenewRequest struct {
 	NodeID          string    `json:"node_id"`
+	CurrentCertPEM  string    `json:"current_cert_pem,omitempty"`
 	NewPublicKeyPEM string    `json:"new_public_key_pem"`
 	Curve           string    `json:"curve,omitempty"`
 	Timestamp       time.Time `json:"timestamp"`

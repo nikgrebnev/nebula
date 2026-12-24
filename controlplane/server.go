@@ -2,6 +2,7 @@ package controlplane
 
 import (
 	"context"
+	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/subtle"
@@ -44,6 +45,8 @@ type ServerConfig struct {
 	CertRenewer CertRenewer
 	// RenewalProofVerifier verifies proof-of-possession on POST /api/cp/renew requests.
 	RenewalProofVerifier ProofVerifier
+	// RenewalProofVerifierWithDH constructs a ProofVerifier bound to the server's X25519 DH key.
+	RenewalProofVerifierWithDH func(cpDHPriv *ecdh.PrivateKey) ProofVerifier
 	// RenewalService optionally overrides the RenewalService created from CertRenewer + RenewalProofVerifier.
 	RenewalService *RenewalService
 	// RenewalHandler optionally overrides the POST /api/cp/renew HTTP handler on the mesh sync contour.
@@ -100,7 +103,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if strings.TrimSpace(cfg.BootstrapListen) != "" && cfg.BootstrapHandler == nil {
 		return nil, errors.New("BootstrapHandler is required when BootstrapListen is set")
 	}
-	if err := validateAdminListen(cfg.Listen, cfg.AllowNonLoopbackAdmin, cfg.Store); err != nil {
+	if err := ValidateAdminListen(cfg.Listen, cfg.AllowNonLoopbackAdmin, cfg.Store); err != nil {
 		return nil, err
 	}
 
@@ -135,11 +138,21 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	co.Validator = validator
 
 	renewalSvc := cfg.RenewalService
-	if renewalSvc == nil && (cfg.CertRenewer != nil || cfg.RenewalProofVerifier != nil) {
+	if renewalSvc == nil && (cfg.CertRenewer != nil || cfg.RenewalProofVerifier != nil || cfg.RenewalProofVerifierWithDH != nil) {
+		dhPriv, dhErr := DeriveRenewalDHKey(privKey)
+		if dhErr != nil {
+			return nil, fmt.Errorf("derive renewal DH key: %w", dhErr)
+		}
+		proofVerifier := cfg.RenewalProofVerifier
+		if proofVerifier == nil && cfg.RenewalProofVerifierWithDH != nil {
+			proofVerifier = cfg.RenewalProofVerifierWithDH(dhPriv)
+		}
 		renewalSvc = NewRenewalService(RenewalServiceConfig{
 			Store:         cfg.Store,
 			Renewer:       cfg.CertRenewer,
-			ProofVerifier: cfg.RenewalProofVerifier,
+			ProofVerifier: proofVerifier,
+			SigningKey:    privKey,
+			DHPrivateKey:  dhPriv,
 			Now:           nowFn,
 		})
 	}
@@ -160,7 +173,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	return s, nil
 }
 
-func validateAdminListen(listen string, allowNonLoopback bool, store *Store) error {
+// ValidateAdminListen verifies that listen is either loopback, a mesh IP inside the
+// stored topology CIDR, or explicitly permitted via allowNonLoopback.
+func ValidateAdminListen(listen string, allowNonLoopback bool, store *Store) error {
 	listen = strings.TrimSpace(listen)
 	if listen == "" {
 		return nil
@@ -172,11 +187,13 @@ func validateAdminListen(listen string, allowNonLoopback bool, store *Store) err
 	if isLoopbackHost(host) || allowNonLoopback {
 		return nil
 	}
-	if addr, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil && addr.IsValid() && !addr.IsUnspecified() {
-		if topo, loadErr := store.Load(); loadErr == nil {
-			if netPrefix, pErr := netip.ParsePrefix(strings.TrimSpace(topo.Network.CIDR)); pErr == nil {
-				if netPrefix.Contains(addr.Unmap()) {
-					return nil
+	if store != nil {
+		if addr, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil && addr.IsValid() && !addr.IsUnspecified() {
+			if topo, loadErr := store.Load(); loadErr == nil {
+				if netPrefix, pErr := netip.ParsePrefix(strings.TrimSpace(topo.Network.CIDR)); pErr == nil {
+					if netPrefix.Contains(addr.Unmap()) {
+						return nil
+					}
 				}
 			}
 		}
@@ -235,6 +252,7 @@ func (s *Server) buildAdminHandler() http.Handler {
 	topMux.HandleFunc("GET /{$}", s.handleUI)
 	topMux.HandleFunc("/api/cp/sync/bundle", s.handleSyncBundle)
 	topMux.HandleFunc("/api/cp/sync/ack", s.handleSyncAck)
+	topMux.HandleFunc("/api/cp/renew/key", s.handleSyncRenewKey)
 	topMux.HandleFunc("/api/cp/renew", s.handleSyncRenew)
 	topMux.Handle("/api/cp/", s.adminAuthMiddleware(adminMux))
 	return topMux
