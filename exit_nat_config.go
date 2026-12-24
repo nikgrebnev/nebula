@@ -60,19 +60,36 @@ type exitNatPolicy struct {
 	icmpEnabled       bool
 }
 
+// statusExitNatClient reports per-client live exit_nat stats for /status.json.
+type statusExitNatClient struct {
+	IP        string `json:"ip"`
+	Name      string `json:"name"`
+	Kind      string `json:"kind"`
+	RxBytes   int64  `json:"rxBytes"`
+	TxBytes   int64  `json:"txBytes"`
+	RxPackets int64  `json:"rxPackets"`
+	TxPackets int64  `json:"txPackets"`
+	TCPActive int64  `json:"tcpActive"`
+	UDPActive int64  `json:"udpActive"`
+	LastSeen  int64  `json:"lastSeen"`
+}
+
 // statusExitNat reports live exit_nat state and counters for /status.json.
 type statusExitNat struct {
-	Enabled       bool  `json:"enabled"`
-	MTU           int   `json:"mtu"`
-	TCPActive     int64 `json:"tcpActive"`
-	UDPActive     int64 `json:"udpActive"`
-	RxPackets     int64 `json:"rxPackets"`
-	TxPackets     int64 `json:"txPackets"`
-	DroppedDenied int64 `json:"droppedDenied"`
-	DroppedMTU    int64 `json:"droppedMtu"`
-	TCPRejected   int64 `json:"tcpRejected"`
-	TCPDialErrors int64 `json:"tcpDialErrors"`
-	UDPRejected   int64 `json:"udpRejected"`
+	Enabled       bool                  `json:"enabled"`
+	MTU           int                   `json:"mtu"`
+	TCPActive     int64                 `json:"tcpActive"`
+	UDPActive     int64                 `json:"udpActive"`
+	RxPackets     int64                 `json:"rxPackets"`
+	TxPackets     int64                 `json:"txPackets"`
+	RxBytes       int64                 `json:"rxBytes"`
+	TxBytes       int64                 `json:"txBytes"`
+	DroppedDenied int64                 `json:"droppedDenied"`
+	DroppedMTU    int64                 `json:"droppedMtu"`
+	TCPRejected   int64                 `json:"tcpRejected"`
+	TCPDialErrors int64                 `json:"tcpDialErrors"`
+	UDPRejected   int64                 `json:"udpRejected"`
+	Clients       []statusExitNatClient `json:"clients,omitempty"`
 }
 
 func mustBuildPrefixTable(cidrs []string) *bart.Lite {

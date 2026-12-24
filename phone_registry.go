@@ -1266,8 +1266,19 @@ func (r *PhoneRegistry) RenamePhone(fp, newName string) (PhoneRecord, error) {
 // non-expired) phone record assigned to ip, or "" when ip does not belong to an
 // active phone. Performs an O(1) RLock lookup via ipIndex.
 func (r *PhoneRegistry) DisplayNameForIP(ip netip.Addr) string {
-	if r == nil || !ip.IsValid() {
+	name, _, ok := r.DisplayInfoForIP(ip)
+	if !ok {
 		return ""
+	}
+	return name
+}
+
+// DisplayInfoForIP returns the current display name and name version timestamp
+// for an active (non-revoked, non-expired) phone record assigned to ip, or
+// ok=false when ip does not belong to an active phone.
+func (r *PhoneRegistry) DisplayInfoForIP(ip netip.Addr) (name string, nameUpdatedAt int64, ok bool) {
+	if r == nil || !ip.IsValid() {
+		return "", 0, false
 	}
 	nowUnix := r.now().Unix()
 	ip = ip.Unmap()
@@ -1276,7 +1287,7 @@ func (r *PhoneRegistry) DisplayNameForIP(ip netip.Addr) string {
 	defer r.mu.RUnlock()
 	fps := r.ipIndex[ip]
 	if len(fps) == 0 {
-		return ""
+		return "", 0, false
 	}
 	var best *PhoneRecord
 	for _, fp := range fps {
@@ -1295,9 +1306,9 @@ func (r *PhoneRegistry) DisplayNameForIP(ip netip.Addr) string {
 		}
 	}
 	if best == nil {
-		return ""
+		return "", 0, false
 	}
-	return best.Name
+	return best.Name, best.NameUpdatedAt, true
 }
 
 // RevokePhone revokes a single phone certificate fingerprint locally, tears down

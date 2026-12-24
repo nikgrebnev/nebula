@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/slackhq/nebula/commands"
 	"github.com/slackhq/nebula/config"
 	"github.com/slackhq/nebula/cpupick"
@@ -486,7 +487,13 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		emitStats = ifce.statsEmitter()
 	}
 
-	stats, err := newStatsServerFromConfig(ctx, l, c, buildVersion, configTest, emitStats)
+	var promCollectors func(namespace, subsystem string) []prometheus.Collector
+	if ifce != nil && ifce.exitNat != nil {
+		promCollectors = func(namespace, subsystem string) []prometheus.Collector {
+			return []prometheus.Collector{newExitNatPromCollector(ifce.exitNat, namespace, subsystem)}
+		}
+	}
+	stats, err := newStatsServerFromConfig(ctx, l, c, buildVersion, configTest, emitStats, promCollectors)
 	if err != nil {
 		return nil, util.ContextualizeIfNeeded("Failed to start stats emitter", err)
 	}

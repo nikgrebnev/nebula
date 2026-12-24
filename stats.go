@@ -43,7 +43,8 @@ type statsServer struct {
 	// and a reload's new runtime never overlaps the old one, go-metrics keeps its GC capture state in unguarded globals
 	loopDone chan struct{}
 	// See newStatsServerFromConfig, never changes after it
-	emitStats func()
+	emitStats      func()
+	promCollectors func(namespace, subsystem string) []prometheus.Collector
 }
 
 // statsRuntime is the live state owned by a single Start invocation. Start
@@ -91,13 +92,33 @@ type promConfig struct {
 //
 // emitStats, if set, updates metrics on every capture, ahead of the exporters so each export sees what it just set. It
 // is fixed here, before the reload callback exists, so every runtime has it.
-func newStatsServerFromConfig(ctx context.Context, l *slog.Logger, c *config.C, buildVersion string, configTest bool, emitStats func()) (*statsServer, error) {
+func newStatsServerFromConfig(ctx context.Context, l *slog.Logger, c *config.C, buildVersion string, configTest bool, emitStats func(), promCollectors ...func(namespace, subsystem string) []prometheus.Collector) (*statsServer, error) {
+	var collectorsFn func(namespace, subsystem string) []prometheus.Collector
+	if len(promCollectors) > 0 {
+		fns := make([]func(namespace, subsystem string) []prometheus.Collector, 0, len(promCollectors))
+		for _, fn := range promCollectors {
+			if fn != nil {
+				fns = append(fns, fn)
+			}
+		}
+		if len(fns) > 0 {
+			collectorsFn = func(namespace, subsystem string) []prometheus.Collector {
+				var out []prometheus.Collector
+				for _, fn := range fns {
+					out = append(out, fn(namespace, subsystem)...)
+				}
+				return out
+			}
+		}
+	}
+
 	s := &statsServer{
-		l:            l,
-		ctx:          ctx,
-		buildVersion: buildVersion,
-		configTest:   configTest,
-		emitStats:    emitStats,
+		l:              l,
+		ctx:            ctx,
+		buildVersion:   buildVersion,
+		configTest:     configTest,
+		emitStats:      emitStats,
+		promCollectors: collectorsFn,
 	}
 
 	c.RegisterReloadCallback(func(c *config.C, r *config.Reload) {
@@ -321,6 +342,14 @@ func (s *statsServer) buildRuntime(ctx context.Context, cfg statsConfig) ([]func
 		})
 		pr.MustRegister(g)
 		g.Set(1)
+
+		if s.promCollectors != nil {
+			for _, col := range s.promCollectors(cfg.prom.namespace, cfg.prom.subsystem) {
+				if col != nil {
+					pr.MustRegister(col)
+				}
+			}
+		}
 
 		// promhttp.HandlerOpts.ErrorLog needs a stdlib-shaped Println logger,
 		// so bridge our slog.Logger back to a *log.Logger that emits at Error.

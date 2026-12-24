@@ -2,6 +2,7 @@ package nebula
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -39,12 +41,13 @@ import (
 )
 
 const (
-	exitNatNICID         tcpip.NICID = 1
-	exitNatChannelSize               = 1024
-	exitNatMaxInFlight               = 2048
-	exitNatMaxICMPActive             = 64
-	exitNatTCPBufSize                = 32 * 1024
-	exitNatUDPBufSize                = 65535
+	exitNatNICID          tcpip.NICID = 1
+	exitNatChannelSize                = 1024
+	exitNatMaxInFlight                = 2048
+	exitNatMaxICMPActive              = 64
+	exitNatTCPBufSize                 = 32 * 1024
+	exitNatUDPBufSize                 = 65535
+	maxExitNatClientStats             = 256
 )
 
 var (
@@ -52,12 +55,26 @@ var (
 	exitNatUDPBufPool = sync.Pool{New: func() any { b := make([]byte, exitNatUDPBufSize); return &b }}
 )
 
+type exitNatClientStats struct {
+	ip        netip.Addr
+	isolated  atomic.Bool
+	rxPackets atomic.Int64
+	txPackets atomic.Int64
+	rxBytes   atomic.Int64
+	txBytes   atomic.Int64
+	tcpActive atomic.Int64
+	udpActive atomic.Int64
+	lastSeen  atomic.Int64
+}
+
 type exitNatOptions struct {
 	Policy        *exitNatPolicy
 	VpnNetworks   *bart.Lite
 	MTUProvider   overlay.MTUProvider
 	FallbackMTU   int
 	SendReply     func(dstVpnIP netip.Addr, raw []byte)
+	IsolatedExit  *isolatedExitPolicy
+	ResolveClient func(ip netip.Addr) (name string, isPhone bool, nameVersion int64)
 	Logger        *slog.Logger
 	allowLoopback bool // test-only: permits 127.0.0.0/8 & ::1/128 in unit tests
 }
@@ -75,6 +92,9 @@ type exitNat struct {
 	mtuProvider          overlay.MTUProvider
 	fallbackMTU          atomic.Int64
 	sendReply            func(dstVpnIP netip.Addr, raw []byte)
+	isolatedExit         *isolatedExitPolicy
+	resolveClient        func(ip netip.Addr) (name string, isPhone bool, nameVersion int64)
+	nowFn                func() time.Time
 	allowLoopbackForTest bool
 
 	stack  *stack.Stack
@@ -90,14 +110,21 @@ type exitNat struct {
 
 	rxPackets     atomic.Int64
 	txPackets     atomic.Int64
+	rxBytes       atomic.Int64
+	txBytes       atomic.Int64
 	droppedDenied atomic.Int64
 	droppedMTU    atomic.Int64
 	tcpRejected   atomic.Int64
 	tcpDialErrors atomic.Int64
 	udpRejected   atomic.Int64
 
+	clientsMu sync.RWMutex
+	clients   map[netip.Addr]*exitNatClientStats
+
 	metricRxPackets     metrics.Counter
 	metricTxPackets     metrics.Counter
+	metricRxBytes       metrics.Counter
+	metricTxBytes       metrics.Counter
 	metricDroppedDenied metrics.Counter
 	metricDroppedMTU    metrics.Counter
 	metricTCPActive     metrics.Gauge
@@ -129,11 +156,16 @@ func newExitNat(parentCtx context.Context, opts exitNatOptions) (*exitNat, error
 		vpnNetworks:          opts.VpnNetworks,
 		mtuProvider:          opts.MTUProvider,
 		sendReply:            opts.SendReply,
+		isolatedExit:         opts.IsolatedExit,
+		resolveClient:        opts.ResolveClient,
 		allowLoopbackForTest: opts.allowLoopback,
 		icmpErrLimiter:       icmpLimiter,
+		clients:              make(map[netip.Addr]*exitNatClientStats),
 
 		metricRxPackets:     metrics.GetOrRegisterCounter("exit_nat.rx.packets", nil),
 		metricTxPackets:     metrics.GetOrRegisterCounter("exit_nat.tx.packets", nil),
+		metricRxBytes:       metrics.GetOrRegisterCounter("exit_nat.rx.bytes", nil),
+		metricTxBytes:       metrics.GetOrRegisterCounter("exit_nat.tx.bytes", nil),
 		metricDroppedDenied: metrics.GetOrRegisterCounter("exit_nat.dropped.denied", nil),
 		metricDroppedMTU:    metrics.GetOrRegisterCounter("exit_nat.dropped.mtu", nil),
 		metricTCPActive:     metrics.GetOrRegisterGauge("exit_nat.tcp.active", nil),
@@ -289,10 +321,18 @@ func (e *exitNat) handleInbound(raw []byte, srcVpnIP, dstIP netip.Addr, isolated
 
 	e.rxPackets.Add(1)
 	e.metricRxPackets.Inc(1)
+	nBytes := int64(len(raw))
+	e.rxBytes.Add(nBytes)
+	e.metricRxBytes.Inc(nBytes)
+	src := srcVpnIP.Unmap()
+	if cs := e.getOrCreateClientStats(src, isolated || e.isIsolatedClient(src)); cs != nil {
+		cs.rxPackets.Add(1)
+		cs.rxBytes.Add(nBytes)
+	}
 
 	ver := raw[0] >> 4
 	if ver == 4 && isICMPv4EchoRequest(raw) {
-		e.dispatchICMPv4Echo(pol, raw, srcVpnIP.Unmap(), dst)
+		e.dispatchICMPv4Echo(pol, raw, src, dst)
 		return true
 	}
 
@@ -437,8 +477,16 @@ func extractDstAddr(raw []byte) (netip.Addr, bool, bool) {
 }
 
 func (e *exitNat) sendReplyPacket(dstVpnIP netip.Addr, raw []byte) {
+	dst := dstVpnIP.Unmap()
+	nBytes := int64(len(raw))
 	e.txPackets.Add(1)
 	e.metricTxPackets.Inc(1)
+	e.txBytes.Add(nBytes)
+	e.metricTxBytes.Inc(nBytes)
+	if cs := e.getOrCreateClientStats(dst, e.isIsolatedClient(dst)); cs != nil {
+		cs.txPackets.Add(1)
+		cs.txBytes.Add(nBytes)
+	}
 	e.sendReply(dstVpnIP, raw)
 }
 
@@ -469,6 +517,11 @@ func (e *exitNat) handleTCPForward(r *gvtcp.ForwarderRequest) {
 func (e *exitNat) proxyTCP(r *gvtcp.ForwarderRequest) {
 	pol := e.policy.Load()
 	id := r.ID()
+	if clientIP, ok := netip.AddrFromSlice(id.RemoteAddress.AsSlice()); ok {
+		if cs := e.enterClientSession(clientIP, false); cs != nil {
+			defer cs.tcpActive.Add(-1)
+		}
+	}
 	dstIP, ok := netip.AddrFromSlice(id.LocalAddress.AsSlice())
 	if !ok {
 		r.Complete(true)
@@ -604,6 +657,11 @@ func (e *exitNat) handleUDPForward(r *gvudp.ForwarderRequest) bool {
 
 func (e *exitNat) proxyUDP(id stack.TransportEndpointID, client net.Conn) {
 	defer client.Close()
+	if clientIP, ok := netip.AddrFromSlice(id.RemoteAddress.AsSlice()); ok {
+		if cs := e.enterClientSession(clientIP, true); cs != nil {
+			defer cs.udpActive.Add(-1)
+		}
+	}
 	pol := e.policy.Load()
 	dstIP, ok := netip.AddrFromSlice(id.LocalAddress.AsSlice())
 	if !ok {
@@ -828,9 +886,180 @@ func (e *exitNat) EmitStats() {
 	e.metricUDPActive.Update(e.udpActive.Load())
 }
 
+func (e *exitNat) nowUnix() int64 {
+	if e.nowFn != nil {
+		return e.nowFn().Unix()
+	}
+	return time.Now().Unix()
+}
+
+func (e *exitNat) isIsolatedClient(ip netip.Addr) bool {
+	if e == nil || e.isolatedExit == nil || !ip.IsValid() {
+		return false
+	}
+	return e.isolatedExit.contains(ip)
+}
+
+func (e *exitNat) getOrCreateClientStats(ip netip.Addr, isolated bool) *exitNatClientStats {
+	return e.touchClientStats(ip, isolated, false, false)
+}
+
+func (e *exitNat) enterClientSession(ip netip.Addr, isUDP bool) *exitNatClientStats {
+	if e == nil || !ip.IsValid() {
+		return nil
+	}
+	ip = ip.Unmap()
+	return e.touchClientStats(ip, e.isIsolatedClient(ip), true, isUDP)
+}
+
+func (e *exitNat) touchClientStats(ip netip.Addr, isolated, enterSession, isUDP bool) *exitNatClientStats {
+	if e == nil || !ip.IsValid() {
+		return nil
+	}
+	ip = ip.Unmap()
+	now := e.nowUnix()
+
+	markActive := func(cs *exitNatClientStats) {
+		if isolated && !cs.isolated.Load() {
+			cs.isolated.Store(true)
+		}
+		if cs.lastSeen.Load() != now {
+			cs.lastSeen.Store(now)
+		}
+		if enterSession {
+			if isUDP {
+				cs.udpActive.Add(1)
+			} else {
+				cs.tcpActive.Add(1)
+			}
+		}
+	}
+
+	e.clientsMu.RLock()
+	cs := e.clients[ip]
+	if cs != nil {
+		markActive(cs)
+		e.clientsMu.RUnlock()
+		return cs
+	}
+	e.clientsMu.RUnlock()
+
+	e.clientsMu.Lock()
+	defer e.clientsMu.Unlock()
+	if cs = e.clients[ip]; cs != nil {
+		markActive(cs)
+		return cs
+	}
+
+	if len(e.clients) >= maxExitNatClientStats {
+		var victimIP netip.Addr
+		var victimSeen int64
+		found := false
+		for k, v := range e.clients {
+			if v.tcpActive.Load() != 0 || v.udpActive.Load() != 0 {
+				continue
+			}
+			ls := v.lastSeen.Load()
+			if !found || ls < victimSeen || (ls == victimSeen && k.Less(victimIP)) {
+				victimIP = k
+				victimSeen = ls
+				found = true
+			}
+		}
+		if !found {
+			return nil
+		}
+		delete(e.clients, victimIP)
+	}
+
+	cs = &exitNatClientStats{ip: ip}
+	markActive(cs)
+	e.clients[ip] = cs
+	return cs
+}
+
+func (e *exitNat) snapshotClients() []*exitNatClientStats {
+	e.clientsMu.RLock()
+	out := make([]*exitNatClientStats, 0, len(e.clients))
+	for _, cs := range e.clients {
+		out = append(out, cs)
+	}
+	e.clientsMu.RUnlock()
+	return out
+}
+
+func (e *exitNat) resolveClientInfo(ip netip.Addr, isolated bool) (name string, isPhone bool, nameVersion int64) {
+	if e.resolveClient != nil {
+		name, isPhone, nameVersion = e.resolveClient(ip)
+	}
+	if name == "" {
+		name = ip.String()
+	}
+	if nameVersion < 1 {
+		nameVersion = 1
+	}
+	isPhone = isPhone || isolated
+	return name, isPhone, nameVersion
+}
+
 // Status returns a point-in-time snapshot for /status.json.
 func (e *exitNat) Status() *statusExitNat {
 	pol := e.policy.Load()
+	snap := e.snapshotClients()
+
+	type clientEntry struct {
+		addr netip.Addr
+		stat statusExitNatClient
+	}
+	entries := make([]clientEntry, 0, len(snap))
+	for _, cs := range snap {
+		rxP := cs.rxPackets.Load()
+		txP := cs.txPackets.Load()
+		tcpA := cs.tcpActive.Load()
+		udpA := cs.udpActive.Load()
+		if rxP == 0 && txP == 0 && tcpA == 0 && udpA == 0 {
+			continue
+		}
+		rxB := cs.rxBytes.Load()
+		txB := cs.txBytes.Load()
+		isolated := cs.isolated.Load()
+		name, isPhone, _ := e.resolveClientInfo(cs.ip, isolated || e.isIsolatedClient(cs.ip))
+		kind := "node"
+		if isPhone {
+			kind = "phone"
+		}
+		entries = append(entries, clientEntry{
+			addr: cs.ip,
+			stat: statusExitNatClient{
+				IP:        cs.ip.String(),
+				Name:      name,
+				Kind:      kind,
+				RxBytes:   rxB,
+				TxBytes:   txB,
+				RxPackets: rxP,
+				TxPackets: txP,
+				TCPActive: tcpA,
+				UDPActive: udpA,
+				LastSeen:  cs.lastSeen.Load(),
+			},
+		})
+	}
+	slices.SortFunc(entries, func(a, b clientEntry) int {
+		aTotal := a.stat.TxBytes + a.stat.RxBytes
+		bTotal := b.stat.TxBytes + b.stat.RxBytes
+		if c := cmp.Compare(bTotal, aTotal); c != 0 {
+			return c
+		}
+		return a.addr.Compare(b.addr)
+	})
+	var clients []statusExitNatClient
+	if len(entries) > 0 {
+		clients = make([]statusExitNatClient, len(entries))
+		for i, ent := range entries {
+			clients[i] = ent.stat
+		}
+	}
+
 	return &statusExitNat{
 		Enabled:       true,
 		MTU:           e.effectiveMTU(pol, netip.Addr{}, false),
@@ -838,11 +1067,14 @@ func (e *exitNat) Status() *statusExitNat {
 		UDPActive:     e.udpActive.Load(),
 		RxPackets:     e.rxPackets.Load(),
 		TxPackets:     e.txPackets.Load(),
+		RxBytes:       e.rxBytes.Load(),
+		TxBytes:       e.txBytes.Load(),
 		DroppedDenied: e.droppedDenied.Load(),
 		DroppedMTU:    e.droppedMTU.Load(),
 		TCPRejected:   e.tcpRejected.Load(),
 		TCPDialErrors: e.tcpDialErrors.Load(),
 		UDPRejected:   e.udpRejected.Load(),
+		Clients:       clients,
 	}
 }
 
@@ -910,11 +1142,31 @@ func newExitNatForInterface(ctx context.Context, l *slog.Logger, c *config.C, if
 	}
 	mtuProvider, _ := ifce.inside.(overlay.MTUProvider)
 	en, err := newExitNat(ctx, exitNatOptions{
-		Policy:      pol,
-		VpnNetworks: ifce.myVpnNetworksTable,
-		MTUProvider: mtuProvider,
-		FallbackMTU: c.GetInt("tun.mtu", overlay.DefaultMTU),
-		Logger:      l,
+		Policy:       pol,
+		VpnNetworks:  ifce.myVpnNetworksTable,
+		MTUProvider:  mtuProvider,
+		FallbackMTU:  c.GetInt("tun.mtu", overlay.DefaultMTU),
+		IsolatedExit: ifce.isolatedExit,
+		ResolveClient: func(ip netip.Addr) (string, bool, int64) {
+			ip = ip.Unmap()
+			if ifce.phoneRegistry != nil {
+				if name, nameUpdatedAt, ok := ifce.phoneRegistry.DisplayInfoForIP(ip); ok {
+					return name, true, max(int64(3), nameUpdatedAt)
+				}
+			}
+			isPhone := ifce.isIsolatedExitAddr(ip)
+			if ifce.hostMap != nil {
+				if h := ifce.hostMap.QueryVpnAddr(ip); h != nil {
+					if hc := h.GetCert(); hc != nil && hc.Certificate != nil {
+						if name := trimOriginName(hc.Certificate.Name()); name != "" {
+							return name, isPhone, 2
+						}
+					}
+				}
+			}
+			return ip.String(), isPhone, 1
+		},
+		Logger: l,
 		SendReply: func(dstVpnIP netip.Addr, raw []byte) {
 			b := bufPool.Get().(*exitNatReplyBuf)
 			ifce.SendMessageToVpnAddr(header.Message, 0, dstVpnIP, raw, b.nb, b.out)
