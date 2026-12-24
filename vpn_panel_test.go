@@ -1279,3 +1279,23 @@ func TestVpnPanel_PollGatewayDrainsStaleNetChangeSignal(t *testing.T) {
 	p.drainNetChangeCh()
 	assert.Empty(t, p.netChangeCh, "stale netChangeCh signal must be drained after pollPhysicalGateway reapply")
 }
+
+func TestVpnPanel_PhoneQRZoomUIContract(t *testing.T) {
+	html := renderVpnPanelHTML("test-token")
+
+	for _, want := range []string{
+		`id="phoneQrImg"`,
+		`id="enlargePhoneQrBtn"`,
+		`id="phoneQrZoomDialog"`,
+		`id="phoneQrZoomCard"`,
+		`id="phoneQrZoomImg"`,
+		`id="phoneQrZoomCloseBtn"`,
+		`#phoneQrImg{background:#fff;padding:16px;border-radius:10px;display:block;max-width:420px;width:100%;height:auto;cursor:zoom-in}`,
+		`width:min(85vmin,640px)`,
+	} {
+		assert.Contains(t, html, want)
+	}
+
+	assert.NotContains(t, html, `image-rendering:pixelated`)
+	assert.NotContains(t, html, `max-width:280px`)
+}

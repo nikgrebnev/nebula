@@ -31,7 +31,7 @@ const (
 	phoneProfileMaxPeerCAs           = 4
 	phoneProfileMaxKeyBytes          = 4096
 	phoneProfileDefaultMTU           = 1280
-	phoneProfileDefaultQRSize        = 320
+	phoneProfileDefaultQRSize        = -6
 	phoneProfileMaxQRSize            = 4096
 )
 
@@ -526,26 +526,49 @@ func DecodePhoneProfileQR(qr string) (*PhoneProfile, error) {
 	return p, nil
 }
 
-// EncodePhoneProfileQRPNG renders qrText to a PNG QR code image using Medium error
-// correction, falling back to Low error correction if the payload exceeds Medium capacity.
+// EncodePhoneProfileQRPNG renders qrText to a PNG QR code image using Low error
+// correction and exact integer pixel-per-module scaling (no fractional module jitter).
+//
+// When size == 0, it defaults to phoneProfileDefaultQRSize (-6, i.e. 6 px/module).
+// When size < 0, -size is passed directly as the integer pixels-per-module scale.
+// When size > 0, it chooses the integer pixels-per-module scale max(1, size/gridSize).
 func EncodePhoneProfileQRPNG(qrText string, size int) ([]byte, error) {
 	if qrText == "" {
 		return nil, errors.New("qr text must not be empty")
 	}
-	if size <= 0 {
-		size = phoneProfileDefaultQRSize
-	}
 	if size > phoneProfileMaxQRSize {
 		return nil, fmt.Errorf("qr image size %d exceeds maximum %d", size, phoneProfileMaxQRSize)
 	}
-	q, err := qrcode.New(qrText, qrcode.Medium)
+
+	q, err := qrcode.New(qrText, qrcode.Low)
 	if err != nil {
-		q, err = qrcode.New(qrText, qrcode.Low)
-		if err != nil {
-			return nil, fmt.Errorf("failed to encode QR code: %w", err)
+		return nil, fmt.Errorf("failed to encode QR code: %w", err)
+	}
+	q.DisableBorder = false
+
+	gridSize := len(q.Bitmap())
+	if gridSize <= 0 {
+		return nil, errors.New("generated QR bitmap is empty")
+	}
+
+	if size == 0 {
+		size = phoneProfileDefaultQRSize
+	}
+
+	var scale int
+	if size < 0 {
+		scale = -size
+	} else {
+		scale = size / gridSize
+		if scale < 1 {
+			scale = 1
 		}
 	}
-	return q.PNG(size)
+
+	if gridSize*scale > phoneProfileMaxQRSize {
+		return nil, fmt.Errorf("qr image size %d exceeds maximum %d", gridSize*scale, phoneProfileMaxQRSize)
+	}
+	return q.PNG(-scale)
 }
 
 // RenderPhoneProfileConfigYAML renders a complete, valid dabula/v1.12 YAML configuration

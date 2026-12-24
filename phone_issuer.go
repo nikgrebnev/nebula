@@ -18,7 +18,7 @@ import (
 
 const (
 	phoneIssuerMaxLighthouses  = 10
-	phoneIssuerQRPNGSizePixels = 320
+	phoneIssuerQRPNGSizePixels = -6
 )
 
 // IssuedPhone holds the persisted PhoneRecord and bootstrap QR artifacts for a newly issued phone.

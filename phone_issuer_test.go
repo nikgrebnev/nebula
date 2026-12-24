@@ -1,8 +1,10 @@
 package nebula
 
 import (
+	"bytes"
 	"encoding/base64"
 	"fmt"
+	"image/png"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -399,6 +401,11 @@ func TestPhoneIssuer_IssuePhoneEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, len(pngRaw) > 8)
 	assert.Equal(t, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, pngRaw[:8])
+	pngCfg, err := png.DecodeConfig(bytes.NewReader(pngRaw))
+	require.NoError(t, err)
+	assert.Equal(t, pngCfg.Width, pngCfg.Height)
+	assert.GreaterOrEqual(t, pngCfg.Width, 500)
+	assert.Zero(t, pngCfg.Width%6, "issued QR PNG dimensions should be an exact 6x module multiple")
 
 	// Decode QR and inspect profile
 	decoded1, err := DecodePhoneProfileQR(issued1.QRText)

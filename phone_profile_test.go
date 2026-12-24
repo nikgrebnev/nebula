@@ -6,11 +6,13 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
+	"image/png"
 	"net/netip"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/skip2/go-qrcode"
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/config"
 	"github.com/slackhq/nebula/overlay"
@@ -471,4 +473,86 @@ func TestPhoneProfile_TwoCARoundTripSizeAndValidation(t *testing.T) {
 	_, err = EncodePhoneProfileQR(&badProf)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "too many peer CA")
+}
+
+func TestPhoneProfile_QRPNG_LowECAndExactIntegerScale(t *testing.T) {
+	prof := buildTestPhoneProfile(t, cert.Curve_CURVE25519, 10, 6)
+	qrText, err := EncodePhoneProfileQR(prof)
+	require.NoError(t, err)
+
+	qMed, err := qrcode.New(qrText, qrcode.Medium)
+	require.NoError(t, err)
+	qMed.DisableBorder = false
+	medGrid := len(qMed.Bitmap())
+
+	qLow, err := qrcode.New(qrText, qrcode.Low)
+	require.NoError(t, err)
+	qLow.DisableBorder = false
+	lowBM := qLow.Bitmap()
+	lowGrid := len(lowBM)
+
+	assert.Less(t, qLow.VersionNumber, qMed.VersionNumber, "Low EC should reduce QR version")
+	assert.Less(t, lowGrid, medGrid, "Low EC should reduce module grid size")
+
+	// Default size=0 uses -6 (6 exact pixels per module).
+	pngBytes, err := EncodePhoneProfileQRPNG(qrText, 0)
+	require.NoError(t, err)
+	img, err := png.Decode(bytes.NewReader(pngBytes))
+	require.NoError(t, err)
+
+	b := img.Bounds()
+	assert.Equal(t, b.Dx(), b.Dy(), "QR PNG must be square")
+	assert.GreaterOrEqual(t, b.Dx(), 500, "6px/module PNG for 10-LH 6-exit profile should be >= 500px")
+	assert.Equal(t, lowGrid*6, b.Dx(), "PNG width must equal exact 6x integer multiple of module grid")
+	t.Logf("QR metrics: Medium=v%d (%dx%d modules), Low=v%d (%dx%d modules), default PNG=%dx%d px",
+		qMed.VersionNumber, medGrid, medGrid, qLow.VersionNumber, lowGrid, lowGrid, b.Dx(), b.Dy())
+
+	// Verify every pixel inside every 6x6 module block is uniform and matches bitmap polarity.
+	for my := 0; my < lowGrid; my++ {
+		for mx := 0; mx < lowGrid; mx++ {
+			wantDark := lowBM[my][mx]
+			for dy := 0; dy < 6; dy++ {
+				for dx := 0; dx < 6; dx++ {
+					r, g, bl, _ := img.At(b.Min.X+mx*6+dx, b.Min.Y+my*6+dy).RGBA()
+					isDark := r < 0x8000 && g < 0x8000 && bl < 0x8000
+					if isDark != wantDark {
+						t.Fatalf("module (%d,%d) pixel (%d,%d) dark=%v want=%v", mx, my, dx, dy, isDark, wantDark)
+					}
+				}
+			}
+		}
+	}
+
+	// Explicit negative size selects exact integer px/module.
+	pngNeg, err := EncodePhoneProfileQRPNG(qrText, -5)
+	require.NoError(t, err)
+	cfgNeg, err := png.DecodeConfig(bytes.NewReader(pngNeg))
+	require.NoError(t, err)
+	assert.Equal(t, lowGrid*5, cfgNeg.Width)
+	assert.Equal(t, lowGrid*5, cfgNeg.Height)
+
+	// Explicit positive size rounds down to an exact integer scale >= 1.
+	pngPos, err := EncodePhoneProfileQRPNG(qrText, 640)
+	require.NoError(t, err)
+	cfgPos, err := png.DecodeConfig(bytes.NewReader(pngPos))
+	require.NoError(t, err)
+	wantScale := 640 / lowGrid
+	assert.Equal(t, lowGrid*wantScale, cfgPos.Width)
+	assert.Equal(t, lowGrid*wantScale, cfgPos.Height)
+
+	// Small positive size clamps to min scale 1 px/module.
+	pngMin, err := EncodePhoneProfileQRPNG(qrText, 100)
+	require.NoError(t, err)
+	cfgMin, err := png.DecodeConfig(bytes.NewReader(pngMin))
+	require.NoError(t, err)
+	assert.Equal(t, lowGrid, cfgMin.Width)
+	assert.Equal(t, lowGrid, cfgMin.Height)
+
+	// Validation errors.
+	_, err = EncodePhoneProfileQRPNG("", 0)
+	require.Error(t, err)
+	_, err = EncodePhoneProfileQRPNG(qrText, phoneProfileMaxQRSize+1)
+	require.Error(t, err)
+	_, err = EncodePhoneProfileQRPNG(qrText, -100)
+	require.Error(t, err)
 }

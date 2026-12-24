@@ -82,6 +82,12 @@ dialog{background:var(--panel);color:var(--txt);border:1px solid var(--line);bor
 dialog::backdrop{background:rgba(0,0,0,.65)}
 dialog h3{margin:0 0 6px;font-size:15px}
 dialog .field-err{color:#ff7b72;font-size:12px;margin-top:6px;display:none}
+#phoneQrImg{background:#fff;padding:16px;border-radius:10px;display:block;max-width:420px;width:100%;height:auto;cursor:zoom-in}
+#phoneQrZoomDialog{width:fit-content;max-width:min(94vw,720px);padding:0;overflow:visible}
+#phoneQrZoomDialog::backdrop{background:rgba(0,0,0,.78)}
+.qr-zoom-body{padding:16px;display:flex;flex-direction:column;gap:10px}
+#phoneQrZoomCard{background:#fff;padding:20px;border-radius:12px;display:flex;justify-content:center;align-items:center}
+#phoneQrZoomImg{display:block;width:min(85vmin,640px);max-width:100%;height:auto}
 </style>
 </head>
 <body>
@@ -249,8 +255,8 @@ dialog .field-err{color:#ff7b72;font-size:12px;margin-top:6px;display:none}
       <button id="issuePhoneBtn" class="primary" type="button">Authorize Phone</button>
     </div>
     <div id="phoneQrBox" class="row" style="display:none;align-items:flex-start;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--panel2);gap:14px">
-      <img id="phoneQrImg" alt="Phone VPN QR" style="background:#fff;padding:10px;border-radius:8px;display:block;max-width:280px;width:100%;height:auto;image-rendering:pixelated">
-      <div style="flex:1;min-width:min(220px,100%);display:flex;flex-direction:column;gap:8px">
+      <img id="phoneQrImg" alt="Phone VPN QR" tabindex="0" role="button" aria-label="Enlarge Phone VPN QR code" title="Click to enlarge QR code">
+      <div style="flex:1;min-width:min(260px,100%);display:flex;flex-direction:column;gap:8px">
         <div id="phoneQrMeta" class="mono"></div>
         <details>
           <summary style="cursor:pointer;color:var(--accent)">Bootstrap text payload (dabula1:...)</summary>
@@ -258,6 +264,7 @@ dialog .field-err{color:#ff7b72;font-size:12px;margin-top:6px;display:none}
           <button id="copyPhoneQrBtn" class="sm" type="button">Copy payload</button>
         </details>
         <div class="row">
+          <button id="enlargePhoneQrBtn" type="button">Enlarge QR</button>
           <button id="renamePhoneQrBtn" type="button">Rename</button>
           <button id="hidePhoneQrBtn" type="button">Hide QR</button>
         </div>
@@ -293,6 +300,19 @@ dialog .field-err{color:#ff7b72;font-size:12px;margin-top:6px;display:none}
       <button id="phoneNameSubmitBtn" class="primary" type="submit" style="min-height:44px">Authorize</button>
     </div>
   </form>
+</dialog>
+
+<dialog id="phoneQrZoomDialog" aria-labelledby="phoneQrZoomTitle">
+  <div class="qr-zoom-body">
+    <div class="row" style="justify-content:space-between;align-items:center">
+      <h3 id="phoneQrZoomTitle" style="margin:0">Phone VPN QR</h3>
+      <button id="phoneQrZoomCloseBtn" type="button" style="min-height:44px">Close</button>
+    </div>
+    <div id="phoneQrZoomMeta" class="sub mono"></div>
+    <div id="phoneQrZoomCard">
+      <img id="phoneQrZoomImg" alt="Enlarged Phone VPN QR">
+    </div>
+  </div>
 </dialog>
 
 <div id="toast"></div>
@@ -690,13 +710,39 @@ dialog .field-err{color:#ff7b72;font-size:12px;margin-top:6px;display:none}
   }
 
   function clearPhoneQr() {
+    closePhoneQrZoomDialog();
     activePhoneQrFp = '';
     activePhoneQrIssuerFp = '';
     activePhoneQrRec = null;
     $('phoneQrBox').style.display = 'none';
     $('phoneQrImg').removeAttribute('src');
+    $('phoneQrZoomImg').removeAttribute('src');
     $('phoneQrMeta').textContent = '';
+    $('phoneQrZoomMeta').textContent = '';
     $('phoneQrText').textContent = '';
+  }
+
+  function openPhoneQrZoomDialog() {
+    const src = $('phoneQrImg').getAttribute('src') || '';
+    if (!src) return;
+    $('phoneQrZoomImg').src = src;
+    $('phoneQrZoomMeta').textContent = $('phoneQrMeta').textContent || '';
+    const dlg = $('phoneQrZoomDialog');
+    if (dlg.showModal) {
+      if (!dlg.open) dlg.showModal();
+    } else {
+      dlg.setAttribute('open', '');
+    }
+  }
+
+  function closePhoneQrZoomDialog() {
+    const dlg = $('phoneQrZoomDialog');
+    if (!dlg) return;
+    if (dlg.close) {
+      if (dlg.open) dlg.close();
+    } else {
+      dlg.removeAttribute('open');
+    }
   }
 
   function renderState(s) {
@@ -1042,6 +1088,18 @@ dialog .field-err{color:#ff7b72;font-size:12px;margin-top:6px;display:none}
   };
 
   $('hidePhoneQrBtn').onclick = clearPhoneQr;
+  $('enlargePhoneQrBtn').onclick = openPhoneQrZoomDialog;
+  $('phoneQrImg').onclick = openPhoneQrZoomDialog;
+  $('phoneQrImg').onkeydown = e => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      openPhoneQrZoomDialog();
+    }
+  };
+  $('phoneQrZoomCloseBtn').onclick = closePhoneQrZoomDialog;
+  $('phoneQrZoomDialog').addEventListener('click', e => {
+    if (e.target === $('phoneQrZoomDialog')) closePhoneQrZoomDialog();
+  });
 
   $('copyPhoneQrBtn').onclick = async () => {
     const txt = $('phoneQrText').textContent;
