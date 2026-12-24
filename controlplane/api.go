@@ -716,6 +716,91 @@ func (s *Server) handleSyncAck(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleSyncRenew(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		gotTok := r.Header.Get(adminTokenHeader)
+		if !originMatchesHost(origin, r.Host) || subtle.ConstantTimeCompare([]byte(gotTok), []byte(s.adminToken)) != 1 {
+			writeJSONError(w, http.StatusForbidden, "forbidden: browser cross-origin renew rejected")
+			return
+		}
+	}
+
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		writeJSONError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+		return
+	}
+
+	if s.cfg.RenewalHandler != nil {
+		s.cfg.RenewalHandler.ServeHTTP(w, r)
+		return
+	}
+
+	if s.renewalSvc == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "certificate renewal unavailable")
+		return
+	}
+
+	var req RenewRequest
+	if status, err := decodeJSONBounded(w, r, maxSmallBodyBytes, &req); err != nil {
+		writeJSONError(w, status, "invalid renewal request")
+		return
+	}
+	req.NodeID = strings.TrimSpace(req.NodeID)
+	if req.NodeID == "" {
+		writeJSONError(w, http.StatusBadRequest, "invalid renewal request")
+		return
+	}
+
+	topo, err := s.store.Load()
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeJSONError(w, http.StatusNotFound, "node not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "certificate renewal failed")
+		return
+	}
+
+	node, ok := topo.NodeByID(req.NodeID)
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, "node not found")
+		return
+	}
+	if !node.IsActive() {
+		writeJSONError(w, http.StatusForbidden, "node revoked or offline")
+		return
+	}
+	if err := verifyMeshPeerIP(r, node); err != nil {
+		writeJSONError(w, http.StatusForbidden, "forbidden: peer IP does not match node VPN IP")
+		return
+	}
+
+	resp, status, err := s.renewalSvc.RenewWithTopology(r.Context(), topo, node, req)
+	if err != nil {
+		code, msg := sanitizeRenewalHTTPError(status, err)
+		writeJSONError(w, code, msg)
+		return
+	}
+
+	now := s.now().UTC()
+	s.fleetMu.Lock()
+	entry, ok := s.fleet[node.ID]
+	if !ok {
+		entry = &fleetEntry{report: NodeStatusReport{NodeID: node.ID}}
+		s.fleet[node.ID] = entry
+	}
+	entry.report.LastSeen = now
+	s.fleetMu.Unlock()
+
+	writeJSON(w, http.StatusOK, resp)
+}
+
 func (s *Server) pruneFleet(topo *Topology) {
 	if topo == nil {
 		return
@@ -739,6 +824,9 @@ func verifyMeshPeerIP(r *http.Request, node *NodeSpec) error {
 		return errors.New("forbidden: unparseable peer address")
 	}
 	if addr.IsLoopback() {
+		if r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("X-Real-IP") != "" || r.Header.Get("Forwarded") != "" {
+			return errors.New("forbidden: reverse-proxy headers rejected on mesh sync contour")
+		}
 		return nil
 	}
 	nodeIP, err := netip.ParseAddr(strings.TrimSpace(node.VPNIP))

@@ -40,6 +40,15 @@ type ServerConfig struct {
 	// BootstrapAdminRoutes registers optional bootstrap admin routes behind admin auth middleware.
 	BootstrapAdminRoutes func(mux *http.ServeMux)
 
+	// CertRenewer mints renewed node certificates for in-mesh POST /api/cp/renew requests.
+	CertRenewer CertRenewer
+	// RenewalProofVerifier verifies proof-of-possession on POST /api/cp/renew requests.
+	RenewalProofVerifier ProofVerifier
+	// RenewalService optionally overrides the RenewalService created from CertRenewer + RenewalProofVerifier.
+	RenewalService *RenewalService
+	// RenewalHandler optionally overrides the POST /api/cp/renew HTTP handler on the mesh sync contour.
+	RenewalHandler http.Handler
+
 	Store          *Store
 	SigningKey     ed25519.PrivateKey
 	SigningKeyPath string
@@ -64,6 +73,7 @@ type Server struct {
 	now         func() time.Time
 
 	adminHandler http.Handler
+	renewalSvc   *RenewalService
 
 	topoMu  sync.Mutex
 	fleetMu sync.RWMutex
@@ -124,6 +134,16 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	co := cfg.CompileOptions
 	co.Validator = validator
 
+	renewalSvc := cfg.RenewalService
+	if renewalSvc == nil && (cfg.CertRenewer != nil || cfg.RenewalProofVerifier != nil) {
+		renewalSvc = NewRenewalService(RenewalServiceConfig{
+			Store:         cfg.Store,
+			Renewer:       cfg.CertRenewer,
+			ProofVerifier: cfg.RenewalProofVerifier,
+			Now:           nowFn,
+		})
+	}
+
 	s := &Server{
 		cfg:         cfg,
 		store:       cfg.Store,
@@ -133,6 +153,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		compileOpts: co,
 		validator:   validator,
 		now:         nowFn,
+		renewalSvc:  renewalSvc,
 		fleet:       make(map[string]*fleetEntry),
 	}
 	s.adminHandler = s.buildAdminHandler()
@@ -214,6 +235,7 @@ func (s *Server) buildAdminHandler() http.Handler {
 	topMux.HandleFunc("GET /{$}", s.handleUI)
 	topMux.HandleFunc("/api/cp/sync/bundle", s.handleSyncBundle)
 	topMux.HandleFunc("/api/cp/sync/ack", s.handleSyncAck)
+	topMux.HandleFunc("/api/cp/renew", s.handleSyncRenew)
 	topMux.Handle("/api/cp/", s.adminAuthMiddleware(adminMux))
 	return topMux
 }
