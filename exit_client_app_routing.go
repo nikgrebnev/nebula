@@ -450,6 +450,13 @@ func (ec *exitClient) RouteForPacket(fp *firewall.Packet) (netip.Addr, bool) {
 	if ec == nil || fp == nil || !fp.RemoteAddr.IsValid() {
 		return netip.Addr{}, false
 	}
+	if m := ec.probePortOverrides.Load(); m != nil {
+		if fp.LocalPort != 0 && (fp.Protocol == iputil.IPProtocolTCP || fp.Protocol == iputil.IPProtocolUDP) {
+			if target, ok := (*m)[fp.LocalPort]; ok && target.IsValid() {
+				return target, true
+			}
+		}
+	}
 	snap := ec.routeSnap.Load()
 	if snap == nil {
 		return netip.Addr{}, false

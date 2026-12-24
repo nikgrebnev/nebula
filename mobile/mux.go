@@ -1,6 +1,7 @@
 package mobile
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -267,6 +268,8 @@ type muxNetwork struct {
 	ctrl        *nebula.Control
 	memDev      *memDevice
 	waitCh      chan struct{}
+	probeHook   atomic.Pointer[probeInterceptor]
+	loadTestMu  sync.Mutex
 }
 
 func (n *muxNetwork) containsOverlay(addr netip.Addr) bool {
@@ -433,9 +436,18 @@ func startMultiNodeWithIO(configJSON string, tun io.ReadWriteCloser, dataDir str
 			return nil, fmt.Errorf("load config for network %q: %w", netCfg.id, err)
 		}
 
+		isPrimary := netCfg.primary
+		mn := &muxNetwork{
+			id:      netCfg.id,
+			name:    netCfg.name,
+			primary: isPrimary,
+			vpnIP:   netCfg.vpnIP,
+			vpnIP4:  netCfg.vpnIP4,
+		}
+
 		var memDev *memDevice
 		deviceFactory := newMemDeviceFactory(func(pkt []byte) {
-			m.onFromNebula(pkt)
+			m.onFromNebulaNet(mn, pkt)
 		}, &memDev)
 
 		ctrl, err := nebula.Main(c, false, buildVersion, logger, deviceFactory)
@@ -457,6 +469,9 @@ func startMultiNodeWithIO(configJSON string, tun io.ReadWriteCloser, dataDir str
 		ctrl.SetConnectionUIDResolver(m.makeUIDResolver(cb))
 		ctrl.SetTrafficSampleCallback(func(outbound bool, peerIP netip.Addr, pkt []byte) {
 			m.recordTrafficSample(netID, outbound, peerIP, pkt)
+		})
+		ctrl.SetExitLoadRunner(func(ctx context.Context, body []byte) ([]byte, error) {
+			return m.runExitLoadTestJSON(ctx, netID, body)
 		})
 
 		if err := ctrl.Start(); err != nil {
@@ -480,17 +495,10 @@ func startMultiNodeWithIO(configJSON string, tun io.ReadWriteCloser, dataDir str
 			vpnNets = []netip.Prefix{netCfg.profile.VpnPrefix.Masked()}
 		}
 
-		mn := &muxNetwork{
-			id:          netCfg.id,
-			name:        netCfg.name,
-			primary:     netCfg.primary,
-			vpnIP:       netCfg.vpnIP,
-			vpnIP4:      netCfg.vpnIP4,
-			vpnNetworks: vpnNets,
-			ctrl:        ctrl,
-			memDev:      memDev,
-			waitCh:      waitCh,
-		}
+		mn.vpnNetworks = vpnNets
+		mn.ctrl = ctrl
+		mn.memDev = memDev
+		mn.waitCh = waitCh
 		m.networks = append(m.networks, mn)
 		m.networksByID[mn.id] = mn
 
@@ -1041,8 +1049,19 @@ func (m *MultiNode) tunReader() {
 }
 
 func (m *MultiNode) onFromNebula(pkt []byte) {
+	m.onFromNebulaNet(nil, pkt)
+}
+
+func (m *MultiNode) onFromNebulaNet(mn *muxNetwork, pkt []byte) {
 	if len(pkt) < ipv4MinHeaderLen || pkt[0]>>4 != 4 {
 		return
+	}
+	if mn != nil {
+		if hook := mn.probeHook.Load(); hook != nil {
+			if hook.maybeIntercept(pkt) {
+				return
+			}
+		}
 	}
 	cp := make([]byte, len(pkt))
 	copy(cp, pkt)

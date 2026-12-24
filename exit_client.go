@@ -211,15 +211,17 @@ type exitClient struct {
 	onChange   func(ExitClientSnapshot)
 	warmPeerFn func(ip netip.Addr)
 
-	routeSnap    atomic.Pointer[exitRouteSnapshot]
-	appRulesSnap atomic.Pointer[appRulesSnapshot]
-	uidResolver  atomic.Pointer[uidResolverHolder]
-	healthSnap   atomic.Pointer[exitHealthSnapshot]
+	routeSnap          atomic.Pointer[exitRouteSnapshot]
+	appRulesSnap       atomic.Pointer[appRulesSnapshot]
+	uidResolver        atomic.Pointer[uidResolverHolder]
+	healthSnap         atomic.Pointer[exitHealthSnapshot]
+	probePortOverrides atomic.Pointer[map[uint16]netip.Addr]
 
-	appMu     sync.Mutex
-	appGen    uint64
-	flowCache *appFlowCache
-	probeMu   sync.Mutex
+	appMu       sync.Mutex
+	appGen      uint64
+	flowCache   *appFlowCache
+	probeMu     sync.Mutex
+	probePortMu sync.Mutex
 
 	mu                  sync.Mutex
 	cfg                 ExitClientConfig
@@ -1798,4 +1800,72 @@ func validateSplitRoute(r ExitSplitRoute, isSelf func(netip.Addr) bool) (ExitSpl
 	}
 	r.Via = via
 	return r, nil
+}
+
+// SetProbePortExit registers a temporary per-source-port exit override for
+// internal probe/load-test traffic. Copy-on-write keeps RouteForPacket lock-free.
+func (ec *exitClient) SetProbePortExit(srcPort uint16, exitIP netip.Addr) {
+	if ec == nil || srcPort == 0 {
+		return
+	}
+	exitIP = exitIP.Unmap()
+	if !exitIP.IsValid() || exitIP.IsUnspecified() {
+		ec.ClearProbePortExit(srcPort)
+		return
+	}
+	ec.probePortMu.Lock()
+	defer ec.probePortMu.Unlock()
+
+	cur := ec.probePortOverrides.Load()
+	n := 1
+	if cur != nil {
+		n = len(*cur) + 1
+	}
+	next := make(map[uint16]netip.Addr, n)
+	if cur != nil {
+		for k, v := range *cur {
+			next[k] = v
+		}
+	}
+	next[srcPort] = exitIP
+	ec.probePortOverrides.Store(&next)
+}
+
+// ClearProbePortExit removes a previously registered probe port override and
+// stores nil when the map becomes empty so hot-path checks stay a single nil test.
+func (ec *exitClient) ClearProbePortExit(srcPort uint16) {
+	if ec == nil || srcPort == 0 {
+		return
+	}
+	ec.probePortMu.Lock()
+	defer ec.probePortMu.Unlock()
+
+	cur := ec.probePortOverrides.Load()
+	if cur == nil {
+		return
+	}
+	if _, ok := (*cur)[srcPort]; !ok {
+		return
+	}
+	if len(*cur) <= 1 {
+		ec.probePortOverrides.Store(nil)
+		return
+	}
+	next := make(map[uint16]netip.Addr, len(*cur)-1)
+	for k, v := range *cur {
+		if k != srcPort {
+			next[k] = v
+		}
+	}
+	ec.probePortOverrides.Store(&next)
+}
+
+// ClearAllProbePorts removes all probe port overrides atomically.
+func (ec *exitClient) ClearAllProbePorts() {
+	if ec == nil {
+		return
+	}
+	ec.probePortMu.Lock()
+	ec.probePortOverrides.Store(nil)
+	ec.probePortMu.Unlock()
 }

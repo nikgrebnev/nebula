@@ -14,6 +14,7 @@ import (
 	"github.com/gaissmai/bart"
 	"github.com/slackhq/nebula/config"
 	"github.com/slackhq/nebula/firewall"
+	"github.com/slackhq/nebula/iputil"
 	"github.com/slackhq/nebula/overlay"
 	"github.com/slackhq/nebula/routing"
 	"github.com/slackhq/nebula/test"
@@ -1686,4 +1687,106 @@ func TestExitClient_FailoverPrefersWarmExitOverColdExit(t *testing.T) {
 	)
 	assert.True(t, ok)
 	assert.Equal(t, warmExit, cand)
+}
+
+func TestExitClient_ProbePortOverride(t *testing.T) {
+	exit1 := netip.MustParseAddr("10.42.0.10")
+	exit2 := netip.MustParseAddr("10.42.0.11")
+	ec, err := newExitClient(exitClientOptions{
+		Config: ExitClientConfig{
+			DefaultEnabled: true,
+			Exits:          []netip.Addr{exit1, exit2},
+			SplitRoutes: []ExitSplitRoute{
+				{CIDR: netip.MustParsePrefix("198.51.100.0/24"), Direct: true},
+			},
+		},
+		Logger: test.NewLogger(),
+	})
+	require.NoError(t, err)
+	defer ec.Close()
+
+	require.Nil(t, ec.probePortOverrides.Load())
+
+	tcpProbe := &firewall.Packet{
+		Protocol:   iputil.IPProtocolTCP,
+		LocalAddr:  netip.MustParseAddr("10.42.0.99"),
+		LocalPort:  58001,
+		RemoteAddr: netip.MustParseAddr("1.1.1.1"),
+		RemotePort: 443,
+	}
+	tcpOther := &firewall.Packet{
+		Protocol:   iputil.IPProtocolTCP,
+		LocalAddr:  netip.MustParseAddr("10.42.0.99"),
+		LocalPort:  58002,
+		RemoteAddr: netip.MustParseAddr("1.1.1.1"),
+		RemotePort: 443,
+	}
+	tcpSplitDirect := &firewall.Packet{
+		Protocol:   iputil.IPProtocolTCP,
+		LocalAddr:  netip.MustParseAddr("10.42.0.99"),
+		LocalPort:  58001,
+		RemoteAddr: netip.MustParseAddr("198.51.100.10"),
+		RemotePort: 80,
+	}
+	udpProbe := &firewall.Packet{
+		Protocol:   iputil.IPProtocolUDP,
+		LocalAddr:  netip.MustParseAddr("10.42.0.99"),
+		LocalPort:  58001,
+		RemoteAddr: netip.MustParseAddr("1.1.1.1"),
+		RemotePort: 53,
+	}
+	icmpProbe := &firewall.Packet{
+		Protocol:   iputil.IPProtocolICMP,
+		LocalAddr:  netip.MustParseAddr("10.42.0.99"),
+		LocalPort:  58001,
+		RemoteAddr: netip.MustParseAddr("1.1.1.1"),
+	}
+
+	gw, ok := ec.RouteForPacket(tcpProbe)
+	require.True(t, ok)
+	assert.Equal(t, exit1, gw)
+
+	// Register override for 58001 -> exit2.
+	ec.SetProbePortExit(58001, exit2)
+	require.NotNil(t, ec.probePortOverrides.Load())
+
+	gw, ok = ec.RouteForPacket(tcpProbe)
+	require.True(t, ok)
+	assert.Equal(t, exit2, gw)
+
+	gw, ok = ec.RouteForPacket(udpProbe)
+	require.True(t, ok)
+	assert.Equal(t, exit2, gw)
+
+	// Overrides split direct routes for the probe port as well.
+	gw, ok = ec.RouteForPacket(tcpSplitDirect)
+	require.True(t, ok)
+	assert.Equal(t, exit2, gw)
+
+	// Non-registered port and ICMP stay on normal routing.
+	gw, ok = ec.RouteForPacket(tcpOther)
+	require.True(t, ok)
+	assert.Equal(t, exit1, gw)
+
+	gw, ok = ec.RouteForPacket(icmpProbe)
+	require.True(t, ok)
+	assert.Equal(t, exit1, gw)
+
+	// Clearing last port stores nil back into probePortOverrides and restores normal routing.
+	ec.ClearProbePortExit(58001)
+	assert.Nil(t, ec.probePortOverrides.Load())
+
+	gw, ok = ec.RouteForPacket(tcpProbe)
+	require.True(t, ok)
+	assert.Equal(t, exit1, gw)
+
+	gw, ok = ec.RouteForPacket(tcpSplitDirect)
+	require.True(t, ok)
+	assert.False(t, gw.IsValid())
+
+	// Multiple ports + ClearAllProbePorts.
+	ec.SetProbePortExit(58001, exit2)
+	ec.SetProbePortExit(58002, exit2)
+	ec.ClearAllProbePorts()
+	assert.Nil(t, ec.probePortOverrides.Load())
 }

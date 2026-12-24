@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -48,6 +49,10 @@ type controlHostLister interface {
 	GetPreferredRanges() []netip.Prefix
 }
 
+type exitLoadRunnerHolder struct {
+	fn func(ctx context.Context, body []byte) ([]byte, error)
+}
+
 type Control struct {
 	stateLock sync.Mutex
 	state     RunState
@@ -77,6 +82,7 @@ type Control struct {
 	panelListenAddr        func() string
 	statusListenAddr       func() string
 	statusListen           string
+	exitLoadRunner         atomic.Pointer[exitLoadRunnerHolder]
 
 	bulkMu         sync.Mutex
 	bulkRunning    bool
@@ -668,6 +674,45 @@ func (c *Control) SetAppExitRules(rules []AppExitRule) error {
 		return errors.New("exit_client is unavailable")
 	}
 	return c.f.exitClient.SetAppExitRules(rules)
+}
+
+// SetProbePortExit routes outbound packets from local src port through exitIP.
+func (c *Control) SetProbePortExit(port uint16, exitIP netip.Addr) {
+	if c == nil || c.f == nil || c.f.exitClient == nil {
+		return
+	}
+	c.f.exitClient.SetProbePortExit(port, exitIP)
+}
+
+// ClearProbePortExit removes a probe port exit override.
+func (c *Control) ClearProbePortExit(port uint16) {
+	if c == nil || c.f == nil || c.f.exitClient == nil {
+		return
+	}
+	c.f.exitClient.ClearProbePortExit(port)
+}
+
+// ClearAllProbePorts removes all probe port exit overrides.
+func (c *Control) ClearAllProbePorts() {
+	if c == nil || c.f == nil || c.f.exitClient == nil {
+		return
+	}
+	c.f.exitClient.ClearAllProbePorts()
+}
+
+// SetExitLoadRunner configures the callback invoked by the loopback /api/load-test endpoint.
+func (c *Control) SetExitLoadRunner(fn func(ctx context.Context, body []byte) ([]byte, error)) {
+	if c == nil {
+		return
+	}
+	if fn == nil {
+		c.exitLoadRunner.Store(nil)
+	} else {
+		c.exitLoadRunner.Store(&exitLoadRunnerHolder{fn: fn})
+	}
+	if c.f != nil && c.f.vpnPanel != nil {
+		c.f.vpnPanel.SetExitLoadRunner(fn)
+	}
 }
 
 // AppExitRules returns a defensive copy of the active per-app exit rules.

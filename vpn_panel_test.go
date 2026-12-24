@@ -1301,3 +1301,33 @@ func TestVpnPanel_PhoneQRZoomUIContract(t *testing.T) {
 	assert.NotContains(t, html, `image-rendering:pixelated`)
 	assert.NotContains(t, html, `max-width:280px`)
 }
+
+func TestVpnPanel_LoadTestEndpoint(t *testing.T) {
+	p, _ := newTestVpnPanel(t, newMockVpnOSDriver())
+	h := p.handler()
+
+	// Missing token is rejected by loopback security middleware.
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4288/api/load-test", strings.NewReader(`{}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusForbidden, rec.Code)
+
+	// Unconfigured runner returns 503.
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4288/api/load-test", strings.NewReader(`{}`))
+	req.Header.Set("X-Nebula-Token", p.csrfToken)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+
+	// Wire runner via Control.SetExitLoadRunner.
+	p.ctrl.SetExitLoadRunner(func(_ context.Context, body []byte) ([]byte, error) {
+		return []byte(`{"network_id":"net1","bytes":` + strings.TrimSpace(string(body)) + `}`), nil
+	})
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4288/api/load-test", strings.NewReader(`{"bytes":1024}`))
+	req.Header.Set("X-Nebula-Token", p.csrfToken)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Header().Get("Content-Type"), "application/json")
+	assert.JSONEq(t, `{"network_id":"net1","bytes":{"bytes":1024}}`, rec.Body.String())
+}

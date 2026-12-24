@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -208,6 +209,7 @@ type vpnPanel struct {
 	gwPollInterval     time.Duration
 	onNetworkReapplied func()
 	lastPhoneSyncReq   atomic.Int64
+	exitLoadRunner     atomic.Pointer[exitLoadRunnerHolder]
 
 	mu                sync.Mutex
 	cfg               vpnPanelConfig
@@ -627,6 +629,7 @@ func (p *vpnPanel) handler() http.Handler {
 	mux.HandleFunc("/api/exit/select", p.serveSelectExit)
 	mux.HandleFunc("/api/split", p.serveSplitUpdate)
 	mux.HandleFunc("/api/external-ip", p.serveExternalIP)
+	mux.HandleFunc("/api/load-test", p.serveLoadTest)
 	mux.HandleFunc("/api/phones", p.servePhonesList)
 	mux.HandleFunc("/api/phones/issue", p.servePhonesIssue)
 	mux.HandleFunc("/api/phones/reissue", p.servePhonesReissue)
@@ -1114,6 +1117,60 @@ func (p *vpnPanel) serveExternalIP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writePanelJSON(w, http.StatusOK, p.CheckExternalIP(r.Context()))
+}
+
+// SetExitLoadRunner configures the callback used by POST /api/load-test.
+func (p *vpnPanel) SetExitLoadRunner(fn func(ctx context.Context, body []byte) ([]byte, error)) {
+	if p == nil {
+		return
+	}
+	if fn == nil {
+		p.exitLoadRunner.Store(nil)
+		return
+	}
+	p.exitLoadRunner.Store(&exitLoadRunnerHolder{fn: fn})
+}
+
+func (p *vpnPanel) loadRunner() func(ctx context.Context, body []byte) ([]byte, error) {
+	if p == nil {
+		return nil
+	}
+	if h := p.exitLoadRunner.Load(); h != nil && h.fn != nil {
+		return h.fn
+	}
+	if p.ctrl != nil {
+		if h := p.ctrl.exitLoadRunner.Load(); h != nil && h.fn != nil {
+			return h.fn
+		}
+	}
+	return nil
+}
+
+func (p *vpnPanel) serveLoadTest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		writePanelError(w, r, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	fn := p.loadRunner()
+	if fn == nil {
+		writePanelError(w, r, http.StatusServiceUnavailable, "exit load test runner is not configured")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxVpnPanelBodyBytes)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		writePanelError(w, r, http.StatusBadRequest, fmt.Sprintf("failed to read request body: %v", err))
+		return
+	}
+	out, err := fn(r.Context(), body)
+	if err != nil {
+		writePanelError(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(out)
 }
 
 func (p *vpnPanel) phoneRegistryIfce() (*Interface, *PhoneRegistry) {
