@@ -206,6 +206,10 @@ func (c *muxTestCallback) OnStateChanged(state string) {
 	c.mu.Unlock()
 }
 
+func (c *muxTestCallback) OnConfigSynced(string, string)        {}
+func (c *muxTestCallback) OnCertRenewed(string, string, int64)  {}
+func (c *muxTestCallback) OnSyncPendingApproval(string, string) {}
+
 func (c *muxTestCallback) resolveCount() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -690,6 +694,9 @@ func (p *protectStubCB) ProtectSocket(fd int) bool                              
 func (p *protectStubCB) ResolveConnectionUID(int, string, int, string, int) int    { return -1 }
 func (p *protectStubCB) OnLog(string, string)                                      {}
 func (p *protectStubCB) OnStateChanged(string)                                     {}
+func (p *protectStubCB) OnConfigSynced(string, string)                             {}
+func (p *protectStubCB) OnCertRenewed(string, string, int64)                       {}
+func (p *protectStubCB) OnSyncPendingApproval(string, string)                      {}
 
 func TestProtectManager_Refcount(t *testing.T) {
 	var currentFn func(int) bool

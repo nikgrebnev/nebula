@@ -71,6 +71,7 @@ type parsedMuxNetwork struct {
 	id            string
 	name          string
 	primary       bool
+	qr            string
 	profile       *nebula.PhoneProfile
 	vpnIP         netip.Addr
 	vpnIP4        [4]byte
@@ -262,6 +263,7 @@ type muxNetwork struct {
 	id          string
 	name        string
 	primary     bool
+	initialQR   string
 	vpnIP       netip.Addr
 	vpnIP4      [4]byte
 	vpnNetworks []netip.Prefix
@@ -303,10 +305,11 @@ type MultiNode struct {
 	appNetworkMap    map[int32]string
 	stopped          bool
 
-	flowTable *flowTable
-	stats     *statsCollector
-	dnsBridge atomic.Pointer[mobileDNSBridge]
-	toTunCh   chan []byte
+	flowTable  *flowTable
+	stats      *statsCollector
+	dnsBridge  atomic.Pointer[mobileDNSBridge]
+	syncBridge atomic.Pointer[mobileSyncBridge]
+	toTunCh    chan []byte
 	stopCh    chan struct{}
 	stopOnce  sync.Once
 	wg        sync.WaitGroup
@@ -391,8 +394,12 @@ func startMultiNodeWithIO(configJSON string, tun io.ReadWriteCloser, dataDir str
 		stopCh:           make(chan struct{}),
 		nowFn:            time.Now,
 	}
+	m.syncBridge.Store(newMobileSyncBridge(m))
 
 	rollback := func() {
+		if sb := m.syncBridge.Swap(nil); sb != nil {
+			_ = sb.Close()
+		}
 		if db := m.dnsBridge.Swap(nil); db != nil {
 			_ = db.Close()
 		}
@@ -447,11 +454,12 @@ func startMultiNodeWithIO(configJSON string, tun io.ReadWriteCloser, dataDir str
 
 		isPrimary := netCfg.primary
 		mn := &muxNetwork{
-			id:      netCfg.id,
-			name:    netCfg.name,
-			primary: isPrimary,
-			vpnIP:   netCfg.vpnIP,
-			vpnIP4:  netCfg.vpnIP4,
+			id:        netCfg.id,
+			name:      netCfg.name,
+			primary:   isPrimary,
+			initialQR: netCfg.qr,
+			vpnIP:     netCfg.vpnIP,
+			vpnIP4:    netCfg.vpnIP4,
 		}
 
 		var memDev *memDevice
@@ -634,6 +642,9 @@ func (m *MultiNode) Stop() error {
 			if mn.waitCh != nil {
 				<-mn.waitCh
 			}
+		}
+		if sb := m.syncBridge.Swap(nil); sb != nil {
+			_ = sb.Close()
 		}
 		if db := m.dnsBridge.Swap(nil); db != nil {
 			_ = db.Close()
@@ -993,6 +1004,69 @@ func (m *MultiNode) DrainStatsDeltasJSON() string {
 	return m.stats.drainDeltasJSON()
 }
 
+// ConfigureControlPlaneSync configures and starts in-mesh Control Plane config
+// sync and certificate auto-renewal for networkID.
+func (m *MultiNode) ConfigureControlPlaneSync(networkID string, syncConfigJSON string) error {
+	if err := m.ensureRunning(); err != nil {
+		return err
+	}
+	sb := m.syncBridge.Load()
+	if sb == nil {
+		return errors.New("sync bridge is unavailable")
+	}
+	return sb.configure(networkID, syncConfigJSON)
+}
+
+// TriggerSyncNow wakes the Control Plane sync loop immediately for networkID.
+func (m *MultiNode) TriggerSyncNow(networkID string) error {
+	if err := m.ensureRunning(); err != nil {
+		return err
+	}
+	sb := m.syncBridge.Load()
+	if sb == nil {
+		return errors.New("sync bridge is unavailable")
+	}
+	return sb.triggerSyncNow(networkID)
+}
+
+// SetSyncAutoApply switches whether incoming verified bundles apply immediately
+// or wait for ApprovePendingSync on networkID.
+func (m *MultiNode) SetSyncAutoApply(networkID string, autoApply bool) error {
+	if err := m.ensureRunning(); err != nil {
+		return err
+	}
+	sb := m.syncBridge.Load()
+	if sb == nil {
+		return errors.New("sync bridge is unavailable")
+	}
+	return sb.setAutoApply(networkID, autoApply)
+}
+
+// ApprovePendingSync applies a buffered pending config bundle for networkID.
+func (m *MultiNode) ApprovePendingSync(networkID string) error {
+	if err := m.ensureRunning(); err != nil {
+		return err
+	}
+	sb := m.syncBridge.Load()
+	if sb == nil {
+		return errors.New("sync bridge is unavailable")
+	}
+	return sb.approvePending(networkID)
+}
+
+// GetSyncStatusJSON returns the current Control Plane sync and renewal status
+// for networkID as JSON.
+func (m *MultiNode) GetSyncStatusJSON(networkID string) string {
+	if m == nil {
+		return defaultSyncStatusJSON()
+	}
+	sb := m.syncBridge.Load()
+	if sb == nil {
+		return defaultSyncStatusJSON()
+	}
+	return sb.statusJSON(networkID)
+}
+
 func (m *MultiNode) ensureRunning() error {
 	if m == nil {
 		return errors.New("nebula multi-node is nil")
@@ -1157,6 +1231,9 @@ func (m *MultiNode) onFromNebulaNet(mn *muxNetwork, pkt []byte) {
 		if db := m.dnsBridge.Load(); db != nil && db.maybeInterceptFromNebula(mn.id, pkt) {
 			return
 		}
+		if sb := m.syncBridge.Load(); sb != nil && sb.maybeInterceptFromNebula(mn.id, pkt) {
+			return
+		}
 	}
 	cp := make([]byte, len(pkt))
 	copy(cp, pkt)
@@ -1305,6 +1382,7 @@ func parseMuxConfigJSON(configJSON string) (parsedMuxConfig, error) {
 			id:            n.ID,
 			name:          name,
 			primary:       isPrimary,
+			qr:            strings.TrimSpace(n.QR),
 			profile:       prof,
 			vpnIP:         vpnIP,
 			vpnIP4:        vpnIP.As4(),

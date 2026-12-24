@@ -34,6 +34,9 @@ type PlatformCallback interface {
 	ResolveConnectionUID(proto int, srcIP string, srcPort int, dstIP string, dstPort int) int
 	OnLog(level string, line string)
 	OnStateChanged(state string)
+	OnConfigSynced(networkID string, bundleSummaryJSON string)
+	OnCertRenewed(networkID string, newQRPayload string, notAfterEpochSec int64)
+	OnSyncPendingApproval(networkID string, bundleSummaryJSON string)
 }
 
 type inspectQRExit struct {
