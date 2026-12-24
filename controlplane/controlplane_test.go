@@ -468,14 +468,15 @@ func TestCompilerDeterministicAndFeatures(t *testing.T) {
 		t.Fatalf("expected 192.0.2.0/24 filtered from preferred_ranges, got %v", pref)
 	}
 
-	// 3. local_allow_list + remote_allow_list have 192.0.2.0/24: false and ::/0: false.
+	// 3. remote_allow_list has public nodirect 192.0.2.0/24: false and ::/0: false;
+	// local_allow_list has ::/0: false and excludes public 192.0.2.0/24.
 	lhSec := srvDoc["lighthouse"].(map[string]any)
 	remAL := lhSec["remote_allow_list"].(map[string]any)
 	locAL := lhSec["local_allow_list"].(map[string]any)
 	if remAL["192.0.2.0/24"] != false || remAL["::/0"] != false {
 		t.Fatalf("unexpected remote_allow_list: %v", remAL)
 	}
-	if locAL["192.0.2.0/24"] != false || locAL["::/0"] != false {
+	if _, leaked := locAL["192.0.2.0/24"]; leaked || locAL["::/0"] != false {
 		t.Fatalf("unexpected local_allow_list: %v", locAL)
 	}
 
@@ -1167,6 +1168,234 @@ func TestStoreConcurrencyPermissionsAndCorruptRecovery(t *testing.T) {
 	if _, err := store.Save(makeRealisticTopology()); err == nil {
 		t.Fatal("expected Save to fail on corrupt existing topology.yaml")
 	}
+}
+
+func TestWave3AFleetParityCompilerFixes(t *testing.T) {
+	t.Run("inbound-only firewall_policies keeps default allow-all outbound unless firewall_replace_outbound", func(t *testing.T) {
+		topo := makeRealisticTopology()
+		topo.FirewallPolicies["inbound-only"] = FirewallPolicy{
+			InboundAction:  "drop",
+			OutboundAction: "drop",
+			Inbound: []FirewallRule{
+				{Port: "any", Proto: "icmp", Host: "any"},
+			},
+		}
+		srvProf := topo.Profiles["server"]
+		srvProf.FirewallPolicies = []string{"inbound-only"}
+		topo.Profiles["server"] = srvProf
+
+		cnDefault, err := CompileNode(topo, "srv-dc1-1", CompileOptions{})
+		if err != nil {
+			t.Fatalf("CompileNode(srv-dc1-1): %v", err)
+		}
+		docDefault := mustParseYAMLMap(t, cnDefault.NebulaYAML)
+		fwDefault := docDefault["firewall"].(map[string]any)
+		outDefault := fwDefault["outbound"].([]any)
+		if len(outDefault) != 1 {
+			t.Fatalf("expected 1 default allow-all outbound rule, got %v", outDefault)
+		}
+		r0 := outDefault[0].(map[string]any)
+		if r0["port"] != "any" || r0["proto"] != "any" || r0["host"] != "any" {
+			t.Fatalf("unexpected default outbound rule: %v", r0)
+		}
+
+		// With firewall_replace_outbound: true and no outbound rules, outbound must be empty [].
+		topo.Nodes[2].FirewallReplaceOutbound = boolPtr(true)
+		cnReplaced, err := CompileNode(topo, "srv-dc1-1", CompileOptions{})
+		if err != nil {
+			t.Fatalf("CompileNode(srv-dc1-1 replace_outbound): %v", err)
+		}
+		docReplaced := mustParseYAMLMap(t, cnReplaced.NebulaYAML)
+		fwReplaced := docReplaced["firewall"].(map[string]any)
+		outReplaced := fwReplaced["outbound"].([]any)
+		if len(outReplaced) != 0 {
+			t.Fatalf("expected empty outbound when firewall_replace_outbound=true, got %v", outReplaced)
+		}
+	})
+
+	t.Run("default relay.relays excludes low_mtu bootstrap lighthouse and includes same-DC low_mtu am_relay peer", func(t *testing.T) {
+		topo := &Topology{
+			Version: SchemaVersion,
+			Network: NetworkConfig{
+				Name:       "relay-test",
+				CIDR:       "10.100.0.0/24",
+				DefaultMTU: 1400,
+				LowMTU:     1180,
+			},
+			Defaults: DefaultsConfig{
+				PKILayout: "linux",
+				Relay:     &RelayDefaultsConfig{UseRelays: boolPtr(true)},
+			},
+			Nodes: []NodeSpec{
+				{
+					ID:              "lh-normal",
+					Name:            "lh-normal",
+					VPNIP:           "10.100.0.1",
+					DC:              "dc-a",
+					AmLighthouse:    boolPtr(true),
+					AmRelay:         boolPtr(true),
+					Port:            intPtr(4242),
+					PublicEndpoints: []string{"198.51.100.1:4242"},
+				},
+				{
+					ID:              "lh-lowmtu",
+					Name:            "lh-lowmtu",
+					VPNIP:           "10.100.0.2",
+					DC:              "dc-b",
+					AmLighthouse:    boolPtr(true),
+					AmRelay:         boolPtr(true),
+					LowMTU:          boolPtr(true),
+					Port:            intPtr(4242),
+					PublicEndpoints: []string{"198.51.100.2:4242"},
+				},
+				{
+					ID:              "peer-relay-lowmtu",
+					Name:            "peer-relay-lowmtu",
+					VPNIP:           "10.100.0.11",
+					DC:              "dc-c",
+					AmRelay:         boolPtr(true),
+					LowMTU:          boolPtr(true),
+					Port:            intPtr(4242),
+					PublicEndpoints: []string{"198.51.100.11:4242"},
+				},
+				{
+					ID:              "peer-relay-blocked",
+					Name:            "peer-relay-blocked",
+					VPNIP:           "10.100.0.12",
+					DC:              "dc-c",
+					AmRelay:         boolPtr(true),
+					LowMTU:          boolPtr(true),
+					Port:            intPtr(4242),
+					PublicEndpoints: []string{"203.0.113.12:4242"},
+				},
+				{
+					ID:            "worker-c",
+					Name:          "worker-c",
+					VPNIP:         "10.100.0.20",
+					DC:            "dc-c",
+					Port:          intPtr(0),
+					NoDirectCIDRs: []string{"203.0.113.0/24"},
+				},
+				{
+					ID:     "worker-explicit",
+					Name:   "worker-explicit",
+					VPNIP:  "10.100.0.21",
+					DC:     "dc-d",
+					Port:   intPtr(0),
+					Relays: []string{"lh-lowmtu"},
+				},
+			},
+		}
+
+		cnWorker, err := CompileNode(topo, "worker-c", CompileOptions{})
+		if err != nil {
+			t.Fatalf("CompileNode(worker-c): %v", err)
+		}
+		docWorker := mustParseYAMLMap(t, cnWorker.NebulaYAML)
+		relays := toStrings(t, docWorker["relay"].(map[string]any)["relays"])
+		// Same-DC low_mtu am_relay (10.100.0.11) is included first, blocked peer (10.100.0.12) skipped,
+		// normal bootstrap lighthouse (10.100.0.1) included, low_mtu bootstrap lighthouse (10.100.0.2) excluded.
+		if len(relays) != 2 || relays[0] != "10.100.0.11" || relays[1] != "10.100.0.1" {
+			t.Fatalf("expected auto relays [10.100.0.11 10.100.0.1], got %v", relays)
+		}
+
+		// Explicit node.relays can still reference a low_mtu lighthouse.
+		cnExp, err := CompileNode(topo, "worker-explicit", CompileOptions{})
+		if err != nil {
+			t.Fatalf("CompileNode(worker-explicit): %v", err)
+		}
+		docExp := mustParseYAMLMap(t, cnExp.NebulaYAML)
+		expRelays := toStrings(t, docExp["relay"].(map[string]any)["relays"])
+		if len(expRelays) != 1 || expRelays[0] != "10.100.0.2" {
+			t.Fatalf("expected explicit relay [10.100.0.2], got %v", expRelays)
+		}
+	})
+
+	t.Run("bind_host local_allow_list, roster LAN-first ordering, and private-only nodirect local_allow_list", func(t *testing.T) {
+		topo := makeRealisticTopology()
+		// gw-eu-1 has both LANEndpoints (192.0.2.10:4242) and PublicEndpoints (203.0.113.10:4242).
+		// Give it a BindHost and check both local_allow_list and roster ordering.
+		topo.Nodes[0].BindHost = "203.0.113.10"
+		// Give srv-dc1-1 both private (RFC1918, CGNAT, link-local, ULA) and public nodirect_cidrs.
+		topo.Nodes[2].NoDirectCIDRs = []string{
+			"192.168.10.0/24",
+			"100.64.0.0/10",
+			"169.254.1.0/24",
+			"fd00:1::/48",
+			"192.0.2.0/24",
+			"203.0.113.0/24",
+		}
+		topo.Nodes[2].NoDirectHideLocal = boolPtr(true)
+
+		cnGW1, err := CompileNode(topo, "gw-eu-1", CompileOptions{})
+		if err != nil {
+			t.Fatalf("CompileNode(gw-eu-1): %v", err)
+		}
+		docGW1 := mustParseYAMLMap(t, cnGW1.NebulaYAML)
+		lhGW1 := docGW1["lighthouse"].(map[string]any)
+
+		// 1. bind_host locks local_allow_list to <bind_host>/32: true, 0.0.0.0/0: false, ::/0: false.
+		locGW1 := lhGW1["local_allow_list"].(map[string]any)
+		if locGW1["203.0.113.10/32"] != true || locGW1["0.0.0.0/0"] != false || locGW1["::/0"] != false {
+			t.Fatalf("unexpected bind_host local_allow_list: %v", locGW1)
+		}
+
+		// 2. lighthouse.roster lists LANEndpoints before PublicEndpoints.
+		roster := lhGW1["roster"].([]any)
+		if len(roster) < 1 {
+			t.Fatalf("expected non-empty lighthouse.roster")
+		}
+		firstRoster := roster[0].(map[string]any)
+		if firstRoster["vpn"] != "10.100.0.1" {
+			t.Fatalf("expected first roster entry vpn=10.100.0.1, got %v", firstRoster)
+		}
+		rosterAddrs := toStrings(t, firstRoster["addrs"])
+		if len(rosterAddrs) != 2 || rosterAddrs[0] != "192.0.2.10:4242" || rosterAddrs[1] != "203.0.113.10:4242" {
+			t.Fatalf("expected LAN endpoint before public endpoint in roster, got %v", rosterAddrs)
+		}
+
+		// 3. Public nodirect_cidrs stay out of local_allow_list, private/CGNAT/ULA/link-local enter it,
+		// while ALL nodirect_cidrs enter remote_allow_list.
+		cnSrv, err := CompileNode(topo, "srv-dc1-1", CompileOptions{})
+		if err != nil {
+			t.Fatalf("CompileNode(srv-dc1-1): %v", err)
+		}
+		docSrv := mustParseYAMLMap(t, cnSrv.NebulaYAML)
+		lhSrv := docSrv["lighthouse"].(map[string]any)
+		locSrv := lhSrv["local_allow_list"].(map[string]any)
+		remSrv := lhSrv["remote_allow_list"].(map[string]any)
+
+		for _, priv := range []string{"192.168.10.0/24", "100.64.0.0/10", "169.254.1.0/24", "fd00:1::/48"} {
+			if locSrv[priv] != false {
+				t.Fatalf("expected private nodirect_cidr %s in local_allow_list, got %v", priv, locSrv)
+			}
+			if remSrv[priv] != false {
+				t.Fatalf("expected private nodirect_cidr %s in remote_allow_list, got %v", priv, remSrv)
+			}
+		}
+		for _, pub := range []string{"192.0.2.0/24", "203.0.113.0/24"} {
+			if _, leaked := locSrv[pub]; leaked {
+				t.Fatalf("public nodirect_cidr %s must NOT be in local_allow_list: %v", pub, locSrv)
+			}
+			if remSrv[pub] != false {
+				t.Fatalf("expected public nodirect_cidr %s in remote_allow_list, got %v", pub, remSrv)
+			}
+		}
+
+		// 4. When ipv6_disabled is false and bind_host is set, ::/0 is omitted while <bind_host>/32 and 0.0.0.0/0 are emitted.
+		topo.Network.IPv6Disabled = boolPtr(false)
+		cnGW1NoIPv6Flag, err := CompileNode(topo, "gw-eu-1", CompileOptions{})
+		if err != nil {
+			t.Fatalf("CompileNode(gw-eu-1 ipv6_disabled=false): %v", err)
+		}
+		locNoIPv6Flag := mustParseYAMLMap(t, cnGW1NoIPv6Flag.NebulaYAML)["lighthouse"].(map[string]any)["local_allow_list"].(map[string]any)
+		if locNoIPv6Flag["203.0.113.10/32"] != true || locNoIPv6Flag["0.0.0.0/0"] != false {
+			t.Fatalf("unexpected local_allow_list with ipv6_disabled=false: %v", locNoIPv6Flag)
+		}
+		if _, hasV6 := locNoIPv6Flag["::/0"]; hasV6 {
+			t.Fatalf("did not expect ::/0 in local_allow_list when ipv6_disabled=false: %v", locNoIPv6Flag)
+		}
+	})
 }
 
 func mustParseYAMLMap(t *testing.T, raw string) map[string]any {

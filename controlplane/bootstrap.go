@@ -391,13 +391,6 @@ func (m *BootstrapManager) Enroll(ctx context.Context, req EnrollRequest) (*Enro
 	if compileOpts.IssuedAt.IsZero() {
 		compileOpts.IssuedAt = now
 	}
-	if compileOpts.InlinePKI == nil && compileOpts.InlinePKIByNode == nil {
-		compileOpts.InlinePKI = &InlinePKIMaterial{
-			CA:         caPEM,
-			Cert:       certPEM,
-			IssuerCert: issuerPEM,
-		}
-	}
 
 	compiled, err := CompileNode(topo, node.ID, compileOpts)
 	if err != nil {

@@ -57,6 +57,7 @@ type ControlPlaneRuntimeConfig struct {
 	UpstreamReleasesURL   string
 	CACert                string
 	CAKey                 string
+	RootCACert            string
 }
 
 // SyncAgentRuntimeConfig configures the in-mesh Control Plane config sync and cert renewal agent.
@@ -156,6 +157,9 @@ func parseControlPlaneRuntimeConfig(c *config.C) (ControlPlaneRuntimeConfig, err
 	if cfg.CAKey, err = parseRuntimeString(c, "control_plane.ca_key", ""); err != nil {
 		return cfg, err
 	}
+	if cfg.RootCACert, err = parseRuntimeString(c, "control_plane.root_ca_cert", ""); err != nil {
+		return cfg, err
+	}
 
 	if !cfg.Enabled {
 		return cfg, nil
@@ -199,8 +203,11 @@ func parseControlPlaneRuntimeConfig(c *config.C) (ControlPlaneRuntimeConfig, err
 	if (cfg.CACert != "") != (cfg.CAKey != "") {
 		return cfg, errors.New("control_plane.ca_cert and control_plane.ca_key must both be configured together")
 	}
+	if cfg.RootCACert != "" && cfg.CACert == "" {
+		return cfg, errors.New("control_plane.root_ca_cert requires control_plane.ca_cert and control_plane.ca_key")
+	}
 	if cfg.CACert != "" && cfg.CAKey != "" {
-		if _, _, _, err := newNebulaCACertSignerAndRenewer(cfg.CACert, cfg.CAKey); err != nil {
+		if _, _, _, err := newNebulaCACertSignerAndRenewer(cfg.CACert, cfg.CAKey, cfg.RootCACert); err != nil {
 			return cfg, fmt.Errorf("control_plane CA configuration: %w", err)
 		}
 	}
@@ -313,6 +320,239 @@ func newNebulaConfigValidator(buildVersion string) controlplane.ConfigValidator 
 	}
 }
 
+func newControlPlaneConfigValidator(buildVersion string) controlplane.ConfigValidator {
+	discardLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	return func(rawYAML string) error {
+		vc := config.NewC(discardLogger)
+		if err := vc.LoadString(rawYAML); err != nil {
+			return err
+		}
+		if err := substituteRemotePKIForValidation(vc); err != nil {
+			return err
+		}
+		_, err := Main(vc, true, buildVersion, discardLogger, nil)
+		return err
+	}
+}
+
+func isInlinePEMString(s string) bool {
+	return strings.Contains(s, "-----BEGIN ")
+}
+
+func nonInlineFileExists(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" || isInlinePEMString(trimmed) {
+		return false
+	}
+	info, err := os.Stat(trimmed)
+	return err == nil && !info.IsDir()
+}
+
+func extractValidationOverlayNetworks(vc *config.C) []netip.Prefix {
+	var addrs []netip.Addr
+	addFromListen := func(key string) {
+		raw, ok := vc.Get(key).(string)
+		if !ok {
+			return
+		}
+		host, _, err := net.SplitHostPort(strings.TrimSpace(raw))
+		if err != nil || host == "" {
+			return
+		}
+		ip, err := netip.ParseAddr(host)
+		if err != nil || !ip.IsValid() || ip.IsUnspecified() || ip.Is4In6() || ip.Zone() != "" {
+			return
+		}
+		ip = ip.Unmap()
+		if !slices.Contains(addrs, ip) {
+			addrs = append(addrs, ip)
+		}
+	}
+
+	addFromListen("status.listen")
+	addFromListen("egress_proxy.listen")
+
+	if len(addrs) == 0 {
+		return []netip.Prefix{netip.MustParsePrefix("10.255.255.1/24")}
+	}
+	out := make([]netip.Prefix, 0, len(addrs))
+	for _, ip := range addrs {
+		bits := 24
+		if ip.Is6() {
+			bits = 128
+		}
+		out = append(out, netip.PrefixFrom(ip, bits))
+	}
+	return out
+}
+
+func synthesizeEphemeralNebulaPKI(networks, unsafeNetworks []netip.Prefix) (caPEM, leafCertPEM, leafKeyPEM string, err error) {
+	now := time.Now().UTC().Round(time.Second)
+	caPub, caPriv, err := cert.GenerateSigningKeypair(cert.Curve_CURVE25519)
+	if err != nil {
+		return "", "", "", fmt.Errorf("generate ephemeral validation CA keypair: %w", err)
+	}
+	caCert, err := (&cert.TBSCertificate{
+		Version:   cert.Version2,
+		Name:      "validation-ephemeral-ca",
+		NotBefore: now.Add(-time.Hour),
+		NotAfter:  now.Add(24 * time.Hour),
+		PublicKey: caPub,
+		IsCA:      true,
+		Curve:     cert.Curve_CURVE25519,
+	}).Sign(nil, cert.Curve_CURVE25519, caPriv)
+	if err != nil {
+		return "", "", "", fmt.Errorf("sign ephemeral validation CA: %w", err)
+	}
+	caBytes, err := caCert.MarshalPEM()
+	if err != nil {
+		return "", "", "", fmt.Errorf("marshal ephemeral validation CA: %w", err)
+	}
+
+	leafPub, leafPriv, err := cert.GenerateKeypair(cert.Curve_CURVE25519)
+	if err != nil {
+		return "", "", "", fmt.Errorf("generate ephemeral validation leaf keypair: %w", err)
+	}
+	leafCert, err := (&cert.TBSCertificate{
+		Version:        cert.Version2,
+		Name:           "validation-ephemeral-node",
+		Networks:       networks,
+		UnsafeNetworks: unsafeNetworks,
+		NotBefore:      now.Add(-time.Minute),
+		NotAfter:       now.Add(time.Hour),
+		PublicKey:      leafPub,
+		IsCA:           false,
+		Curve:          cert.Curve_CURVE25519,
+	}).Sign(caCert, cert.Curve_CURVE25519, caPriv)
+	if err != nil {
+		return "", "", "", fmt.Errorf("sign ephemeral validation leaf: %w", err)
+	}
+	leafBytes, err := leafCert.MarshalPEM()
+	if err != nil {
+		return "", "", "", fmt.Errorf("marshal ephemeral validation leaf: %w", err)
+	}
+	leafKeyBytes := cert.MarshalPrivateKeyToPEM(cert.Curve_CURVE25519, leafPriv)
+	return string(caBytes), string(leafBytes), string(leafKeyBytes), nil
+}
+
+func synthesizeEphemeralPhoneVPNIssuer() (rootCAPEM, subCAPEM, subCAKeyPEM string, err error) {
+	now := time.Now().UTC().Round(time.Second)
+	rootPub, rootPriv, err := cert.GenerateSigningKeypair(cert.Curve_CURVE25519)
+	if err != nil {
+		return "", "", "", fmt.Errorf("generate ephemeral phone validation root CA keypair: %w", err)
+	}
+	rootCA, err := (&cert.TBSCertificate{
+		Version:   cert.Version2,
+		Name:      "validation-ephemeral-phone-root-ca",
+		NotBefore: now.Add(-time.Hour),
+		NotAfter:  now.Add(48 * time.Hour),
+		PublicKey: rootPub,
+		IsCA:      true,
+		Curve:     cert.Curve_CURVE25519,
+	}).Sign(nil, cert.Curve_CURVE25519, rootPriv)
+	if err != nil {
+		return "", "", "", fmt.Errorf("sign ephemeral phone validation root CA: %w", err)
+	}
+	rootBytes, err := rootCA.MarshalPEM()
+	if err != nil {
+		return "", "", "", fmt.Errorf("marshal ephemeral phone validation root CA: %w", err)
+	}
+
+	subPub, subPriv, err := cert.GenerateSigningKeypair(cert.Curve_CURVE25519)
+	if err != nil {
+		return "", "", "", fmt.Errorf("generate ephemeral phone validation sub-CA keypair: %w", err)
+	}
+	subCA, err := (&cert.TBSCertificate{
+		Version:   cert.Version2,
+		Name:      "validation-ephemeral-phone-sub-ca",
+		NotBefore: now.Add(-time.Minute),
+		NotAfter:  now.Add(24 * time.Hour),
+		PublicKey: subPub,
+		IsCA:      true,
+		Curve:     cert.Curve_CURVE25519,
+	}).Sign(rootCA, cert.Curve_CURVE25519, rootPriv)
+	if err != nil {
+		return "", "", "", fmt.Errorf("sign ephemeral phone validation sub-CA: %w", err)
+	}
+	subBytes, err := subCA.MarshalPEM()
+	if err != nil {
+		return "", "", "", fmt.Errorf("marshal ephemeral phone validation sub-CA: %w", err)
+	}
+	subKeyBytes := cert.MarshalSigningPrivateKeyToPEM(cert.Curve_CURVE25519, subPriv)
+	return string(rootBytes), string(subBytes), string(subKeyBytes), nil
+}
+
+func substituteRemotePKIForValidation(vc *config.C) error {
+	if pkiMap, ok := vc.Settings["pki"].(map[string]any); ok {
+		caStr, _ := pkiMap["ca"].(string)
+		certStr, _ := pkiMap["cert"].(string)
+		keyStr, _ := pkiMap["key"].(string)
+		issuerStr, _ := pkiMap["issuer_cert"].(string)
+
+		caTrim := strings.TrimSpace(caStr)
+		certTrim := strings.TrimSpace(certStr)
+		keyTrim := strings.TrimSpace(keyStr)
+		issuerTrim := strings.TrimSpace(issuerStr)
+
+		needsSynth := caTrim != "" && certTrim != "" && keyTrim != "" && (
+			!isInlinePEMString(keyTrim) ||
+				(!isInlinePEMString(caTrim) && !nonInlineFileExists(caTrim)) ||
+				(!isInlinePEMString(certTrim) && !nonInlineFileExists(certTrim)) ||
+				(issuerTrim != "" && !isInlinePEMString(issuerTrim) && !nonInlineFileExists(issuerTrim)))
+		if needsSynth {
+			networks := extractValidationOverlayNetworks(vc)
+			var unsafeNetworks []netip.Prefix
+			if exitNatEnabled, err := parseExitNatBool(vc, "exit_nat.enabled", false); err == nil && exitNatEnabled {
+				unsafeNetworks = []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}
+			}
+			caPEM, leafPEM, keyPEM, err := synthesizeEphemeralNebulaPKI(networks, unsafeNetworks)
+			if err != nil {
+				return err
+			}
+			pkiMap["ca"] = caPEM
+			pkiMap["cert"] = leafPEM
+			pkiMap["key"] = keyPEM
+			delete(pkiMap, "issuer_cert")
+		}
+	}
+
+	if pvMap, ok := vc.Settings["phone_vpn"].(map[string]any); ok {
+		rootStr, _ := pvMap["root_ca_cert"].(string)
+		issuerStr, _ := pvMap["issuer_cert"].(string)
+		keyStr, _ := pvMap["issuer_key"].(string)
+		peerStr, _ := pvMap["peer_ca_cert"].(string)
+
+		missingFile := func(s string) bool {
+			t := strings.TrimSpace(s)
+			return t != "" && !isInlinePEMString(t) && !nonInlineFileExists(t)
+		}
+		chainNeedsSynth := missingFile(rootStr) || missingFile(issuerStr) || missingFile(keyStr)
+		peerNeedsSynth := missingFile(peerStr)
+		if chainNeedsSynth || peerNeedsSynth {
+			rootPEM, subPEM, subKeyPEM, err := synthesizeEphemeralPhoneVPNIssuer()
+			if err != nil {
+				return err
+			}
+			if chainNeedsSynth {
+				if strings.TrimSpace(rootStr) != "" {
+					pvMap["root_ca_cert"] = rootPEM
+				}
+				if strings.TrimSpace(issuerStr) != "" {
+					pvMap["issuer_cert"] = subPEM
+				}
+				if strings.TrimSpace(keyStr) != "" {
+					pvMap["issuer_key"] = subKeyPEM
+				}
+			}
+			if peerNeedsSynth {
+				pvMap["peer_ca_cert"] = rootPEM
+			}
+		}
+	}
+
+	return nil
+}
+
 func readPEMOrFile(input string) ([]byte, error) {
 	trimmed := strings.TrimSpace(input)
 	if trimmed == "" {
@@ -404,18 +644,37 @@ func resolveNodeCertAttrs(topo *controlplane.Topology, node *controlplane.NodeSp
 	}, nil
 }
 
+func parseCertificateBundle(raw []byte) ([]cert.Certificate, error) {
+	var certs []cert.Certificate
+	rem := raw
+	for len(bytes.TrimSpace(rem)) > 0 {
+		c, rest, err := cert.UnmarshalCertificateFromPEM(rem)
+		if err != nil {
+			return nil, err
+		}
+		certs = append(certs, c)
+		rem = rest
+	}
+	if len(certs) == 0 {
+		return nil, errors.New("no certificates found in PEM")
+	}
+	return certs, nil
+}
+
 func newNebulaCACertSignerAndRenewer(
 	caCertInput string,
 	caKeyInput string,
+	rootCACertInput string,
 ) (controlplane.CertSigner, controlplane.CertRenewer, func(*ecdh.PrivateKey) controlplane.ProofVerifier, error) {
 	rawCACert, err := readPEMOrFile(caCertInput)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("read CA certificate: %w", err)
 	}
-	caCert, _, err := cert.UnmarshalCertificateFromPEM(rawCACert)
+	caBundle, err := parseCertificateBundle(rawCACert)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("parse CA certificate: %w", err)
 	}
+	caCert := caBundle[0]
 	if !caCert.IsCA() {
 		return nil, nil, nil, errors.New("signing certificate is not a CA")
 	}
@@ -434,12 +693,78 @@ func newNebulaCACertSignerAndRenewer(
 	if caCert.Expired(time.Now()) {
 		return nil, nil, nil, errors.New("CA certificate is expired")
 	}
-	caPEMBytes, err := caCert.MarshalPEM()
+	signingCAPEMBytes, err := caCert.MarshalPEM()
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("marshal CA certificate: %w", err)
 	}
-	caPEM := string(caPEMBytes)
+	signingCAPEM := string(signingCAPEMBytes)
 	isSubCA := strings.TrimSpace(caCert.Issuer()) != ""
+
+	var (
+		caPEM     string
+		issuerOut string
+	)
+	if !isSubCA {
+		if strings.TrimSpace(rootCACertInput) != "" {
+			rawRoot, err := readPEMOrFile(rootCACertInput)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("read root CA certificate: %w", err)
+			}
+			rootCert, rootRest, err := cert.UnmarshalCertificateFromPEM(rawRoot)
+			if err != nil || len(bytes.TrimSpace(rootRest)) > 0 {
+				return nil, nil, nil, fmt.Errorf("parse root CA certificate: %w", err)
+			}
+			if !rootCert.IsCA() || strings.TrimSpace(rootCert.Issuer()) != "" {
+				return nil, nil, nil, errors.New("control_plane.root_ca_cert must be a self-signed root CA certificate")
+			}
+			if rootCert.Expired(time.Now()) {
+				return nil, nil, nil, errors.New("root CA certificate is expired")
+			}
+		}
+		caPEM = signingCAPEM
+		issuerOut = ""
+	} else {
+		var rootCert cert.Certificate
+		if strings.TrimSpace(rootCACertInput) != "" {
+			rawRoot, err := readPEMOrFile(rootCACertInput)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("read root CA certificate: %w", err)
+			}
+			rc, rootRest, err := cert.UnmarshalCertificateFromPEM(rawRoot)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("parse root CA certificate: %w", err)
+			}
+			if len(bytes.TrimSpace(rootRest)) > 0 {
+				return nil, nil, nil, errors.New("control_plane.root_ca_cert must contain a single root CA certificate")
+			}
+			if !rc.IsCA() || strings.TrimSpace(rc.Issuer()) != "" {
+				return nil, nil, nil, errors.New("control_plane.root_ca_cert must be a self-signed root CA certificate")
+			}
+			rootCert = rc
+		} else {
+			for _, candidate := range caBundle[1:] {
+				if candidate.IsCA() && strings.TrimSpace(candidate.Issuer()) == "" && caCert.CheckSignature(candidate.PublicKey()) {
+					rootCert = candidate
+					break
+				}
+			}
+			if rootCert == nil {
+				return nil, nil, nil, errors.New("subordinate CA requires control_plane.root_ca_cert or a multi-cert ca_cert bundle containing the signing self-signed root CA")
+			}
+		}
+		if rootCert.Expired(time.Now()) {
+			return nil, nil, nil, errors.New("root CA certificate is expired")
+		}
+		if !caCert.CheckSignature(rootCert.PublicKey()) {
+			return nil, nil, nil, errors.New("subordinate CA certificate signature does not match root CA")
+		}
+		rootCAPEMBytes, err := rootCert.MarshalPEM()
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("marshal root CA certificate: %w", err)
+		}
+		caPEM = string(rootCAPEMBytes)
+		issuerOut = signingCAPEM
+	}
 
 	mint := func(topo *controlplane.Topology, node *controlplane.NodeSpec, pubKeyPEM []byte) (string, string, string, time.Time, error) {
 		now := time.Now().UTC()
@@ -518,10 +843,6 @@ func newNebulaCACertSignerAndRenewer(
 		certPEMBytes, err := signed.MarshalPEM()
 		if err != nil {
 			return "", "", "", time.Time{}, fmt.Errorf("marshal signed certificate: %w", err)
-		}
-		issuerOut := ""
-		if isSubCA {
-			issuerOut = caPEM
 		}
 		return string(certPEMBytes), caPEM, issuerOut, notAfter, nil
 	}
@@ -682,6 +1003,7 @@ func wireControlPlaneRuntime(
 				"control_plane.upstream_releases_url",
 				"control_plane.ca_cert",
 				"control_plane.ca_key",
+				"control_plane.root_ca_cert",
 			)
 		})
 
@@ -778,7 +1100,7 @@ func resolveOrCreateSigningKey(keyPath string) (ed25519.PrivateKey, error) {
 
 func buildControlPlaneServer(cpCfg ControlPlaneRuntimeConfig, buildVersion string) (*controlplane.Server, error) {
 	store := controlplane.NewStore(cpCfg.TopologyPath)
-	validator := newNebulaConfigValidator(buildVersion)
+	validator := newControlPlaneConfigValidator(buildVersion)
 	signingKey, err := resolveOrCreateSigningKey(cpCfg.SigningKeyPath)
 	if err != nil {
 		return nil, err
@@ -802,7 +1124,7 @@ func buildControlPlaneServer(cpCfg ControlPlaneRuntimeConfig, buildVersion strin
 		proofVerifierFactory func(*ecdh.PrivateKey) controlplane.ProofVerifier
 	)
 	if cpCfg.CACert != "" && cpCfg.CAKey != "" {
-		signer, renewer, proofVerifierFactory, err = newNebulaCACertSignerAndRenewer(cpCfg.CACert, cpCfg.CAKey)
+		signer, renewer, proofVerifierFactory, err = newNebulaCACertSignerAndRenewer(cpCfg.CACert, cpCfg.CAKey, cpCfg.RootCACert)
 		if err != nil {
 			return nil, fmt.Errorf("initialize CA issuer: %w", err)
 		}

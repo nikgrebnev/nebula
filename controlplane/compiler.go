@@ -330,7 +330,7 @@ func compileNodeValidated(topo *Topology, nodeID string, opts CompileOptions) (*
 
 	// 12. firewall
 	inRules, outRules := collectNodeFirewallRules(topo, rn)
-	if len(rn.FirewallPolicies) == 0 && len(outRules) == 0 && !rn.FirewallReplaceOutbound {
+	if len(outRules) == 0 && !rn.FirewallReplaceOutbound {
 		outRules = []FirewallRule{{Port: "any", Proto: "any", Host: "any"}}
 	}
 	cfg["firewall"] = buildFirewallSection(topo, rn, inRules, outRules)
@@ -972,6 +972,18 @@ func buildLighthouseSection(topo *Topology, rn *resolvedNode, hosts, syncWith []
 	if ipv6Disabled {
 		localAllow["::/0"] = false
 	}
+	if bh := strings.TrimSpace(rn.BindHost); bh != "" {
+		if addr, err := netip.ParseAddr(bh); err == nil && !addr.IsUnspecified() {
+			addr = addr.Unmap()
+			localAllow["0.0.0.0/0"] = false
+			if addr.Is4() {
+				localAllow[netip.PrefixFrom(addr, 32).String()] = true
+			} else if addr.Is6() {
+				localAllow["::/0"] = false
+				localAllow[netip.PrefixFrom(addr, 128).String()] = true
+			}
+		}
+	}
 	if rn.HidePrivate {
 		localAllow["10.0.0.0/8"] = false
 		localAllow["172.16.0.0/12"] = false
@@ -979,7 +991,9 @@ func buildLighthouseSection(topo *Topology, rn *resolvedNode, hosts, syncWith []
 	}
 	if rn.NoDirectHideLocal {
 		for _, cidr := range rn.NoDirectCIDRs {
-			localAllow[cidr] = false
+			if isLocalScopeCIDR(cidr) {
+				localAllow[cidr] = false
+			}
 		}
 	}
 	if len(localAllow) > 0 {
@@ -1034,11 +1048,26 @@ func buildLighthouseSection(topo *Topology, rn *resolvedNode, hosts, syncWith []
 	return lh
 }
 
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+func isLocalScopeCIDR(raw string) bool {
+	p, err := netip.ParsePrefix(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	p = p.Masked()
+	addr := p.Addr().Unmap()
+	if addr.IsPrivate() || addr.IsLinkLocalUnicast() {
+		return true
+	}
+	return addr.Is4() && cgnatPrefix.Contains(addr) && p.Bits() >= cgnatPrefix.Bits()
+}
+
 func buildLighthouseRoster(bootstrapLHs []*resolvedNode) []map[string]any {
 	out := make([]map[string]any, 0, len(bootstrapLHs))
 	for _, lh := range bootstrapLHs {
 		var literalAddrs []string
-		for _, ep := range appendUniqueStrings(slices.Clone(lh.Node.PublicEndpoints), lh.Node.LANEndpoints) {
+		for _, ep := range appendUniqueStrings(slices.Clone(lh.Node.LANEndpoints), lh.Node.PublicEndpoints) {
 			if ap, err := netip.ParseAddrPort(strings.TrimSpace(ep)); err == nil {
 				literalAddrs = append(literalAddrs, ap.String())
 			}
@@ -1254,7 +1283,7 @@ func resolveNodeRelays(topo *Topology, rn *resolvedNode, resolvedAll map[string]
 		out = append(out, ipStr)
 	}
 
-	// 1. Non-low_mtu same-DC am_relay peers (sorted by VPN IP).
+	// 1. Same-DC am_relay peers (sorted by VPN IP), including low_mtu peers.
 	if rn.DC != "" {
 		var sameDC []*resolvedNode
 		for i := range topo.Nodes {
@@ -1263,7 +1292,7 @@ func resolveNodeRelays(topo *Topology, rn *resolvedNode, resolvedAll map[string]
 				continue
 			}
 			orn := resolvedAll[other.ID]
-			if orn.AmRelay && !orn.LowMTU && orn.DC == rn.DC {
+			if orn.AmRelay && orn.DC == rn.DC {
 				sameDC = append(sameDC, orn)
 			}
 		}
@@ -1273,9 +1302,9 @@ func resolveNodeRelays(topo *Topology, rn *resolvedNode, resolvedAll map[string]
 		}
 	}
 
-	// 2. Bootstrap lighthouses with am_relay not blocked by nodirect.
+	// 2. Non-low_mtu bootstrap lighthouses with am_relay not blocked by nodirect.
 	for _, lh := range bootstrapLHs {
-		if lh.AmRelay {
+		if lh.AmRelay && !lh.LowMTU {
 			addCandidate(lh)
 		}
 	}

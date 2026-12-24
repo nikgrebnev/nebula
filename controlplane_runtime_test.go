@@ -261,7 +261,7 @@ func TestControlPlaneRuntimeRealCACertSignerAndRenewer(t *testing.T) {
 	require.NoError(t, os.WriteFile(caCertPath, caPEM, 0o644))
 	require.NoError(t, os.WriteFile(caKeyPath, caKeyPEM, 0o600))
 
-	signer, renewer, verifierFactory, err := newNebulaCACertSignerAndRenewer(caCertPath, caKeyPath)
+	signer, renewer, verifierFactory, err := newNebulaCACertSignerAndRenewer(caCertPath, caKeyPath, "")
 	require.NoError(t, err)
 
 	topo := &controlplane.Topology{
@@ -368,7 +368,8 @@ func TestControlPlaneRuntimeRealCACertSignerAndRenewer(t *testing.T) {
 	assert.True(t, renewed.CheckSignature(caCert.PublicKey()))
 	assert.Equal(t, renewPub, renewed.PublicKey())
 
-	// Sub-CA signer returns issuerPEM == Sub-CA PEM.
+	// Sub-CA without a self-signed Root CA MUST be rejected, while Sub-CA + root_ca_cert
+	// (or multi-cert PEM bundle) returns caPEM=RootCA, issuerPEM=SubCA and verifies via CAPool.
 	rawRootPriv, _, _, err := cert.UnmarshalSigningPrivateKeyFromPEM(caKeyPEM)
 	require.NoError(t, err)
 	subPub, subPriv, err := cert.GenerateSigningKeypair(cert.Curve_CURVE25519)
@@ -387,15 +388,168 @@ func TestControlPlaneRuntimeRealCACertSignerAndRenewer(t *testing.T) {
 	subCAPEM, err := subCA.MarshalPEM()
 	require.NoError(t, err)
 	subCAKeyPEM := cert.MarshalSigningPrivateKeyToPEM(cert.Curve_CURVE25519, subPriv)
-	subSigner, _, _, err := newNebulaCACertSignerAndRenewer(string(subCAPEM), string(subCAKeyPEM))
+
+	_, _, _, err = newNebulaCACertSignerAndRenewer(string(subCAPEM), string(subCAKeyPEM), "")
+	require.Error(t, err)
+
+	subSigner, _, _, err := newNebulaCACertSignerAndRenewer(string(subCAPEM), string(subCAKeyPEM), string(caPEM))
 	require.NoError(t, err)
-	_, _, gotIssuerPEM, err := subSigner(context.Background(), topo, &controlplane.NodeSpec{
+	subLeafCertPEM, gotCAPEM, gotIssuerPEM, err := subSigner(context.Background(), topo, &controlplane.NodeSpec{
 		ID:    "client-1",
 		Name:  "client-1",
 		VPNIP: "10.100.0.21",
 	}, leafPubPEM)
 	require.NoError(t, err)
+	assert.Equal(t, string(caPEM), gotCAPEM)
 	assert.Equal(t, string(subCAPEM), gotIssuerPEM)
+
+	caPool := cert.NewCAPool()
+	parsedRootCA, _, err := cert.UnmarshalCertificateFromPEM([]byte(gotCAPEM))
+	require.NoError(t, err)
+	require.NoError(t, caPool.AddCA(parsedRootCA))
+	parsedLeaf, _, err := cert.UnmarshalCertificateFromPEM([]byte(subLeafCertPEM))
+	require.NoError(t, err)
+	parsedIssuer, _, err := cert.UnmarshalCertificateFromPEM([]byte(gotIssuerPEM))
+	require.NoError(t, err)
+	_, err = caPool.VerifyCertificateChain(time.Now().UTC(), parsedLeaf, parsedIssuer)
+	require.NoError(t, err)
+
+	// Multi-cert bundle in ca_cert (Sub-CA followed by Root CA) also works without root_ca_cert.
+	bundleSigner, _, _, err := newNebulaCACertSignerAndRenewer(string(subCAPEM)+"\n"+string(caPEM), string(subCAKeyPEM), "")
+	require.NoError(t, err)
+	_, bundleCAPEM, bundleIssuerPEM, err := bundleSigner(context.Background(), topo, &controlplane.NodeSpec{
+		ID:    "client-1",
+		Name:  "client-1",
+		VPNIP: "10.100.0.21",
+	}, leafPubPEM)
+	require.NoError(t, err)
+	assert.Equal(t, string(caPEM), bundleCAPEM)
+	assert.Equal(t, string(subCAPEM), bundleIssuerPEM)
+
+	// parseControlPlaneRuntimeConfig accepts control_plane.root_ca_cert alongside Sub-CA.
+	subCertPath := filepath.Join(dir, "sub-ca.crt")
+	subKeyPath := filepath.Join(dir, "sub-ca.key")
+	require.NoError(t, os.WriteFile(subCertPath, subCAPEM, 0o644))
+	require.NoError(t, os.WriteFile(subKeyPath, subCAKeyPEM, 0o600))
+	subCPCfg := config.NewC(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	require.NoError(t, subCPCfg.LoadString(`
+control_plane:
+  enabled: true
+  ca_cert: `+subCertPath+`
+  ca_key: `+subKeyPath+`
+  root_ca_cert: `+caCertPath+`
+`))
+	parsedSubCP, err := parseControlPlaneRuntimeConfig(subCPCfg)
+	require.NoError(t, err)
+	assert.Equal(t, caCertPath, parsedSubCP.RootCACert)
+}
+
+func TestControlPlaneRuntimeConfigValidatorRemoteNodes(t *testing.T) {
+	validator := newControlPlaneConfigValidator("test-build")
+	localValidator := newNebulaConfigValidator("test-build")
+
+	topo := &controlplane.Topology{
+		Version: controlplane.SchemaVersion,
+		Rev:     1,
+		Network: controlplane.NetworkConfig{
+			Name:      "fleet-remote-validation",
+			CIDR:      "10.100.0.0/24",
+			DNSDomain: "mesh.example.org",
+		},
+		Defaults: controlplane.DefaultsConfig{
+			PKIDir: "/nonexistent/etc/nebula",
+			MeshDNS: &controlplane.MeshDNSSpec{
+				Enabled: boolPtr(true),
+				Listen:  "127.0.0.1:5353",
+			},
+		},
+		Nodes: []controlplane.NodeSpec{
+			{
+				ID:           "lh-1",
+				Name:         "lh-1",
+				VPNIP:        "10.100.0.1",
+				AmLighthouse: boolPtr(true),
+				BindHost:     "192.0.2.10",
+				Port:         intPtr(4242),
+			},
+			{
+				ID:          "exit-remote",
+				Name:        "exit-remote",
+				VPNIP:       "10.100.0.20",
+				CertSubnets: []string{"0.0.0.0/0"},
+				StatusPort:  intPtr(9090),
+				ExitNAT: &controlplane.ExitNATSpec{
+					Mode: "internet",
+				},
+				EgressProxy: &controlplane.EgressProxySpec{
+					Enabled: boolPtr(true),
+					Port:    1080,
+				},
+				PhoneVPN: &controlplane.PhoneVPNNodeOverride{
+					Enabled:    boolPtr(true),
+					StateFile:  "/nonexistent/var/lib/nebula/phones.json",
+					PoolCIDR:   "10.100.0.128/25",
+					RootCACert: "/nonexistent/etc/nebula/phone-root.crt",
+					IssuerCert: "/nonexistent/etc/nebula/phone-issuer.crt",
+					IssuerKey:  "/nonexistent/etc/nebula/phone-issuer.key",
+				},
+			},
+		},
+	}
+
+	compiled, err := controlplane.CompileNode(topo, "exit-remote", controlplane.CompileOptions{})
+	require.NoError(t, err)
+
+	// Local SyncAgent validator MUST fail because /nonexistent/etc/nebula/* does not exist on CP host.
+	require.Error(t, localValidator(compiled.NebulaYAML))
+
+	// Server-side ControlPlane validator MUST validate remote node YAML cleanly.
+	require.NoError(t, validator(compiled.NebulaYAML))
+
+	// Genuinely invalid Nebula configs MUST still be rejected by newControlPlaneConfigValidator.
+	baseRemoteYAML := `
+pki:
+  ca: /nonexistent/etc/nebula/ca.crt
+  cert: /nonexistent/etc/nebula/node.crt
+  key: /nonexistent/etc/nebula/node.key
+tun:
+  disabled: true
+listen:
+  host: 0.0.0.0
+  port: 4242
+`
+	require.NoError(t, validator(baseRemoteYAML))
+
+	badExitNat := baseRemoteYAML + `
+exit_nat:
+  enabled: true
+  allow_cidrs:
+    - not-a-cidr
+`
+	require.Error(t, validator(badExitNat))
+
+	badFirewall := baseRemoteYAML + `
+firewall:
+  inbound:
+    - port: not-a-port
+      proto: tcp
+      host: any
+`
+	require.Error(t, validator(badFirewall))
+
+	badUplinks := `
+pki:
+  ca: /nonexistent/etc/nebula/ca.crt
+  cert: /nonexistent/etc/nebula/node.crt
+  key: /nonexistent/etc/nebula/node.key
+tun:
+  disabled: true
+listen:
+  uplinks:
+    - host: 127.0.0.1
+      port: -1
+`
+	require.Error(t, validator(badUplinks))
 }
 
 func TestControlPlaneRuntimeLiveServerSyncAndMeshDNS(t *testing.T) {

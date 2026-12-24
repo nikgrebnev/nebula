@@ -531,8 +531,18 @@ func TestBootstrap_AtomicOneTimeEnrollAndRace(t *testing.T) {
 	if err := firstResp.InitialBundle.VerifyForNodeAt(pub, "example-mesh", "desktop-01", 0, now); err != nil {
 		t.Fatalf("bundle verification failed: %v", err)
 	}
-	if !strings.Contains(firstResp.InitialConfigYAML, "-----BEGIN NEBULA CERTIFICATE-----") {
-		t.Fatal("expected inline signed cert in InitialConfigYAML")
+	if strings.Contains(firstResp.InitialConfigYAML, "-----BEGIN NEBULA CERTIFICATE-----") {
+		t.Fatal("InitialConfigYAML should reference file paths, not mixed inline PEMs")
+	}
+	for _, wantPath := range []string{"/etc/nebula/ca.crt", "/etc/nebula/node.crt", "/etc/nebula/node.key"} {
+		if !strings.Contains(firstResp.InitialConfigYAML, wantPath) {
+			t.Fatalf("InitialConfigYAML missing %s:\n%s", wantPath, firstResp.InitialConfigYAML)
+		}
+	}
+	if !strings.Contains(firstResp.CertPEM, "-----BEGIN NEBULA CERTIFICATE-----") ||
+		!strings.Contains(firstResp.CACertPEM, "-----BEGIN NEBULA CERTIFICATE-----") ||
+		!strings.Contains(firstResp.IssuerCertPEM, "-----BEGIN NEBULA CERTIFICATE-----") {
+		t.Fatal("EnrollResponse missing expected PEM fields")
 	}
 
 	// 2. Failed Signer MUST leave token burned (no retry reuse).
