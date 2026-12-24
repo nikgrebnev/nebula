@@ -11,6 +11,7 @@ import (
 	"math"
 	"net/netip"
 	"strings"
+	"time"
 
 	"github.com/skip2/go-qrcode"
 	"github.com/slackhq/nebula/cert"
@@ -27,6 +28,7 @@ const (
 	phoneProfileMaxEndpoints         = 16
 	phoneProfileMaxExits             = 64
 	phoneProfileMaxRelays            = 64
+	phoneProfileMaxPeerCAs           = 4
 	phoneProfileMaxKeyBytes          = 4096
 	phoneProfileDefaultMTU           = 1280
 	phoneProfileDefaultQRSize        = 320
@@ -44,6 +46,7 @@ const (
 	ppTagLighthouse uint8 = 0x08
 	ppTagExit       uint8 = 0x09
 	ppTagRelay      uint8 = 0x0A
+	ppTagPeerCA     uint8 = 0x0B
 )
 
 // PhoneProfileLighthouse describes one lighthouse entry embedded in a phone QR profile.
@@ -75,6 +78,7 @@ type PhoneProfile struct {
 	Lighthouses       []PhoneProfileLighthouse
 	Exits             []PhoneProfileExit
 	Relays            []netip.Addr
+	PeerCACertPEM     string
 }
 
 // PhoneConfigOptions configures how RenderPhoneProfileConfigYAML renders a phone YAML config.
@@ -87,9 +91,10 @@ type PhoneConfigOptions struct {
 }
 
 type validatedPhoneProfileCerts struct {
-	rootCA cert.Certificate
-	issuer cert.Certificate
-	phone  cert.Certificate
+	rootCA  cert.Certificate
+	issuer  cert.Certificate
+	phone   cert.Certificate
+	peerCAs []cert.Certificate
 }
 
 func validatePhoneProfile(p *PhoneProfile) (validatedPhoneProfileCerts, error) {
@@ -219,16 +224,67 @@ func validatePhoneProfile(p *PhoneProfile) (validatedPhoneProfileCerts, error) {
 		}
 	}
 
+	if p.PeerCACertPEM != "" {
+		peerCAs, err := parseAndValidatePeerCACertsPEM(p.PeerCACertPEM)
+		if err != nil {
+			return out, err
+		}
+		out.peerCAs = peerCAs
+	}
+
 	out.rootCA = rootCA
 	out.issuer = issuerCert
 	out.phone = phoneCert
 	return out, nil
 }
 
+func parseAndValidatePeerCACertsPEM(rawPEM string) ([]cert.Certificate, error) {
+	if strings.TrimSpace(rawPEM) == "" {
+		return nil, errors.New("peer CA PEM must not be empty")
+	}
+
+	now := time.Now()
+	scanner := cert.NewPEMScanner(strings.NewReader(rawPEM))
+	var out []cert.Certificate
+	for i := 1; scanner.Scan(); i++ {
+		if len(out) >= phoneProfileMaxPeerCAs {
+			return nil, fmt.Errorf("too many peer CA certificates (> %d)", phoneProfileMaxPeerCAs)
+		}
+		c, rest, err := cert.UnmarshalCertificateFromPEM(scanner.Bytes())
+		if err != nil {
+			return nil, fmt.Errorf("invalid peer CA certificate %d: %w", i, err)
+		}
+		if len(bytes.TrimSpace(rest)) > 0 {
+			return nil, fmt.Errorf("invalid peer CA certificate %d: %w", i, cert.ErrInvalidPEMBlock)
+		}
+		if err := cert.CheckKnownCurve(c); err != nil {
+			return nil, fmt.Errorf("invalid peer CA certificate %d: %w", i, err)
+		}
+		if !c.IsCA() || c.Issuer() != "" {
+			return nil, fmt.Errorf("peer CA certificate %d (%s) must be a self-signed root CA", i, cert.QuoteName(c.Name()))
+		}
+		if !c.CheckSignature(c.PublicKey()) {
+			return nil, fmt.Errorf("peer CA certificate %d (%s): %w", i, cert.QuoteName(c.Name()), cert.ErrNotSelfSigned)
+		}
+		if c.Expired(now) {
+			return nil, fmt.Errorf("peer CA certificate %d (%s): %w", i, cert.QuoteName(c.Name()), cert.ErrExpired)
+		}
+		out = append(out, c)
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("error while unmarshaling peer CA certificates: %w: %w", cert.ErrInvalidPEMBlock, err)
+	}
+	if len(out) == 0 {
+		return nil, errors.New("no CA certificates found in peer CA PEM")
+	}
+	return out, nil
+}
+
 // EncodePhoneProfileQR encodes a PhoneProfile into a compact raw-deflate + base64url TLV payload
 // prefixed with "dabula1:".
 func EncodePhoneProfileQR(p *PhoneProfile) (string, error) {
-	if _, err := validatePhoneProfile(p); err != nil {
+	certs, err := validatePhoneProfile(p)
+	if err != nil {
 		return "", err
 	}
 
@@ -283,6 +339,14 @@ func EncodePhoneProfileQR(p *PhoneProfile) (string, error) {
 		appendTLV(&tlv, ppTagRelay, itemBuf.Bytes())
 	}
 
+	for _, peerCA := range certs.peerCAs {
+		peerRaw, err := peerCA.Marshal()
+		if err != nil {
+			return "", fmt.Errorf("marshal peer CA certificate: %w", err)
+		}
+		appendTLV(&tlv, ppTagPeerCA, append([]byte{uint8(peerCA.Version())}, peerRaw...))
+	}
+
 	if tlv.Len() > phoneProfileMaxDecompressed {
 		return "", fmt.Errorf("encoded phone profile exceeds max size (%d > %d)", tlv.Len(), phoneProfileMaxDecompressed)
 	}
@@ -332,6 +396,8 @@ func DecodePhoneProfileQR(qr string) (*PhoneProfile, error) {
 
 	p := &PhoneProfile{}
 	seenSingleton := make(map[uint8]bool, 7)
+	peerCACount := 0
+	var peerCABuf strings.Builder
 
 	off := 0
 	for off < len(raw) {
@@ -428,9 +494,30 @@ func DecodePhoneProfileQR(qr string) (*PhoneProfile, error) {
 				return nil, errors.New("invalid relay TLV")
 			}
 			p.Relays = append(p.Relays, r)
+		case ppTagPeerCA:
+			if peerCACount >= phoneProfileMaxPeerCAs {
+				return nil, errors.New("too many peer CA certs in phone profile")
+			}
+			if len(val) < 2 || len(val)-1 > cert.MaxCertificateSize {
+				return nil, errors.New("invalid peer CA cert TLV")
+			}
+			peerCA, err := cert.UnmarshalCertificate(cert.Version(val[0]), val[1:])
+			if err != nil {
+				return nil, fmt.Errorf("invalid peer CA cert TLV: %w", err)
+			}
+			peerPEM, err := peerCA.MarshalPEM()
+			if err != nil {
+				return nil, fmt.Errorf("marshal peer CA cert TLV: %w", err)
+			}
+			peerCABuf.Write(peerPEM)
+			peerCACount++
 		default:
 			return nil, fmt.Errorf("unknown TLV tag 0x%02x in phone profile", tag)
 		}
+	}
+
+	if peerCACount > 0 {
+		p.PeerCACertPEM = peerCABuf.String()
 	}
 
 	if _, err := validatePhoneProfile(p); err != nil {
@@ -553,9 +640,32 @@ func RenderPhoneProfileConfigYAML(p *PhoneProfile, opts PhoneConfigOptions) (str
 		vpnPanelCfg["state_dir"] = dir
 	}
 
+	var caPEMBuf strings.Builder
+	if len(certs.peerCAs) > 0 {
+		seenFP := make(map[string]struct{}, len(certs.peerCAs))
+		for _, peerCA := range certs.peerCAs {
+			fp, err := peerCA.Fingerprint()
+			if err != nil {
+				return "", fmt.Errorf("compute peer CA fingerprint: %w", err)
+			}
+			fp = strings.ToLower(fp)
+			if _, dup := seenFP[fp]; dup {
+				continue
+			}
+			seenFP[fp] = struct{}{}
+			peerPEM, err := peerCA.MarshalPEM()
+			if err != nil {
+				return "", fmt.Errorf("marshal peer CA PEM: %w", err)
+			}
+			caPEMBuf.Write(peerPEM)
+		}
+	} else {
+		caPEMBuf.Write(rootPEM)
+	}
+
 	doc := map[string]any{
 		"pki": map[string]any{
-			"ca":   string(rootPEM),
+			"ca":   caPEMBuf.String(),
 			"cert": string(phonePEM) + string(issuerPEM),
 			"key":  string(keyPEM),
 		},

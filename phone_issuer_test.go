@@ -726,3 +726,68 @@ func TestPhoneIssuer_RejectsPoolOutsideIssuerNetworks(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "outside issuer certificate networks")
 }
+
+func TestPhoneIssuer_PeerCACertConfigAndIssueWiring(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	root, _, subCA, subPriv, _, _, _ := makePhoneIssuerTestMaterials(t, cert.Curve_CURVE25519, now)
+
+	rootPEM, err := root.MarshalPEM()
+	require.NoError(t, err)
+	subPEM, err := subCA.MarshalPEM()
+	require.NoError(t, err)
+	subKeyPEM := cert.MarshalSigningPrivateKeyToPEM(subCA.Curve(), subPriv)
+
+	mainPub, mainPriv, err := cert.GenerateSigningKeypair(cert.Curve_CURVE25519)
+	require.NoError(t, err)
+	mainCA, err := (&cert.TBSCertificate{
+		Version: cert.Version2, Name: "fleet-main-ca",
+		Networks:  []netip.Prefix{netip.MustParsePrefix("10.99.0.0/16")},
+		NotBefore: now.Add(-24 * time.Hour), NotAfter: now.Add(3650 * 24 * time.Hour),
+		PublicKey: mainPub, IsCA: true, Curve: cert.Curve_CURVE25519,
+	}).Sign(nil, cert.Curve_CURVE25519, mainPriv)
+	require.NoError(t, err)
+	mainCAPEM, err := mainCA.MarshalPEM()
+	require.NoError(t, err)
+
+	peerPath := filepath.Join(t.TempDir(), "peer_ca.crt")
+	require.NoError(t, os.WriteFile(peerPath, mainCAPEM, 0600))
+
+	yamlCfg := fmt.Sprintf(`
+phone_vpn:
+  enabled: true
+  issuer_cert: %q
+  issuer_key: %q
+  root_ca_cert: %q
+  peer_ca_cert: %q
+`, string(subPEM), string(subKeyPEM), string(rootPEM), peerPath)
+
+	c := config.NewC(test.NewLogger())
+	require.NoError(t, c.LoadString(yamlCfg))
+	parsedCfg, err := parsePhoneVpnConfig(c)
+	require.NoError(t, err)
+	assert.Equal(t, peerPath, parsedCfg.PeerCACertPEM)
+
+	issuer, err := newPhoneIssuerFromConfig(parsedCfg)
+	require.NoError(t, err)
+	require.NotNil(t, issuer)
+	assert.Equal(t, string(mainCAPEM), issuer.peerCACertPEM)
+
+	l := test.NewLogger()
+	ifce := &Interface{l: l}
+	reg, err := newPhoneRegistry(l, parsedCfg, ifce, nil)
+	require.NoError(t, err)
+	reg.nowFn = func() time.Time { return now }
+	ifce.phoneRegistry = reg
+
+	issued, err := issuer.IssuePhone(ifce, "pixel-9", 24*time.Hour)
+	require.NoError(t, err)
+	prof, err := DecodePhoneProfileQR(issued.QRText)
+	require.NoError(t, err)
+	assert.Equal(t, string(mainCAPEM), prof.PeerCACertPEM)
+
+	// Invalid peer_ca_cert rejected
+	badCfg := parsedCfg
+	badCfg.PeerCACertPEM = "not-a-valid-pem"
+	_, err = newPhoneIssuerFromConfig(badCfg)
+	require.Error(t, err)
+}

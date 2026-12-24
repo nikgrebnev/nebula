@@ -2,6 +2,7 @@ package nebula
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"math"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -71,6 +73,9 @@ type Control struct {
 	mapPushStart           func(context.Context)
 	phoneRegistryStart     func(context.Context)
 	exitClientStart        func(context.Context)
+	panelListenAddr        func() string
+	statusListenAddr       func() string
+	statusListen           string
 
 	bulkMu         sync.Mutex
 	bulkRunning    bool
@@ -298,14 +303,52 @@ func (c *Control) RebindUDPServer() {
 		return
 	}
 
+	_ = c.rebindLocked()
+
+	// Refresh host underlay routes and PF killswitch in-place if the VPN panel is active.
+	if c.f.vpnPanel != nil {
+		c.f.vpnPanel.OnNetworkChange()
+	}
+}
+
+// Rebind rebinds the primary and uplink UDP sockets, triggers a lighthouse
+// address update, bumps the rebind epoch, and wakes direct-path recovery probes.
+func (c *Control) Rebind() error {
+	if c == nil || c.f == nil {
+		return errors.New("nebula control is not initialized")
+	}
+	c.stateLock.Lock()
+	defer c.stateLock.Unlock()
+
+	if c.state != StateStarted {
+		return errors.New("nebula is not running")
+	}
+	return c.rebindLocked()
+}
+
+func (c *Control) rebindLocked() error {
+	var errs []error
 	// A failure here means we are likely still pinned to the interface we came up on, so the rest of this is
 	// unlikely to help. Say so instead of silently carrying on as if we rebound.
-	if err := c.f.outside.Rebind(); err != nil {
-		c.l.Error("Failed to rebind udp socket", "error", err)
+	if c.f.outside != nil {
+		if err := c.f.outside.Rebind(); err != nil {
+			c.l.Error("Failed to rebind udp socket", "error", err)
+			errs = append(errs, err)
+		}
+	}
+	for k := 1; k < len(c.f.uplinks); k++ {
+		if c.f.uplinks[k].Conn != nil {
+			if err := c.f.uplinks[k].Conn.Rebind(); err != nil {
+				c.l.Error("Failed to rebind uplink udp socket", "uplink", k, "error", err)
+				errs = append(errs, err)
+			}
+		}
 	}
 
 	// Trigger a lighthouse update, useful for mobile clients that should have an update interval of 0
-	c.f.lightHouse.SendUpdate()
+	if c.f.lightHouse != nil {
+		c.f.lightHouse.SendUpdate()
+	}
 
 	// Let the main interface know that we rebound so that underlying tunnels know to trigger punches from their remotes
 	c.f.rebindEpoch.Add(1)
@@ -313,10 +356,7 @@ func (c *Control) RebindUDPServer() {
 	// Immediately wake direct-path recovery and path probes for active/relay-only peers.
 	c.f.ResetDirectRecoveryAndWakePathProbes()
 
-	// Refresh host underlay routes and PF killswitch in-place if the VPN panel is active.
-	if c.f.vpnPanel != nil {
-		c.f.vpnPanel.OnNetworkChange()
-	}
+	return errors.Join(errs...)
 }
 
 // ControlDetour describes one detour computed from this host's local link map:
@@ -594,6 +634,127 @@ func (c *Control) Commands() *commands.Registry {
 
 func (c *Control) Device() overlay.Device {
 	return c.f.inside
+}
+
+// SetConnectionUIDResolver configures the platform UID resolver used by
+// per-app multi-exit routing.
+func (c *Control) SetConnectionUIDResolver(fn ConnectionUIDResolver) {
+	if c == nil || c.f == nil || c.f.exitClient == nil {
+		return
+	}
+	c.f.exitClient.SetConnectionUIDResolver(fn)
+}
+
+// SetAppExitRules replaces the per-app UID exit override table on exitClient.
+func (c *Control) SetAppExitRules(rules []AppExitRule) error {
+	if c == nil || c.f == nil || c.f.exitClient == nil {
+		return errors.New("exit_client is unavailable")
+	}
+	return c.f.exitClient.SetAppExitRules(rules)
+}
+
+// AppExitRules returns a defensive copy of the active per-app exit rules.
+func (c *Control) AppExitRules() []AppExitRule {
+	if c == nil || c.f == nil || c.f.exitClient == nil {
+		return nil
+	}
+	return c.f.exitClient.AppExitRules()
+}
+
+// SelectExit switches the active default exit node on exitClient (routing via
+// vpnPanel when enabled so desired state is persisted). An empty exitIP clears
+// any manual pin and restores automatic exit selection.
+func (c *Control) SelectExit(exitIP string) error {
+	if c == nil || c.f == nil || c.f.exitClient == nil {
+		return errors.New("exit_client is unavailable")
+	}
+	if c.f.vpnPanel != nil {
+		return c.f.vpnPanel.selectExit(exitIP)
+	}
+	raw := strings.TrimSpace(exitIP)
+	if raw == "" {
+		auto := netip.Addr{}
+		return c.f.exitClient.Configure(ExitClientUpdate{ActiveExit: &auto})
+	}
+	ip, err := netip.ParseAddr(raw)
+	if err != nil {
+		return err
+	}
+	return c.f.exitClient.SelectActiveExit(ip.Unmap())
+}
+
+// MobileExitStatus describes one candidate exit gateway for mobile status consumers.
+type MobileExitStatus struct {
+	IP       string  `json:"ip"`
+	Name     string  `json:"name,omitempty"`
+	Healthy  bool    `json:"healthy"`
+	RTTMs    float64 `json:"rtt_ms"`
+	Selected bool    `json:"selected"`
+}
+
+// MobileStatusSnapshot summarizes the live mobile node and exit_client state.
+type MobileStatusSnapshot struct {
+	Running      bool               `json:"running"`
+	VpnIP        string             `json:"vpn_ip,omitempty"`
+	ActiveExit   string             `json:"active_exit,omitempty"`
+	Exits        []MobileExitStatus `json:"exits"`
+	PanelListen  string             `json:"panel_listen,omitempty"`
+	StatusListen string             `json:"status_listen,omitempty"`
+}
+
+// MobileStatus returns a point-in-time snapshot of the node's mobile status.
+func (c *Control) MobileStatus() MobileStatusSnapshot {
+	snap := MobileStatusSnapshot{
+		Exits: []MobileExitStatus{},
+	}
+	if c == nil {
+		return snap
+	}
+	state := c.State()
+	snap.Running = state == StateStarted
+	if state != StateStopped && state != StateStopping {
+		if c.panelListenAddr != nil {
+			snap.PanelListen = c.panelListenAddr()
+		}
+		if c.statusListenAddr != nil {
+			snap.StatusListen = c.statusListenAddr()
+		} else {
+			snap.StatusListen = c.statusListen
+		}
+	}
+	if c.f == nil {
+		return snap
+	}
+	if len(c.f.myVpnAddrs) > 0 && c.f.myVpnAddrs[0].IsValid() {
+		snap.VpnIP = c.f.myVpnAddrs[0].String()
+	}
+	if c.f.exitClient != nil {
+		ecSnap := c.f.exitClient.Snapshot(time.Now())
+		if ecSnap.ActiveExit.IsValid() {
+			snap.ActiveExit = ecSnap.ActiveExit.String()
+		}
+		exits := make([]MobileExitStatus, 0, len(ecSnap.AvailableExits))
+		for _, ex := range ecSnap.AvailableExits {
+			exits = append(exits, MobileExitStatus{
+				IP:       ex.VPNIP.String(),
+				Name:     ex.Name,
+				Healthy:  ex.Healthy,
+				RTTMs:    ex.RTTMs,
+				Selected: ex.Active,
+			})
+		}
+		snap.Exits = exits
+	}
+	return snap
+}
+
+// MobileStatusJSON serializes MobileStatus() to JSON for gomobile callers.
+func (c *Control) MobileStatusJSON() string {
+	b, err := json.Marshal(c.MobileStatus())
+	if err != nil {
+		return `{"running":false,"exits":[]}`
+	}
+	return string(b)
 }
 
 func copyHostInfo(h *HostInfo, preferredRanges []netip.Prefix) ControlHostInfo {

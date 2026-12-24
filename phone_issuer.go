@@ -36,12 +36,13 @@ type PhoneIssuer struct {
 	issuerCert        cert.Certificate
 	issuerKey         []byte
 	rootCACert        cert.Certificate
+	peerCACertPEM     string
 	issuerFingerprint string
 	issuerName        string
 }
 
 func newPhoneIssuerFromConfig(cfg PhoneVpnConfig) (*PhoneIssuer, error) {
-	if cfg.IssuerCert == "" && cfg.IssuerKey == "" && cfg.RootCACert == "" {
+	if cfg.IssuerCert == "" && cfg.IssuerKey == "" && cfg.RootCACert == "" && cfg.PeerCACertPEM == "" {
 		return nil, nil
 	}
 
@@ -130,10 +131,46 @@ func newPhoneIssuerFromConfig(cfg PhoneVpnConfig) (*PhoneIssuer, error) {
 		return nil, fmt.Errorf("compute issuer certificate fingerprint: %w", err)
 	}
 
+	var peerCACertPEM string
+	if cfg.PeerCACertPEM != "" {
+		rawPeerPEM, err := loadPhoneIssuerPEM("phone_vpn.peer_ca_cert", cfg.PeerCACertPEM)
+		if err != nil {
+			clear(issuerKey)
+			return nil, err
+		}
+		peerCAs, err := parseAndValidatePeerCACertsPEM(string(rawPeerPEM))
+		if err != nil {
+			clear(issuerKey)
+			return nil, fmt.Errorf("invalid phone_vpn.peer_ca_cert: %w", err)
+		}
+		var canonical strings.Builder
+		seenFP := make(map[string]struct{}, len(peerCAs))
+		for _, peerCA := range peerCAs {
+			peerFP, err := peerCA.Fingerprint()
+			if err != nil {
+				clear(issuerKey)
+				return nil, fmt.Errorf("compute peer CA fingerprint: %w", err)
+			}
+			peerFP = strings.ToLower(peerFP)
+			if _, dup := seenFP[peerFP]; dup {
+				continue
+			}
+			seenFP[peerFP] = struct{}{}
+			b, err := peerCA.MarshalPEM()
+			if err != nil {
+				clear(issuerKey)
+				return nil, fmt.Errorf("marshal peer CA PEM: %w", err)
+			}
+			canonical.Write(b)
+		}
+		peerCACertPEM = canonical.String()
+	}
+
 	issuer := &PhoneIssuer{
 		issuerCert:        issuerCert,
 		issuerKey:         issuerKey,
 		rootCACert:        rootCA,
+		peerCACertPEM:     peerCACertPEM,
 		issuerFingerprint: strings.ToLower(fp),
 		issuerName:        issuerCert.Name(),
 	}
@@ -360,6 +397,7 @@ func (p *PhoneIssuer) IssuePhone(ifce *Interface, name string, ttl time.Duration
 		Lighthouses:       lighthouses,
 		Exits:             exits,
 		Relays:            relays,
+		PeerCACertPEM:     p.peerCACertPEM,
 	}
 
 	qrText, err := EncodePhoneProfileQR(profile)

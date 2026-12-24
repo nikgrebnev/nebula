@@ -7,11 +7,13 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/config"
+	"github.com/slackhq/nebula/overlay"
 	"github.com/slackhq/nebula/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -303,4 +305,170 @@ func TestPhoneProfile_StrictChainBindingAndCurveBounds(t *testing.T) {
 	_, err = DecodePhoneProfileQR(phoneProfileQRPrefix + base64.RawURLEncoding.EncodeToString(comp.Bytes()))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "unknown curve")
+}
+
+func makeTestRootCA(t *testing.T, curve cert.Curve, name string, nets []netip.Prefix, groups []string, notBefore, notAfter time.Time) (cert.Certificate, []byte, []byte) {
+	t.Helper()
+	pub, priv, err := cert.GenerateSigningKeypair(curve)
+	require.NoError(t, err)
+	ca, err := (&cert.TBSCertificate{
+		Version:   cert.Version2,
+		Name:      name,
+		Networks:  nets,
+		Groups:    groups,
+		NotBefore: notBefore,
+		NotAfter:  notAfter,
+		PublicKey: pub,
+		IsCA:      true,
+		Curve:     curve,
+	}).Sign(nil, curve, priv)
+	require.NoError(t, err)
+	pemBytes, err := ca.MarshalPEM()
+	require.NoError(t, err)
+	return ca, priv, pemBytes
+}
+
+func TestPhoneProfile_TwoCARoundTripSizeAndValidation(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+
+	mainCA, _, mainCAPEM := makeTestRootCA(
+		t, cert.Curve_CURVE25519, "main-fleet-ca",
+		[]netip.Prefix{netip.MustParsePrefix("10.99.0.0/24")},
+		[]string{"servers", "exit", "internal"},
+		now.Add(-24*time.Hour), now.Add(3650*24*time.Hour),
+	)
+	mainCA2, _, mainCA2PEM := makeTestRootCA(
+		t, cert.Curve_CURVE25519, "main-fleet-ca-next",
+		[]netip.Prefix{netip.MustParsePrefix("10.99.0.0/24")},
+		[]string{"servers", "exit", "internal"},
+		now.Add(-24*time.Hour), now.Add(3650*24*time.Hour),
+	)
+
+	// Build a 10-LH, 6-exit PhoneProfile signed by PhoneRootCA with PeerCACertPEM = MainCA.
+	prof := buildTestPhoneProfile(t, cert.Curve_CURVE25519, 10, 6)
+	prof.PeerCACertPEM = string(mainCAPEM)
+
+	qrText, err := EncodePhoneProfileQR(prof)
+	require.NoError(t, err)
+	t.Logf("measured QR payload length (10 lighthouses + 6 exits + 1 peer CA): %d chars", len(qrText))
+	assert.Less(t, len(qrText), 2200, "two-CA QR payload should stay compact")
+
+	decoded, err := DecodePhoneProfileQR(qrText)
+	require.NoError(t, err)
+	assert.Equal(t, prof, decoded)
+
+	// RenderPhoneProfileConfigYAML must pass nebula.Main(c, true, ...) even though
+	// pki.ca contains only MainCA while pki.cert is signed by PhoneRootCA.
+	yamlStr, err := RenderPhoneProfileConfigYAML(decoded, PhoneConfigOptions{
+		VpnPanelListen: "127.0.0.1:4288",
+		StatusListen:   "127.0.0.1:4280",
+		StateDir:       t.TempDir(),
+		MTU:            1280,
+		TunDisabled:    true,
+	})
+	require.NoError(t, err)
+
+	l := test.NewLogger()
+	c := config.NewC(l)
+	require.NoError(t, c.LoadString(yamlStr))
+	ctrl, err := Main(c, true, "test", l, overlay.NewDeviceFromConfig)
+	require.NoError(t, err)
+	assert.Nil(t, ctrl)
+
+	// Rendered pki.ca trusts MainCA, not PhoneRootCA.
+	pki, err := NewPKIFromConfig(l, c)
+	require.NoError(t, err)
+	mainFp, err := mainCA.Fingerprint()
+	require.NoError(t, err)
+	assert.Contains(t, pki.GetCAPool().CAs, mainFp)
+	assert.Len(t, pki.GetCAPool().CAs, 1)
+
+	// Rotation: 2 peer CAs (+ duplicate stripped in rendered YAML) round-trips cleanly.
+	prof2 := *prof
+	prof2.PeerCACertPEM = string(mainCAPEM) + string(mainCA2PEM)
+	qr2, err := EncodePhoneProfileQR(&prof2)
+	require.NoError(t, err)
+	dec2, err := DecodePhoneProfileQR(qr2)
+	require.NoError(t, err)
+	assert.Equal(t, prof2.PeerCACertPEM, dec2.PeerCACertPEM)
+
+	profDup := *prof
+	profDup.PeerCACertPEM = string(mainCAPEM) + string(mainCAPEM)
+	yamlDup, err := RenderPhoneProfileConfigYAML(&profDup, PhoneConfigOptions{StateDir: t.TempDir(), TunDisabled: true})
+	require.NoError(t, err)
+	cDup := config.NewC(l)
+	require.NoError(t, cDup.LoadString(yamlDup))
+	pkiDup, err := NewPKIFromConfig(l, cDup)
+	require.NoError(t, err)
+	assert.Len(t, pkiDup.GetCAPool().CAs, 1)
+	_ = mainCA2
+
+	// Single-CA mode: PeerCACertPEM == "" must NOT emit ppTagPeerCA and must emit RootCACert in pki.ca.
+	single := buildTestPhoneProfile(t, cert.Curve_CURVE25519, 1, 1)
+	singleQR, err := EncodePhoneProfileQR(single)
+	require.NoError(t, err)
+	singleDec, err := DecodePhoneProfileQR(singleQR)
+	require.NoError(t, err)
+	assert.Empty(t, singleDec.PeerCACertPEM)
+
+	// Reject invalid PeerCACertPEM cases:
+	// 1) Non-CA leaf cert
+	leafPub, _, err := cert.GenerateKeypair(cert.Curve_CURVE25519)
+	require.NoError(t, err)
+	_, rootPriv, _ := makeTestRootCA(t, cert.Curve_CURVE25519, "tmp-root", nil, nil, now.Add(-time.Hour), now.Add(time.Hour))
+	tmpRoot, _, _ := makeTestRootCA(t, cert.Curve_CURVE25519, "tmp-root2", nil, nil, now.Add(-time.Hour), now.Add(time.Hour))
+	_ = rootPriv
+	rootCA2Pub, rootCA2Priv, err := cert.GenerateSigningKeypair(cert.Curve_CURVE25519)
+	require.NoError(t, err)
+	rootCA2, err := (&cert.TBSCertificate{
+		Version: cert.Version2, Name: "r2", NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour),
+		PublicKey: rootCA2Pub, IsCA: true, Curve: cert.Curve_CURVE25519,
+	}).Sign(nil, cert.Curve_CURVE25519, rootCA2Priv)
+	require.NoError(t, err)
+	_ = tmpRoot
+	nonCACert, err := (&cert.TBSCertificate{
+		Version: cert.Version2, Name: "leaf-not-ca", Networks: []netip.Prefix{netip.MustParsePrefix("10.99.0.5/24")},
+		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour), PublicKey: leafPub, IsCA: false, Curve: cert.Curve_CURVE25519,
+	}).Sign(rootCA2, cert.Curve_CURVE25519, rootCA2Priv)
+	require.NoError(t, err)
+	nonCAPEM, err := nonCACert.MarshalPEM()
+	require.NoError(t, err)
+
+	badProf := *prof
+	badProf.PeerCACertPEM = string(nonCAPEM)
+	_, err = EncodePhoneProfileQR(&badProf)
+	require.Error(t, err)
+
+	// 2) Subordinate CA (Issuer != "") rejected
+	subPub, _, err := cert.GenerateSigningKeypair(cert.Curve_CURVE25519)
+	require.NoError(t, err)
+	subCA, err := (&cert.TBSCertificate{
+		Version: cert.Version2, Name: "subca-not-root", NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
+		PublicKey: subPub, IsCA: true, Curve: cert.Curve_CURVE25519,
+	}).Sign(rootCA2, cert.Curve_CURVE25519, rootCA2Priv)
+	require.NoError(t, err)
+	subCAPEM, err := subCA.MarshalPEM()
+	require.NoError(t, err)
+	badProf.PeerCACertPEM = string(subCAPEM)
+	_, err = EncodePhoneProfileQR(&badProf)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "self-signed root CA")
+
+	// 3) Expired CA rejected
+	_, _, expCAPEM := makeTestRootCA(t, cert.Curve_CURVE25519, "expired-ca", nil, nil, now.Add(-48*time.Hour), now.Add(-24*time.Hour))
+	badProf.PeerCACertPEM = string(expCAPEM)
+	_, err = EncodePhoneProfileQR(&badProf)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "expired")
+
+	// 4) Malformed / garbage PEM rejected
+	badProf.PeerCACertPEM = "not-a-pem"
+	_, err = EncodePhoneProfileQR(&badProf)
+	require.Error(t, err)
+
+	// 5) > 4 peer CAs rejected
+	badProf.PeerCACertPEM = strings.Repeat(string(mainCAPEM), 5)
+	_, err = EncodePhoneProfileQR(&badProf)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "too many peer CA")
 }

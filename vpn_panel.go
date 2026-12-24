@@ -207,6 +207,7 @@ type vpnPanel struct {
 	srv               *http.Server
 	boundAddr         string
 	boundPort         string
+	bindErr           error
 	stopCh            chan struct{}
 	started           bool
 	closed            bool
@@ -324,6 +325,7 @@ func (p *vpnPanel) Start() {
 	addr := p.cfg.Listen
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
+		p.bindErr = err
 		p.mu.Unlock()
 		p.l.Error("Failed to start vpn_panel listener", "listen", addr, "error", err)
 		return
@@ -345,6 +347,10 @@ func (p *vpnPanel) Start() {
 		defer p.wg.Done()
 		p.l.Info("VPN control panel listening", "url", "http://"+p.boundAddr)
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			p.mu.Lock()
+			p.bindErr = err
+			p.boundAddr = ""
+			p.mu.Unlock()
 			p.l.Error("VPN control panel listener stopped", "error", err)
 		}
 	}()
@@ -430,7 +436,7 @@ func (p *vpnPanel) OnNetworkChange() {
 func (p *vpnPanel) networkChangeLoop() {
 	defer p.wg.Done()
 	var tickCh <-chan time.Time
-	if p.driver != nil && p.driver.Capabilities().Supported && p.gwPollInterval > 0 {
+	if p.driver != nil && p.driver.Capabilities().Supported && p.driver.Capabilities().RouteSupported && p.gwPollInterval > 0 {
 		ticker := time.NewTicker(p.gwPollInterval)
 		defer ticker.Stop()
 		tickCh = ticker.C
@@ -697,6 +703,21 @@ func (p *vpnPanel) serveVpnUpdate(w http.ResponseWriter, r *http.Request) {
 	writePanelJSON(w, http.StatusOK, st)
 }
 
+func (p *vpnPanel) BoundAddr() string {
+	if p == nil {
+		return ""
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.bindErr != nil {
+		return ""
+	}
+	if p.boundAddr != "" {
+		return p.boundAddr
+	}
+	return p.cfg.Listen
+}
+
 func (p *vpnPanel) State() vpnPanelState {
 	return p.buildState(time.Now())
 }
@@ -897,6 +918,35 @@ func (p *vpnPanel) selectExitWithStatus(ip netip.Addr) (vpnPanelState, int, erro
 	st := p.buildState(time.Now())
 	p.logStateMutation("select_exit", st)
 	return st, http.StatusOK, nil
+}
+
+func (p *vpnPanel) selectExit(exitIP string) error {
+	raw := strings.TrimSpace(exitIP)
+	if raw == "" {
+		ec := p.exitClient()
+		if ec == nil {
+			return errors.New("exit_client is unavailable")
+		}
+		p.applyMu.Lock()
+		defer p.applyMu.Unlock()
+
+		auto := netip.Addr{}
+		if err := ec.Configure(ExitClientUpdate{ActiveExit: &auto}); err != nil {
+			return err
+		}
+		if err := p.persistDesiredStateLocked(ec); err != nil {
+			p.l.Warn("Failed to persist vpn_panel desired state after exit clear", "error", err)
+		}
+		st := p.buildState(time.Now())
+		p.logStateMutation("select_exit", st)
+		return nil
+	}
+	ip, err := netip.ParseAddr(raw)
+	if err != nil {
+		return err
+	}
+	_, _, err = p.selectExitWithStatus(ip.Unmap())
+	return err
 }
 
 func (p *vpnPanel) serveSplitUpdate(w http.ResponseWriter, r *http.Request) {

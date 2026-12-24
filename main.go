@@ -384,6 +384,11 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		if err != nil {
 			return nil, fmt.Errorf("failed to initialize interface: %s", err)
 		}
+		defer func() {
+			if reterr != nil && ifce != nil {
+				_ = ifce.Close()
+			}
+		}()
 
 		ifce.writers = udpConns
 		lightHouse.ifce = ifce
@@ -557,6 +562,8 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		return nil, util.ContextualizeIfNeeded("Failed to start status listener", err)
 	}
 	ctrl.statusStart = status.Start
+	ctrl.statusListen = status.listen
+	ctrl.statusListenAddr = status.BoundAddr
 
 	if ifce.egressProxy != nil {
 		ctrl.egressProxyStart = func() {
@@ -605,6 +612,7 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 			ifce.ResetDirectRecoveryAndWakePathProbes()
 		}
 		ifce.vpnPanel = panel
+		ctrl.panelListenAddr = panel.BoundAddr
 		ctrl.vpnPanelStart = panel.Start
 		ctrl.vpnPanelClose = func() {
 			if err := panel.Close(); err != nil {

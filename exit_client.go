@@ -201,7 +201,15 @@ type exitClient struct {
 	onChange   func(ExitClientSnapshot)
 	warmPeerFn func(ip netip.Addr)
 
-	routeSnap atomic.Pointer[exitRouteSnapshot]
+	routeSnap    atomic.Pointer[exitRouteSnapshot]
+	appRulesSnap atomic.Pointer[appRulesSnapshot]
+	uidResolver  atomic.Pointer[uidResolverHolder]
+	healthSnap   atomic.Pointer[exitHealthSnapshot]
+
+	appMu     sync.Mutex
+	appGen    uint64
+	flowCache *appFlowCache
+	probeMu   sync.Mutex
 
 	mu                sync.Mutex
 	cfg               ExitClientConfig
@@ -267,6 +275,7 @@ func newExitClient(opts exitClientOptions) (*exitClient, error) {
 		onChange:   opts.OnChange,
 		warmPeerFn: opts.WarmPeer,
 		cfg:        cfg,
+		flowCache:  newAppFlowCache(appFlowCacheMaxEntries),
 		stopCh:     make(chan struct{}),
 		wakeCh:     make(chan struct{}, 1),
 		degradedCh: make(chan struct{}, 1),
@@ -393,6 +402,7 @@ func (ec *exitClient) Configure(update ExitClientUpdate) error {
 
 	ec.cfg = norm
 	ec.gen++
+	ec.reconcileAppExitRulesLocked(norm.Exits)
 	if update.ActiveExit != nil {
 		if !(*update.ActiveExit).IsValid() || nextActive != ec.manualExit {
 			ec.manualExit = netip.Addr{}
@@ -655,7 +665,10 @@ func (ec *exitClient) Close() error {
 func (ec *exitClient) monitorSchedule() (interval, warmup time.Duration, active bool) {
 	ec.mu.Lock()
 	defer ec.mu.Unlock()
-	if !ec.cfg.DefaultEnabled || !ec.cfg.AutoFailover || len(ec.cfg.Exits) < 2 {
+	appSnap := ec.appRulesSnap.Load()
+	hasAppExits := appSnap != nil && len(appSnap.extraExits) > 0
+	globalActive := ec.cfg.AutoFailover && len(ec.cfg.Exits) >= 2
+	if !ec.cfg.DefaultEnabled || (!globalActive && !hasAppExits) {
 		return 0, 0, false
 	}
 	return ec.cfg.FailoverInterval, ec.cfg.StandbyWarmupInterval, true
@@ -669,14 +682,24 @@ func (ec *exitClient) nudgeMonitor() {
 }
 
 // NotifyPeerDegraded wakes the failover monitor immediately when the active exit
-// peer enters pendingDeletion or fails a 32KB bulk probe, avoiding waiting for
-// the next failover_interval tick.
+// or any exit referenced by an active AppExitRule enters pendingDeletion or fails
+// a 32KB bulk probe, avoiding waiting for the next failover_interval tick.
 func (ec *exitClient) NotifyPeerDegraded(vpnIP netip.Addr) {
 	if ec == nil || !vpnIP.IsValid() {
 		return
 	}
+	ip := vpnIP.Unmap()
 	snap := ec.routeSnap.Load()
-	if snap == nil || !snap.defaultEnabled || snap.activeExit != vpnIP.Unmap() {
+	if snap == nil || !snap.defaultEnabled {
+		return
+	}
+	relevant := snap.activeExit == ip
+	if !relevant {
+		if appSnap := ec.appRulesSnap.Load(); appSnap != nil {
+			_, relevant = appSnap.extraSet[ip]
+		}
+	}
+	if !relevant {
 		return
 	}
 	select {
@@ -764,25 +787,53 @@ func (ec *exitClient) monitorLoop(ctx context.Context) {
 	}
 }
 
-// warmStandbyExits sends a lightweight probe to the top standby exits so their
-// tunnels and path_probe stats remain warm and failover requires zero handshake RTT.
+// warmStandbyExits sends a lightweight probe to the top standby exits and all
+// exits referenced by active per-app rules so their tunnels and path_probe stats
+// remain warm and failover requires zero handshake RTT.
 func (ec *exitClient) warmStandbyExits() {
 	ec.mu.Lock()
-	if !ec.cfg.DefaultEnabled || !ec.cfg.AutoFailover || len(ec.cfg.Exits) < 2 ||
-		ec.cfg.StandbyWarmupInterval <= 0 || ec.cfg.StandbyWarmupCount <= 0 || ec.warmPeerFn == nil {
+	appSnap := ec.appRulesSnap.Load()
+	var appExits []netip.Addr
+	if appSnap != nil {
+		appExits = appSnap.extraExits
+	}
+	if !ec.cfg.DefaultEnabled || ec.cfg.StandbyWarmupInterval <= 0 || ec.warmPeerFn == nil {
 		ec.mu.Unlock()
 		return
 	}
-	limit := min(ec.cfg.StandbyWarmupCount, len(ec.cfg.Exits)-1)
-	targets := make([]netip.Addr, 0, limit)
-	for _, ip := range ec.cfg.Exits {
+	hasGlobalStandby := ec.cfg.AutoFailover && len(ec.cfg.Exits) >= 2 && ec.cfg.StandbyWarmupCount > 0
+	if !hasGlobalStandby && len(appExits) == 0 {
+		ec.mu.Unlock()
+		return
+	}
+	seen := make(map[netip.Addr]struct{}, len(ec.cfg.Exits)+len(appExits))
+	var targets []netip.Addr
+	if hasGlobalStandby {
+		limit := min(ec.cfg.StandbyWarmupCount, len(ec.cfg.Exits)-1)
+		targets = make([]netip.Addr, 0, limit+len(appExits))
+		for _, ip := range ec.cfg.Exits {
+			if ip == ec.activeExit {
+				continue
+			}
+			if _, dup := seen[ip]; dup {
+				continue
+			}
+			seen[ip] = struct{}{}
+			targets = append(targets, ip)
+			if len(targets) >= limit {
+				break
+			}
+		}
+	}
+	for _, ip := range appExits {
 		if ip == ec.activeExit {
 			continue
 		}
-		targets = append(targets, ip)
-		if len(targets) >= limit {
-			break
+		if _, dup := seen[ip]; dup {
+			continue
 		}
+		seen[ip] = struct{}{}
+		targets = append(targets, ip)
 	}
 	warmFn := ec.warmPeerFn
 	ec.mu.Unlock()
@@ -792,11 +843,19 @@ func (ec *exitClient) warmStandbyExits() {
 	}
 }
 
-// evaluateFailover performs one synchronous Active-Standby health check cycle.
+// evaluateFailover performs one synchronous Active-Standby health check cycle
+// and refreshes the atomic peer health snapshot used by per-app routing.
 // Safe to call directly in deterministic unit tests without sleeping.
 func (ec *exitClient) evaluateFailover(now time.Time) {
 	ec.mu.Lock()
-	if !ec.cfg.DefaultEnabled || !ec.cfg.AutoFailover || len(ec.cfg.Exits) < 2 {
+	appSnap := ec.appRulesSnap.Load()
+	var appExits []netip.Addr
+	if appSnap != nil {
+		appExits = appSnap.extraExits
+	}
+	globalFailover := ec.cfg.DefaultEnabled && ec.cfg.AutoFailover && len(ec.cfg.Exits) >= 2
+	probeAppExits := ec.cfg.DefaultEnabled && len(appExits) > 0
+	if !globalFailover && !probeAppExits {
 		ec.unhealthyTicks = 0
 		ec.lastUnhealthyAt = time.Time{}
 		ec.coldSince = time.Time{}
@@ -810,7 +869,8 @@ func (ec *exitClient) evaluateFailover(now time.Time) {
 	gen := ec.gen
 	ec.mu.Unlock()
 
-	health := make(map[netip.Addr]exitPeerHealth, len(exits)+1)
+	ec.probeMu.Lock()
+	health := make(map[netip.Addr]exitPeerHealth, len(exits)+len(appExits)+1)
 	if active.IsValid() {
 		health[active] = ec.probeFn(active, now)
 	}
@@ -818,6 +878,24 @@ func (ec *exitClient) evaluateFailover(now time.Time) {
 		if _, ok := health[ip]; !ok {
 			health[ip] = ec.probeFn(ip, now)
 		}
+	}
+	for _, ip := range appExits {
+		if _, ok := health[ip]; !ok {
+			health[ip] = ec.probeFn(ip, now)
+		}
+	}
+	if latestAppSnap := ec.appRulesSnap.Load(); latestAppSnap != nil {
+		for _, ip := range latestAppSnap.extraExits {
+			if _, ok := health[ip]; !ok {
+				health[ip] = ec.probeFn(ip, now)
+			}
+		}
+	}
+	ec.healthSnap.Store(&exitHealthSnapshot{peers: health})
+	ec.probeMu.Unlock()
+
+	if !globalFailover {
+		return
 	}
 
 	ec.mu.Lock()

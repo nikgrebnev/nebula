@@ -29,9 +29,12 @@ type statusServer struct {
 	buildVersion string
 	started      time.Time
 
-	mu     sync.Mutex
-	listen string
-	srv    *http.Server
+	mu        sync.Mutex
+	listen    string
+	boundAddr string
+	bindErr   error
+	closed    bool
+	srv       *http.Server
 }
 
 func validateStatusListen(c *config.C) error {
@@ -85,12 +88,20 @@ func newStatusMux(s *statusServer) *http.ServeMux {
 func (s *statusServer) Start() {
 	s.mu.Lock()
 	addr := s.listen
-	if addr == "" || s.srv != nil || s.ctx.Err() != nil {
+	if addr == "" || s.srv != nil || s.closed || s.ctx.Err() != nil {
 		s.mu.Unlock()
 		return
 	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		s.bindErr = err
+		s.mu.Unlock()
+		s.l.Error("Failed to start status listener", "listen", addr, "error", err)
+		return
+	}
+	s.boundAddr = ln.Addr().String()
 	srv := &http.Server{
-		Addr:              addr,
+		Addr:              s.boundAddr,
 		Handler:           newStatusMux(s),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
@@ -98,8 +109,12 @@ func (s *statusServer) Start() {
 	s.mu.Unlock()
 
 	go func() {
-		s.l.Info("Status listener started", "listen", addr)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		s.l.Info("Status listener started", "listen", s.boundAddr)
+		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+			s.mu.Lock()
+			s.bindErr = err
+			s.boundAddr = ""
+			s.mu.Unlock()
 			s.l.Error("Status listener stopped", "error", err)
 		}
 	}()
@@ -111,6 +126,7 @@ func (s *statusServer) Start() {
 
 func (s *statusServer) Stop() {
 	s.mu.Lock()
+	s.closed = true
 	srv := s.srv
 	s.srv = nil
 	s.mu.Unlock()
@@ -120,6 +136,21 @@ func (s *statusServer) Stop() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(ctx)
+}
+
+func (s *statusServer) BoundAddr() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.bindErr != nil {
+		return ""
+	}
+	if s.boundAddr != "" {
+		return s.boundAddr
+	}
+	return s.listen
 }
 
 // statusPeer is a compact diagnostic summary of one peer tunnel (without the

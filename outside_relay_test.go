@@ -240,3 +240,29 @@ func TestRelayBatchRemovedTarget(t *testing.T) {
 		})
 	}
 }
+
+func TestHandleOutsideRelayPacketMarksTargetRelayUsed(t *testing.T) {
+	p := newRelayBatchPath(t, noise.CipherChaChaPoly)
+	wire := p.wrap(t, []byte("one-way-relay"))
+
+	require.False(t, p.f.connectionManager.relayWasUsed(p.incoming))
+	require.False(t, p.f.connectionManager.relayWasUsed(p.outgoing))
+
+	p.conn.read = func(r udp.EncReader, flush func()) {
+		r(p.source.GetRemote(), wire)
+		flush()
+	}
+	p.f.listenOut(0)
+
+	require.Len(t, p.conn.packets(), 1)
+
+	p.f.connectionManager.relayUsedLock.RLock()
+	_, incomingUsed := p.f.connectionManager.relayUsed[p.incoming.LocalIndex]
+	_, outgoingUsed := p.f.connectionManager.relayUsed[p.outgoing.LocalIndex]
+	p.f.connectionManager.relayUsedLock.RUnlock()
+
+	require.True(t, incomingUsed, "incoming forwarding relay must be marked used")
+	require.True(t, outgoingUsed, "outgoing target forwarding relay must be marked used so migrateRelayUsed preserves it on re-handshake")
+	require.True(t, p.f.connectionManager.relayWasUsed(p.incoming))
+	require.True(t, p.f.connectionManager.relayWasUsed(p.outgoing))
+}

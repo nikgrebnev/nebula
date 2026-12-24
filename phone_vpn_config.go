@@ -17,15 +17,16 @@ const defaultPhoneVpnTTL = 8760 * time.Hour
 // Enabled and StateFile are startup-only; AdminGroups, PoolCIDR, DefaultTTL,
 // Exits, and issuer/root PEM settings are validated strictly at startup and on reload.
 type PhoneVpnConfig struct {
-	Enabled     bool
-	StateFile   string
-	AdminGroups []string
-	IssuerCert  string
-	IssuerKey   string
-	RootCACert  string
-	PoolCIDR    netip.Prefix
-	DefaultTTL  time.Duration
-	Exits       []netip.Addr
+	Enabled       bool
+	StateFile     string
+	AdminGroups   []string
+	IssuerCert    string
+	IssuerKey     string
+	RootCACert    string
+	PeerCACertPEM string
+	PoolCIDR      netip.Prefix
+	DefaultTTL    time.Duration
+	Exits         []netip.Addr
 }
 
 func defaultPhoneVpnConfig() PhoneVpnConfig {
@@ -79,6 +80,9 @@ func parsePhoneVpnConfig(c *config.C) (PhoneVpnConfig, error) {
 		return cfg, err
 	}
 	if cfg.RootCACert, err = parsePhoneVpnOptionalString(c, "phone_vpn.root_ca_cert"); err != nil {
+		return cfg, err
+	}
+	if cfg.PeerCACertPEM, err = parsePhoneVpnOptionalString(c, "phone_vpn.peer_ca_cert"); err != nil {
 		return cfg, err
 	}
 

@@ -380,7 +380,14 @@ func (f *Interface) getOrHandshakeConsiderRouting(fwPacket *firewall.Packet, cac
 	}
 
 	if f.exitClient != nil {
-		if gw, handled := f.exitClient.RouteFor(destinationAddr); handled {
+		var gw netip.Addr
+		var handled bool
+		if fwPacket != nil {
+			gw, handled = f.exitClient.RouteForPacket(fwPacket)
+		} else {
+			gw, handled = f.exitClient.RouteFor(destinationAddr)
+		}
+		if handled {
 			if !gw.IsValid() {
 				return nil, false
 			}
