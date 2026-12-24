@@ -26,9 +26,12 @@ const (
 	defaultExitStandbyWarmupInterval = 20 * time.Second
 	defaultExitStandbyWarmupCount    = 2
 	maxExitStandbyWarmupCount        = 3
+	maxDynamicSplitRoutes            = 4096
 	failbackMinRTTImproveMs          = 10.0
 	failbackMinRTTFraction           = 0.2
 )
+
+var ipv4BroadcastAddr = netip.AddrFrom4([4]byte{255, 255, 255, 255})
 
 // ExitSplitRoute overrides default exit routing for destinations matching CIDR.
 // Either Direct is true (bypass default exit) or Via names a single exit VPN IP.
@@ -37,6 +40,21 @@ type ExitSplitRoute struct {
 	Via     netip.Addr   `json:"via,omitzero"`
 	Direct  bool         `json:"direct,omitempty"`
 	Comment string       `json:"comment,omitempty"`
+}
+
+// DynamicSplitRouteEntry describes a temporary DNS-resolved split route
+// injected into exitClient's longest-prefix table until TTL expires.
+type DynamicSplitRouteEntry struct {
+	Prefix netip.Prefix
+	Route  ExitSplitRoute
+	TTL    time.Duration
+	Domain string
+}
+
+type dynamicSplitRoute struct {
+	route     ExitSplitRoute
+	expiresAt time.Time
+	domain    string
 }
 
 // ExitClientConfig holds configuration for client-side Active-Standby exit
@@ -208,8 +226,8 @@ type exitClient struct {
 	mapFn           func(now time.Time) []exitNatMapNode
 	hasMapDiscovery bool
 	isSelfFn        func(ip netip.Addr) bool
-	onChange   func(ExitClientSnapshot)
-	warmPeerFn func(ip netip.Addr)
+	onChange        func(ExitClientSnapshot)
+	warmPeerFn      func(ip netip.Addr)
 
 	routeSnap          atomic.Pointer[exitRouteSnapshot]
 	appRulesSnap       atomic.Pointer[appRulesSnapshot]
@@ -241,6 +259,7 @@ type exitClient struct {
 	failbackTicks       int
 	lastSwitchReason    string
 	lastSwitchAt        time.Time
+	dynamicRoutes       map[netip.Prefix]dynamicSplitRoute
 
 	started    bool
 	closed     bool
@@ -1359,23 +1378,303 @@ func bestFailbackCandidate(exits []netip.Addr, active netip.Addr, activeHealth e
 	return netip.Addr{}, false
 }
 
+// ActiveExitForDNS returns the active exit IP when default exit routing is
+// enabled and an active exit is selected, or (zero, false) otherwise.
+func (ec *exitClient) ActiveExitForDNS() (netip.Addr, bool) {
+	if ec == nil {
+		return netip.Addr{}, false
+	}
+	snap := ec.routeSnap.Load()
+	if snap == nil || !snap.defaultEnabled || !snap.activeExit.IsValid() {
+		return netip.Addr{}, false
+	}
+	return snap.activeExit, true
+}
+
+// UpsertDynamicSplitRoutes validates and upserts temporary DNS-driven split
+// routes into the dynamic route map, prunes expired entries, and rebuilds the
+// atomic route snapshot only when forwarding state actually changes.
+func (ec *exitClient) UpsertDynamicSplitRoutes(entries []DynamicSplitRouteEntry) int {
+	if ec == nil {
+		return 0
+	}
+
+	now := ec.now()
+	ec.mu.Lock()
+	defer ec.mu.Unlock()
+
+	knownExits := ec.knownExitIPsLocked()
+	valid := make([]DynamicSplitRouteEntry, 0, len(entries))
+	for _, entry := range entries {
+		if entry.TTL <= 0 || !entry.Prefix.IsValid() || entry.Prefix.Addr().Is4In6() {
+			continue
+		}
+		r := entry.Route
+		r.CIDR = entry.Prefix
+		nr, err := validateSplitRoute(r, ec.isSelfFn)
+		if err != nil {
+			continue
+		}
+		if !isSafeDynamicSplitPrefix(nr.CIDR, nr, ec.isSelfFn, knownExits) {
+			continue
+		}
+		valid = append(valid, DynamicSplitRouteEntry{
+			Prefix: nr.CIDR,
+			Route:  nr,
+			TTL:    entry.TTL,
+			Domain: entry.Domain,
+		})
+	}
+
+	pruned := ec.pruneDynamicSplitRoutesLocked(now)
+	changed := pruned > 0
+	if len(valid) == 0 {
+		if changed {
+			ec.publishSnapshotLocked()
+		}
+		return 0
+	}
+	if ec.dynamicRoutes == nil {
+		ec.dynamicRoutes = make(map[netip.Prefix]dynamicSplitRoute, min(len(valid), maxDynamicSplitRoutes))
+	}
+	for _, entry := range valid {
+		exp := now.Add(entry.TTL)
+		if existing, ok := ec.dynamicRoutes[entry.Prefix]; ok {
+			if existing.route.Direct == entry.Route.Direct && existing.route.Via == entry.Route.Via {
+				if existing.expiresAt.After(exp) {
+					exp = existing.expiresAt
+				}
+				existing.expiresAt = exp
+				existing.domain = entry.Domain
+				ec.dynamicRoutes[entry.Prefix] = existing
+				continue
+			}
+			ec.dynamicRoutes[entry.Prefix] = dynamicSplitRoute{
+				route:     entry.Route,
+				expiresAt: exp,
+				domain:    entry.Domain,
+			}
+			changed = true
+			continue
+		}
+		if len(ec.dynamicRoutes) >= maxDynamicSplitRoutes {
+			ec.evictEarliestDynamicRouteLocked()
+			changed = true
+		}
+		ec.dynamicRoutes[entry.Prefix] = dynamicSplitRoute{
+			route:     entry.Route,
+			expiresAt: exp,
+			domain:    entry.Domain,
+		}
+		changed = true
+	}
+	if changed {
+		ec.publishSnapshotLocked()
+	}
+	return len(valid)
+}
+
+func (ec *exitClient) knownExitIPsLocked() map[netip.Addr]struct{} {
+	out := make(map[netip.Addr]struct{}, len(ec.cfg.Exits)+len(ec.exitPool)+len(ec.cfg.SplitRoutes)+1)
+	if ec.activeExit.IsValid() {
+		out[ec.activeExit.Unmap()] = struct{}{}
+	}
+	for _, ip := range ec.cfg.Exits {
+		if ip.IsValid() {
+			out[ip.Unmap()] = struct{}{}
+		}
+	}
+	for ip := range ec.exitPool {
+		if ip.IsValid() {
+			out[ip.Unmap()] = struct{}{}
+		}
+	}
+	for _, r := range ec.cfg.SplitRoutes {
+		if !r.Direct && r.Via.IsValid() {
+			out[r.Via.Unmap()] = struct{}{}
+		}
+	}
+	return out
+}
+
+func (ec *exitClient) evictEarliestDynamicRouteLocked() {
+	var oldestPfx netip.Prefix
+	var oldestAt time.Time
+	first := true
+	for pfx, dr := range ec.dynamicRoutes {
+		if first || dr.expiresAt.Before(oldestAt) {
+			oldestPfx = pfx
+			oldestAt = dr.expiresAt
+			first = false
+		}
+	}
+	if !first {
+		delete(ec.dynamicRoutes, oldestPfx)
+	}
+}
+
+func isSafeDynamicSplitAddr(ip netip.Addr) bool {
+	if !ip.IsValid() || ip.Is4In6() {
+		return false
+	}
+	if ip.IsUnspecified() ||
+		ip.IsLoopback() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsInterfaceLocalMulticast() ||
+		ip.IsMulticast() ||
+		ip == ipv4BroadcastAddr {
+		return false
+	}
+	return true
+}
+
+func isSafeDynamicSplitPrefix(pfx netip.Prefix, route ExitSplitRoute, isSelf func(netip.Addr) bool, knownExits map[netip.Addr]struct{}) bool {
+	if !pfx.IsValid() || pfx.Bits() == 0 || !isSafeDynamicSplitAddr(pfx.Addr()) {
+		return false
+	}
+	if !route.Direct && route.Via.IsValid() && pfx.Contains(route.Via) {
+		return false
+	}
+	if isSelf != nil && isSelf(pfx.Addr()) {
+		return false
+	}
+	for exitIP := range knownExits {
+		if pfx.Contains(exitIP) {
+			return false
+		}
+	}
+	return true
+}
+
+// PruneDynamicSplitRoutes removes expired dynamic split routes and rebuilds
+// the atomic route snapshot only if at least one entry was removed.
+func (ec *exitClient) PruneDynamicSplitRoutes(now time.Time) int {
+	if ec == nil {
+		return 0
+	}
+	if now.IsZero() {
+		now = ec.now()
+	}
+	ec.mu.Lock()
+	defer ec.mu.Unlock()
+
+	removed := ec.pruneDynamicSplitRoutesLocked(now)
+	if removed > 0 {
+		ec.publishSnapshotLocked()
+	}
+	return removed
+}
+
+func (ec *exitClient) pruneDynamicSplitRoutesLocked(now time.Time) int {
+	if len(ec.dynamicRoutes) == 0 {
+		return 0
+	}
+	removed := 0
+	for pfx, dr := range ec.dynamicRoutes {
+		if !dr.expiresAt.After(now) {
+			delete(ec.dynamicRoutes, pfx)
+			removed++
+		}
+	}
+	return removed
+}
+
+// ClearDynamicSplitRoutes removes all dynamic split routes and rebuilds the
+// atomic route snapshot if any entries were present.
+func (ec *exitClient) ClearDynamicSplitRoutes() {
+	if ec == nil {
+		return
+	}
+	ec.mu.Lock()
+	defer ec.mu.Unlock()
+	if len(ec.dynamicRoutes) == 0 {
+		return
+	}
+	clear(ec.dynamicRoutes)
+	ec.publishSnapshotLocked()
+}
+
+// DynamicSplitRouteCount returns the number of currently unexpired dynamic
+// split routes.
+func (ec *exitClient) DynamicSplitRouteCount() int {
+	if ec == nil {
+		return 0
+	}
+	now := ec.now()
+	ec.mu.Lock()
+	defer ec.mu.Unlock()
+
+	count := 0
+	for _, dr := range ec.dynamicRoutes {
+		if dr.expiresAt.After(now) {
+			count++
+		}
+	}
+	return count
+}
+
 func (ec *exitClient) publishSnapshotLocked() {
-	if !ec.cfg.DefaultEnabled && len(ec.cfg.SplitRoutes) == 0 {
+	if !ec.cfg.DefaultEnabled && len(ec.cfg.SplitRoutes) == 0 && len(ec.dynamicRoutes) == 0 {
 		ec.routeSnap.Store(nil)
 		return
 	}
+	now := ec.now()
+	var staticTbl *bart.Table[ExitSplitRoute]
 	var tbl *bart.Table[ExitSplitRoute]
+	ensureTable := func() *bart.Table[ExitSplitRoute] {
+		if tbl == nil {
+			tbl = new(bart.Table[ExitSplitRoute])
+		}
+		return tbl
+	}
 	if len(ec.cfg.SplitRoutes) > 0 {
-		tbl = new(bart.Table[ExitSplitRoute])
+		staticTbl = new(bart.Table[ExitSplitRoute])
 		for _, r := range ec.cfg.SplitRoutes {
-			tbl.Insert(r.CIDR, r)
+			staticTbl.Insert(r.CIDR, r)
+		}
+	}
+	var dynPeers map[netip.Addr]struct{}
+	for pfx, dr := range ec.dynamicRoutes {
+		if !dr.expiresAt.After(now) {
+			continue
+		}
+		// Any covering static split_route (including broader CIDRs like 192.168.0.0/16)
+		// shadows dynamic DNS-injected routes in both RouteFor and RouteForPacket.
+		if staticTbl != nil {
+			if sr, ok := staticTbl.Lookup(pfx.Addr()); ok && sr.CIDR.Bits() <= pfx.Bits() {
+				continue
+			}
+		}
+		ensureTable().Insert(pfx, dr.route)
+		if !dr.route.Direct && dr.route.Via.IsValid() {
+			if dynPeers == nil {
+				dynPeers = make(map[netip.Addr]struct{})
+			}
+			dynPeers[dr.route.Via.Unmap()] = struct{}{}
+		}
+	}
+	if len(ec.cfg.SplitRoutes) > 0 {
+		t := ensureTable()
+		for _, r := range ec.cfg.SplitRoutes {
+			t.Insert(r.CIDR, r)
+		}
+	}
+	exits := buildExitPeerSet(ec.activeExit, ec.cfg.Exits, ec.cfg.SplitRoutes)
+	if len(dynPeers) > 0 {
+		if exits == nil {
+			exits = dynPeers
+		} else {
+			for ip := range dynPeers {
+				exits[ip] = struct{}{}
+			}
 		}
 	}
 	ec.routeSnap.Store(&exitRouteSnapshot{
 		splitTable:     tbl,
 		defaultEnabled: ec.cfg.DefaultEnabled,
 		activeExit:     ec.activeExit,
-		exits:          buildExitPeerSet(ec.activeExit, ec.cfg.Exits, ec.cfg.SplitRoutes),
+		exits:          exits,
 	})
 }
 
