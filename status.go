@@ -306,6 +306,16 @@ func (s *statusServer) report() statusReport {
 	rep.Detours = s.ctrl.Detours()
 	rep.Uplinks = statusUplinksOf(ups)
 	if s.ctrl != nil && s.ctrl.f != nil {
+		if reg := s.ctrl.f.phoneRegistry; reg != nil {
+			for i := range rep.Peers {
+				for _, addr := range rep.Peers[i].VpnAddrs {
+					if dn := reg.DisplayNameForIP(addr); dn != "" {
+						rep.Peers[i].Name = dn
+						break
+					}
+				}
+			}
+		}
 		if len(s.ctrl.f.myVpnAddrs) > 0 {
 			rep.Self = s.ctrl.f.myVpnAddrs[0].String()
 			rep.SelfName = s.ctrl.certNameFor(s.ctrl.f.myVpnAddrs[0])

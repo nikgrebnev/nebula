@@ -102,6 +102,16 @@ type vpnPanelPhoneRevokeResponse struct {
 	Phones          []PhoneView `json:"phones"`
 }
 
+type vpnPanelPhoneRenameRequest struct {
+	Fingerprint string `json:"fingerprint"`
+	Name        string `json:"name"`
+}
+
+type vpnPanelPhoneRenameResponse struct {
+	OK    bool        `json:"ok"`
+	Phone PhoneRecord `json:"phone"`
+}
+
 type vpnPanelState struct {
 	Self               string                `json:"self,omitempty"`
 	SelfName           string                `json:"selfName,omitempty"`
@@ -613,6 +623,7 @@ func (p *vpnPanel) handler() http.Handler {
 	mux.HandleFunc("/api/external-ip", p.serveExternalIP)
 	mux.HandleFunc("/api/phones", p.servePhonesList)
 	mux.HandleFunc("/api/phones/issue", p.servePhonesIssue)
+	mux.HandleFunc("/api/phones/rename", p.servePhonesRename)
 	mux.HandleFunc("/api/phones/revoke", p.servePhonesRevoke)
 	mux.HandleFunc("/api/phones/sync", p.servePhonesSync)
 	return p.securityMiddleware(mux)
@@ -1230,6 +1241,47 @@ func (p *vpnPanel) servePhonesIssue(w http.ResponseWriter, r *http.Request) {
 	writePanelJSON(w, http.StatusOK, issued)
 }
 
+func (p *vpnPanel) servePhonesRename(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		writePanelError(w, r, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	_, reg := p.phoneRegistryIfce()
+	if reg == nil {
+		writePanelError(w, r, http.StatusServiceUnavailable, "phone_vpn not enabled")
+		return
+	}
+	var req vpnPanelPhoneRenameRequest
+	if err := decodePanelJSONLimit(w, r, &req, maxPhonePanelBodyBytes); err != nil {
+		writePanelError(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	rec, err := reg.RenamePhone(req.Fingerprint, req.Name)
+	if err != nil {
+		code := http.StatusInternalServerError
+		switch {
+		case errors.Is(err, ErrPhoneNotFound):
+			code = http.StatusNotFound
+		case errors.Is(err, ErrPhoneRevoked):
+			code = http.StatusConflict
+		case errors.Is(err, ErrInvalidPhoneRecord):
+			code = http.StatusBadRequest
+		}
+		writePanelError(w, r, code, err.Error())
+		return
+	}
+	p.l.Info("phone_vpn certificate renamed",
+		"name", rec.Name,
+		"ip", rec.IP,
+		"fingerprint", rec.Fingerprint,
+	)
+	writePanelJSON(w, http.StatusOK, vpnPanelPhoneRenameResponse{
+		OK:    true,
+		Phone: rec,
+	})
+}
+
 func (p *vpnPanel) servePhonesRevoke(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
@@ -1491,6 +1543,14 @@ func (p *vpnPanel) buildPeerViews() (direct, relayed []vpnPanelPeerView, summary
 			}
 		}
 		view := peerViewOf(h, rtt, loss, bulkState)
+		if reg := p.ctrl.f.phoneRegistry; reg != nil {
+			for _, addr := range h.VpnAddrs {
+				if dn := reg.DisplayNameForIP(addr); dn != "" {
+					view.Name = dn
+					break
+				}
+			}
+		}
 		path := describePeerPath(h)
 		if path == "direct" {
 			summary.Direct++

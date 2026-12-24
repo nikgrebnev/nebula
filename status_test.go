@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/slackhq/nebula/config"
 	"github.com/slackhq/nebula/test"
@@ -169,4 +171,55 @@ func Test_StatusServer_ConfigValidationAndReload(t *testing.T) {
 	require.NoError(t, res.Err)
 	assert.False(t, res.Failed)
 	assert.True(t, res.RestartRequired)
+}
+
+func Test_StatusServer_ReflectsRenamedPhoneName(t *testing.T) {
+	l := test.NewLogger()
+	now := time.Now().UTC().Truncate(time.Second)
+	root, rootPriv, subCA, subPriv, pool := makeSubCATestChain(t, now)
+
+	phoneIP := netip.MustParseAddr("10.99.0.174")
+	phoneCert, phoneFp := signPhoneLeafCert(t, subCA, subPriv, "phone-174", phoneIP, now.Add(-time.Minute), now.Add(24*time.Hour))
+	phoneCC, err := pool.VerifyCertificateChain(now, phoneCert, subCA)
+	require.NoError(t, err)
+
+	srvIP := netip.MustParseAddr("10.99.0.20")
+	srvCert := signRootLeafCert(t, root, rootPriv, "srv-alpha", srvIP, []string{"servers"}, now)
+	srvCC, err := pool.VerifyCertificateChain(now, srvCert, nil)
+	require.NoError(t, err)
+
+	hm := NewHostMapFromConfig(l, config.NewC(l))
+	hm.Lock()
+	hm.Hosts[phoneIP] = &HostInfo{vpnAddrs: []netip.Addr{phoneIP}, ConnectionState: &ConnectionState{peerCert: phoneCC}}
+	hm.Hosts[srvIP] = &HostInfo{vpnAddrs: []netip.Addr{srvIP}, ConnectionState: &ConnectionState{peerCert: srvCC}}
+	hm.Unlock()
+
+	reg, err := newPhoneRegistry(l, PhoneVpnConfig{Enabled: true}, nil, nil)
+	require.NoError(t, err)
+	reg.nowFn = func() time.Time { return now }
+	require.NoError(t, reg.RegisterPhone(PhoneRecord{
+		Fingerprint: strings.ToLower(phoneFp),
+		Name:        "phone-174",
+		IP:          phoneIP.String(),
+		CreatedAt:   now.Unix(),
+		ExpiresAt:   now.Add(24 * time.Hour).Unix(),
+	}))
+	_, err = reg.RenamePhone(phoneFp, "Travel Phone")
+	require.NoError(t, err)
+
+	s := &statusServer{
+		l:       l,
+		c:       config.NewC(l),
+		started: now,
+		ctrl:    &Control{f: &Interface{hostMap: hm, phoneRegistry: reg}},
+	}
+	rep := s.report()
+	byIP := make(map[string]string, len(rep.Peers))
+	for _, p := range rep.Peers {
+		if len(p.VpnAddrs) > 0 {
+			byIP[p.VpnAddrs[0].String()] = p.Name
+		}
+	}
+	assert.Equal(t, "Travel Phone", byIP[phoneIP.String()])
+	assert.Equal(t, "srv-alpha", byIP[srvIP.String()])
 }

@@ -1471,3 +1471,342 @@ func TestPhoneRegistry_EvictsInFlightPendingHandshakesAndUnconditionalCertCheck(
 	_, err = verifier(srvCert, nil)
 	assert.ErrorIs(t, err, cert.ErrBlockListed)
 }
+
+func TestPhoneRegistry_RenamePhone_CRDT_Sync_And_DisplayNameForIP(t *testing.T) {
+	l := test.NewLogger()
+	now := time.Now().UTC().Truncate(time.Second)
+	stateFile := filepath.Join(t.TempDir(), "phones.json")
+
+	root, rootPriv, _, _, pool := makeSubCATestChain(t, now)
+	adminIP := netip.MustParseAddr("10.99.0.10")
+	lh1IP := netip.MustParseAddr("10.99.0.100")
+	lh2IP := netip.MustParseAddr("10.99.0.101")
+
+	adminCert := signRootLeafCert(t, root, rootPriv, "admin-panel", adminIP, []string{"admins"}, now)
+	adminCC, err := pool.VerifyCertificateChain(now, adminCert, nil)
+	require.NoError(t, err)
+
+	// Setup admin node with writer to lighthouse 1.
+	adminWriter := &phoneSyncRecordingWriter{hosts: map[netip.Addr]*HostInfo{}}
+	adminLH := &LightHouse{
+		l:    l,
+		ifce: adminWriter,
+	}
+	adminLHs := []netip.Addr{lh1IP}
+	adminLH.lighthouses.Store(&adminLHs)
+	adminReg, err := newPhoneRegistry(l, PhoneVpnConfig{
+		Enabled:   true,
+		StateFile: stateFile,
+	}, nil, adminLH)
+	require.NoError(t, err)
+	adminReg.nowFn = func() time.Time { return now }
+
+	phoneIP := netip.MustParseAddr("10.99.0.174")
+	fp := strings.Repeat("a", 64)
+	require.NoError(t, adminReg.RegisterPhone(PhoneRecord{
+		Fingerprint: fp,
+		Name:        "phone-174",
+		IP:          phoneIP.String(),
+		CreatedAt:   now.Unix() - 10,
+		ExpiresAt:   now.Unix() + 365*86400,
+	}))
+	adminReg.TouchLastSeen([]netip.Addr{phoneIP}, now)
+	assert.Equal(t, "phone-174", adminReg.DisplayNameForIP(phoneIP))
+	assert.Equal(t, "", adminReg.DisplayNameForIP(netip.MustParseAddr("10.99.0.250")))
+
+	// Validation errors on RenamePhone
+	_, err = adminReg.RenamePhone("bad-fp", "Pixel")
+	assert.ErrorIs(t, err, ErrInvalidPhoneRecord)
+	_, err = adminReg.RenamePhone(fp, "   \t\n  ")
+	assert.ErrorIs(t, err, ErrInvalidPhoneRecord)
+	_, err = adminReg.RenamePhone(strings.Repeat("b", 64), "Pixel")
+	assert.ErrorIs(t, err, ErrPhoneNotFound)
+
+	// RenamePhone sanitizes control chars / unsafe chars and enforces 48-rune limit (survives Save/Load).
+	adminWriter.sent = nil
+	renamed, err := adminReg.RenamePhone(fp, "  Pixel<9>&\u2028\u2029\nPro  ")
+	require.NoError(t, err)
+	assert.Equal(t, "Pixel-9-----Pro", renamed.Name)
+	assert.Equal(t, now.Unix(), renamed.NameUpdatedAt)
+	assert.Equal(t, int64(0), renamed.LastSeen)
+	assert.Equal(t, "Pixel-9-----Pro", adminReg.DisplayNameForIP(phoneIP))
+	require.Len(t, adminWriter.sent, 1)
+
+	// Reload from disk preserves Name + NameUpdatedAt, including 48 Cyrillic runes.
+	longCyr := strings.Repeat("я", 60)
+	renamedCyr, err := adminReg.RenamePhone(fp, longCyr)
+	require.NoError(t, err)
+	assert.Len(t, []rune(renamedCyr.Name), phoneMaxDisplayNameRunes)
+	assert.Equal(t, now.Unix()+1, renamedCyr.NameUpdatedAt)
+
+	reloaded, err := newPhoneRegistry(l, PhoneVpnConfig{
+		Enabled:   true,
+		StateFile: stateFile,
+	}, nil, nil)
+	require.NoError(t, err)
+	reloaded.nowFn = func() time.Time { return now }
+	require.NoError(t, reloaded.Load())
+	assert.Equal(t, renamedCyr.Name, reloaded.DisplayNameForIP(phoneIP))
+	views := reloaded.ListPhones()
+	require.Len(t, views, 1)
+	assert.Equal(t, renamedCyr.NameUpdatedAt, views[0].NameUpdatedAt)
+
+	// Older 1.12.0-dabula6 peer broadcasting nu == 0 NEVER overwrites renamed phone.
+	changed := adminReg.MergeRecord(PhoneRecord{
+		Fingerprint:   fp,
+		Name:          "phone-174",
+		NameUpdatedAt: 0,
+		IP:            phoneIP.String(),
+		CreatedAt:     now.Unix() - 10,
+		ExpiresAt:     now.Unix() + 365*86400,
+	})
+	assert.False(t, changed)
+	assert.Equal(t, renamedCyr.Name, adminReg.DisplayNameForIP(phoneIP))
+
+	// Negative NameUpdatedAt is normalized to 0; future NameUpdatedAt is clamped.
+	futureReg := adminReg.MergeRecord(PhoneRecord{
+		Fingerprint:   fp,
+		Name:          "Future Phone",
+		NameUpdatedAt: now.Unix() + phoneSyncMaxFutureSkew + 9999,
+		IP:            phoneIP.String(),
+		CreatedAt:     now.Unix() - 10,
+		ExpiresAt:     now.Unix() + 365*86400,
+	})
+	assert.True(t, futureReg)
+	assert.Equal(t, now.Unix()+phoneSyncMaxFutureSkew, adminReg.ListPhones()[0].NameUpdatedAt)
+
+	// Deterministic CRDT tie-breaker when NameUpdatedAt > 0 and equal.
+	tieTs := now.Unix() + 100
+	fpTie := strings.Repeat("d", 64)
+	regA, err := newPhoneRegistry(l, PhoneVpnConfig{Enabled: true}, nil, nil)
+	require.NoError(t, err)
+	regA.nowFn = func() time.Time { return now.Add(200 * time.Second) }
+	regB, err := newPhoneRegistry(l, PhoneVpnConfig{Enabled: true}, nil, nil)
+	require.NoError(t, err)
+	regB.nowFn = regA.nowFn
+
+	recAlpha := PhoneRecord{Fingerprint: fpTie, Name: "Alpha", NameUpdatedAt: tieTs, IP: "10.99.0.175", CreatedAt: now.Unix(), ExpiresAt: now.Unix() + 3600}
+	recZeta := PhoneRecord{Fingerprint: fpTie, Name: "Zeta", NameUpdatedAt: tieTs, IP: "10.99.0.175", CreatedAt: now.Unix(), ExpiresAt: now.Unix() + 3600}
+	require.True(t, regA.MergeRecord(recAlpha))
+	require.True(t, regA.MergeRecord(recZeta))
+	require.True(t, regB.MergeRecord(recZeta))
+	require.False(t, regB.MergeRecord(recAlpha))
+	assert.Equal(t, "Zeta", regA.ListPhones()[0].Name)
+	assert.Equal(t, "Zeta", regB.ListPhones()[0].Name)
+
+	// Lighthouse handlePhoneSync forwards renamed reg from admin to sync_with peer lighthouse.
+	lh1 := &LightHouse{amLighthouse: true, l: l}
+	emptyLHs := []netip.Addr{}
+	lh1.lighthouses.Store(&emptyLHs)
+	lh1Static := map[netip.Addr]struct{}{}
+	lh1.staticList.Store(&lh1Static)
+	lh1SyncWith := []netip.Addr{lh2IP}
+	lh1.syncWith.Store(&lh1SyncWith)
+	lh1Reg, err := newPhoneRegistry(l, PhoneVpnConfig{Enabled: true, AdminGroups: []string{"admins"}}, nil, lh1)
+	require.NoError(t, err)
+	lh1Reg.nowFn = func() time.Time { return now }
+	lh1.phoneRegistry = lh1Reg
+	require.NoError(t, lh1Reg.RegisterPhone(PhoneRecord{
+		Fingerprint: fp,
+		Name:        "phone-174",
+		IP:          phoneIP.String(),
+		CreatedAt:   now.Unix() - 10,
+		ExpiresAt:   now.Unix() + 365*86400,
+	}))
+
+	// Send admin's RenamePhone packet into lh1.NewRequestHandler().HandleRequest.
+	_, err = adminReg.RenamePhone(fp, "Work Phone")
+	require.NoError(t, err)
+	lastMsg := adminWriter.sent[len(adminWriter.sent)-1]
+	fwdWriter := &phoneSyncRecordingWriter{
+		hosts: map[netip.Addr]*HostInfo{
+			adminIP: {vpnAddrs: []netip.Addr{adminIP}, ConnectionState: &ConnectionState{peerCert: adminCC}},
+		},
+	}
+	lh1.NewRequestHandler().HandleRequest(netip.AddrPort{}, []netip.Addr{adminIP}, lastMsg.raw, fwdWriter)
+
+	assert.Equal(t, "Work Phone", lh1Reg.DisplayNameForIP(phoneIP))
+	require.Len(t, fwdWriter.sent, 1)
+	assert.Equal(t, lh2IP, fwdWriter.sent[0].dstVpn)
+
+	// Revoked or expired phone returns "" from DisplayNameForIP; reusing IP for active phone works.
+	require.NoError(t, lh1Reg.RevokePhone(fp, "admin"))
+	assert.Equal(t, "", lh1Reg.DisplayNameForIP(phoneIP))
+	fpNew := strings.Repeat("e", 64)
+	require.NoError(t, lh1Reg.RegisterPhone(PhoneRecord{
+		Fingerprint: fpNew,
+		Name:        "Replacement Phone",
+		IP:          phoneIP.String(),
+		CreatedAt:   now.Unix() + 5,
+		ExpiresAt:   now.Unix() + 365*86400,
+	}))
+	assert.Equal(t, "Replacement Phone", lh1Reg.DisplayNameForIP(phoneIP))
+
+	// RenamePhone rejects revoked phone with ErrPhoneRevoked and leaves name untouched.
+	_, err = lh1Reg.RenamePhone(fp, "Cannot Rename")
+	assert.ErrorIs(t, err, ErrPhoneRevoked)
+	var oldPhoneName string
+	for _, ph := range lh1Reg.ListPhones() {
+		if ph.Fingerprint == fp {
+			oldPhoneName = ph.Name
+		}
+	}
+	assert.Equal(t, "Work Phone", oldPhoneName)
+}
+
+func TestPhoneRegistry_Sanitization_SyncChunks_And_RenameRollback(t *testing.T) {
+	l := test.NewLogger()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	root, rootPriv, _, _, pool := makeSubCATestChain(t, now)
+	adminIP := netip.MustParseAddr("10.99.0.10")
+	adminCert := signRootLeafCert(t, root, rootPriv, "admin-panel", adminIP, []string{"admins"}, now)
+	adminCC, err := pool.VerifyCertificateChain(now, adminCert, nil)
+	require.NoError(t, err)
+
+	// 1. normalizePhoneRecord + handlePhoneSync + encodeSyncChunks enforce 48-rune + &-safe sanitization.
+	rawMixed := strings.Repeat("д", 40) + "&<>\"'\u2028\u2029xyz123"
+	wantMixed := strings.Repeat("д", 40) + "-------x"
+	fp := strings.Repeat("a", 64)
+	norm, _, err := normalizePhoneRecord(PhoneRecord{
+		Fingerprint: fp,
+		Name:        rawMixed,
+		IP:          "10.99.0.175",
+		CreatedAt:   now.Unix(),
+		ExpiresAt:   now.Unix() + 3600,
+	}, false)
+	require.NoError(t, err)
+	assert.Equal(t, wantMixed, norm.Name)
+	assert.Len(t, []rune(norm.Name), phoneMaxDisplayNameRunes)
+
+	srcReg, err := newPhoneRegistry(l, PhoneVpnConfig{Enabled: true}, nil, nil)
+	require.NoError(t, err)
+	srcReg.nowFn = func() time.Time { return now }
+	require.NoError(t, srcReg.RegisterPhone(PhoneRecord{
+		Fingerprint:   fp,
+		Name:          rawMixed,
+		NameUpdatedAt: now.Unix(),
+		IP:            "10.99.0.175",
+		CreatedAt:     now.Unix(),
+		ExpiresAt:     now.Unix() + 3600,
+	}))
+	chunks, err := srcReg.encodeSyncChunks()
+	require.NoError(t, err)
+	require.Len(t, chunks, 1)
+	assert.LessOrEqual(t, len(chunks[0]), phoneSyncMaxPacketBytes)
+
+	dstLH := &LightHouse{amLighthouse: true, l: l}
+	emptyLHs := []netip.Addr{}
+	dstLH.lighthouses.Store(&emptyLHs)
+	dstStatic := map[netip.Addr]struct{}{}
+	dstLH.staticList.Store(&dstStatic)
+	dstReg, err := newPhoneRegistry(l, PhoneVpnConfig{Enabled: true, AdminGroups: []string{"admins"}}, nil, dstLH)
+	require.NoError(t, err)
+	dstReg.nowFn = func() time.Time { return now }
+	dstLH.phoneRegistry = dstReg
+
+	w := &phoneSyncRecordingWriter{
+		hosts: map[netip.Addr]*HostInfo{
+			adminIP: {vpnAddrs: []netip.Addr{adminIP}, ConnectionState: &ConnectionState{peerCert: adminCC}},
+		},
+	}
+	// Inject a direct reg packet carrying raw unsanitized name to verify handlePhoneSync normalizes it.
+	rawRegPkt, err := marshalPhoneSyncPacket(phoneSyncMsg{
+		Op: phoneSyncOpReg,
+		Rec: &PhoneRecord{
+			Fingerprint:   fp,
+			Name:          rawMixed,
+			NameUpdatedAt: now.Unix(),
+			IP:            "10.99.0.175",
+			CreatedAt:     now.Unix(),
+			ExpiresAt:     now.Unix() + 3600,
+		},
+	})
+	require.NoError(t, err)
+	dstLH.NewRequestHandler().HandleRequest(netip.AddrPort{}, []netip.Addr{adminIP}, rawRegPkt, w)
+	assert.Equal(t, wantMixed, dstReg.DisplayNameForIP(netip.MustParseAddr("10.99.0.175")))
+
+	// Also verify snapshot chunk roundtrips cleanly from a sync_with peer lighthouse into a fresh registry.
+	lhPeerIP := netip.MustParseAddr("10.99.0.101")
+	syncPeers := []netip.Addr{lhPeerIP}
+	dstLH.syncWith.Store(&syncPeers)
+	snapReg, err := newPhoneRegistry(l, PhoneVpnConfig{Enabled: true, AdminGroups: []string{"admins"}}, nil, dstLH)
+	require.NoError(t, err)
+	snapReg.nowFn = func() time.Time { return now }
+	dstLH.phoneRegistry = snapReg
+	dstLH.NewRequestHandler().HandleRequest(netip.AddrPort{}, []netip.Addr{lhPeerIP}, chunks[0], w)
+	assert.Equal(t, wantMixed, snapReg.DisplayNameForIP(netip.MustParseAddr("10.99.0.175")))
+
+	// 2. encodeSyncChunks defensively trims/clears Name if an oversized in-memory record exceeds packet budget.
+	oversizedReg, err := newPhoneRegistry(l, PhoneVpnConfig{Enabled: true}, nil, nil)
+	require.NoError(t, err)
+	oversizedReg.nowFn = func() time.Time { return now }
+	oversizedFP := strings.Repeat("c", 128)
+	oversizedReg.mu.Lock()
+	oversizedReg.state.Records[oversizedFP] = &PhoneRecord{
+		Fingerprint:       oversizedFP,
+		IssuerFingerprint: strings.Repeat("d", 128),
+		IssuerName:        strings.Repeat("i", 64),
+		RevokedBy:         strings.Repeat("r", 64),
+		Name:              strings.Repeat("п", 300),
+		NameUpdatedAt:     now.Unix(),
+		IP:                "10.99.0.176",
+		CreatedAt:         now.Unix(),
+		ExpiresAt:         now.Unix() + 3600,
+		RevokedAt:         now.Unix(),
+	}
+	oversizedReg.mu.Unlock()
+	oversizedChunks, err := oversizedReg.encodeSyncChunks()
+	require.NoError(t, err)
+	require.Len(t, oversizedChunks, 1)
+	assert.LessOrEqual(t, len(oversizedChunks[0]), phoneSyncMaxPacketBytes)
+	var meta NebulaMeta
+	require.NoError(t, meta.Unmarshal(oversizedChunks[0]))
+	var decoded phoneSyncMsg
+	require.NoError(t, json.Unmarshal(meta.Details.PhonePayload, &decoded))
+	require.Len(t, decoded.Recs, 1)
+	assert.Empty(t, decoded.Recs[0].IssuerName)
+	assert.Empty(t, decoded.Recs[0].RevokedBy)
+	assert.Less(t, len([]rune(decoded.Recs[0].Name)), 300)
+
+	// 3. RenamePhone rolls back in-memory Name & NameUpdatedAt when Save() fails.
+	tmpDir := t.TempDir()
+	stateFile := filepath.Join(tmpDir, "phones.json")
+	rbWriter := &phoneSyncRecordingWriter{hosts: map[netip.Addr]*HostInfo{}}
+	rbLH := &LightHouse{l: l, ifce: rbWriter}
+	rbLHs := []netip.Addr{netip.MustParseAddr("10.99.0.100")}
+	rbLH.lighthouses.Store(&rbLHs)
+	rbReg, err := newPhoneRegistry(l, PhoneVpnConfig{
+		Enabled:   true,
+		StateFile: stateFile,
+	}, nil, rbLH)
+	require.NoError(t, err)
+	rbReg.nowFn = func() time.Time { return now }
+
+	rbFP := strings.Repeat("b", 64)
+	rbIP := netip.MustParseAddr("10.99.0.177")
+	require.NoError(t, rbReg.RegisterPhone(PhoneRecord{
+		Fingerprint:   rbFP,
+		Name:          "Original Name",
+		NameUpdatedAt: now.Unix() - 5,
+		IP:            rbIP.String(),
+		CreatedAt:     now.Unix() - 10,
+		ExpiresAt:     now.Unix() + 3600,
+	}))
+	rbWriter.sent = nil
+
+	blockingFile := filepath.Join(tmpDir, "not-a-dir")
+	require.NoError(t, os.WriteFile(blockingFile, []byte("x"), 0600))
+	rbReg.cfgMu.Lock()
+	rbReg.cfg.StateFile = filepath.Join(blockingFile, "phones.json")
+	rbReg.cfgMu.Unlock()
+
+	_, err = rbReg.RenamePhone(rbFP, "New Name")
+	require.Error(t, err)
+	assert.Empty(t, rbWriter.sent, "failed Save must not broadcast rename")
+	assert.Equal(t, "Original Name", rbReg.DisplayNameForIP(rbIP))
+	rbViews := rbReg.ListPhones()
+	require.Len(t, rbViews, 1)
+	assert.Equal(t, "Original Name", rbViews[0].Name)
+	assert.Equal(t, now.Unix()-5, rbViews[0].NameUpdatedAt)
+}

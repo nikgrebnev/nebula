@@ -116,7 +116,14 @@ func (s *statusServer) mapView(now time.Time) (mapReport, bool) {
 		return mapReport{}, false
 	}
 	if s.ctrl != nil && s.ctrl.f != nil {
+		reg := s.ctrl.f.phoneRegistry
 		for i := range rows {
+			if reg != nil {
+				if dn := reg.DisplayNameForIP(rows[i].Origin); dn != "" {
+					rows[i].Name = dn
+					continue
+				}
+			}
 			if rows[i].Name != "" {
 				continue
 			}

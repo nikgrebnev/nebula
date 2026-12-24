@@ -157,6 +157,13 @@ func TestVpnPanel_PhonesDisabled(t *testing.T) {
 	// POST /api/phones/sync -> 404 with valid CSRF
 	rec = doPanelJSONReq(h, http.MethodPost, "/api/phones/sync", p.csrfToken, map[string]any{})
 	assert.Equal(t, http.StatusNotFound, rec.Code)
+
+	// POST /api/phones/rename -> 503 with valid CSRF when phone registry disabled
+	rec = doPanelJSONReq(h, http.MethodPost, "/api/phones/rename", p.csrfToken, map[string]any{
+		"fingerprint": strings.Repeat("a", 64),
+		"name":        "New Name",
+	})
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
 }
 
 func TestVpnPanel_PhonesAPI_IssueListRevokeSync(t *testing.T) {
@@ -220,6 +227,46 @@ func TestVpnPanel_PhonesAPI_IssueListRevokeSync(t *testing.T) {
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &issued2))
 	assert.NotEqual(t, issued1.Record.Fingerprint, issued2.Record.Fingerprint)
 
+	// 5b. POST /api/phones/rename validation and success
+	rec = doPanelJSONReq(h, http.MethodGet, "/api/phones/rename", "", nil)
+	assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
+
+	rec = doPanelJSONReq(h, http.MethodPost, "/api/phones/rename", "", map[string]any{
+		"fingerprint": issued1.Record.Fingerprint,
+		"name":        "Pixel 9 Pro",
+	})
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+
+	rec = doPanelJSONReq(h, http.MethodPost, "/api/phones/rename", p.csrfToken, map[string]any{
+		"fingerprint": "bad",
+		"name":        "Pixel 9 Pro",
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	rec = doPanelJSONReq(h, http.MethodPost, "/api/phones/rename", p.csrfToken, map[string]any{
+		"fingerprint": issued1.Record.Fingerprint,
+		"name":        "   ",
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	rec = doPanelJSONReq(h, http.MethodPost, "/api/phones/rename", p.csrfToken, map[string]any{
+		"fingerprint": strings.Repeat("f", 64),
+		"name":        "Missing Phone",
+	})
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+
+	rec = doPanelJSONReq(h, http.MethodPost, "/api/phones/rename", p.csrfToken, map[string]any{
+		"fingerprint": issued1.Record.Fingerprint,
+		"name":        "Pixel 9 Pro",
+	})
+	require.Equal(t, http.StatusOK, rec.Code)
+	var renResp vpnPanelPhoneRenameResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &renResp))
+	assert.True(t, renResp.OK)
+	assert.Equal(t, "Pixel 9 Pro", renResp.Phone.Name)
+	assert.Greater(t, renResp.Phone.NameUpdatedAt, int64(0))
+	assert.Equal(t, "Pixel 9 Pro", reg.DisplayNameForIP(netip.MustParseAddr(issued1.Record.IP)))
+
 	// 6. GET /api/state reflects activeCount = 2, totalCount = 2
 	rec = doPanelJSONReq(h, http.MethodGet, "/api/state", "", nil)
 	require.Equal(t, http.StatusOK, rec.Code)
@@ -258,6 +305,13 @@ func TestVpnPanel_PhonesAPI_IssueListRevokeSync(t *testing.T) {
 			assert.True(t, ph.Active)
 		}
 	}
+
+	// 8b. Rename on revoked phone returns 409 Conflict
+	rec = doPanelJSONReq(h, http.MethodPost, "/api/phones/rename", p.csrfToken, map[string]any{
+		"fingerprint": issued1.Record.Fingerprint,
+		"name":        "Should Fail",
+	})
+	assert.Equal(t, http.StatusConflict, rec.Code)
 
 	// 9. Register a phone from a second issuer and test scope=issuer
 	otherIssuerFP := strings.Repeat("b", 64)
@@ -332,17 +386,27 @@ func TestVpnPanel_And_Map_MobileUIContracts(t *testing.T) {
 		`id="phonesSyncBtn"`,
 		`id="killAllPhonesBtn"`,
 		`id="phoneIssueBar"`,
-		`id="phoneNameInput"`,
 		`id="issuePhoneBtn"`,
+		`id="phoneNameDialog"`,
+		`id="phoneNameDialogInput"`,
+		`aria-label="Phone name"`,
+		`placeholder="e.g. Pixel 9, Work phone"`,
+		`id="phoneNameDialogErr"`,
 		`id="phoneQrBox"`,
 		`id="phoneQrImg"`,
 		`id="phoneQrMeta"`,
 		`id="phoneQrText"`,
+		`id="renamePhoneQrBtn"`,
 		`id="hidePhoneQrBtn"`,
 		`id="phoneIssuersBar"`,
 		`id="phonesTable"`,
 		`activePhoneQrFp`,
 		`activePhoneQrIssuerFp`,
+		`activePhoneQrRec`,
+		`fmtValidUntil`,
+		`fmtDurationShort`,
+		`/api/phones/rename`,
+		`data-rename-phone`,
 		`fp.slice(0, 8)`,
 		`.table-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch;max-width:100%}`,
 		`@media(max-width:720px)`,

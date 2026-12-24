@@ -477,10 +477,21 @@ func TestPhoneIssuer_IssuePhoneEndToEnd(t *testing.T) {
 	longName := strings.Repeat("я", 60)
 	issued3, err := issuer.IssuePhone(ifce, longName, 0)
 	require.NoError(t, err)
-	assert.Len(t, []rune(issued3.Record.Name), phoneIssuerMaxNameRunes)
+	assert.Len(t, []rune(issued3.Record.Name), phoneMaxDisplayNameRunes)
 	assert.Equal(t, now.Add(cfg.DefaultTTL).Unix(), issued3.Record.ExpiresAt)
 	assert.NotEqual(t, issued1.Record.IP, issued3.Record.IP)
 	assert.NotEqual(t, issued2.Record.IP, issued3.Record.IP)
+
+	// Issue #4 with 48-rune Cyrillic + unsafe chars (&<>"') + QR roundtrip
+	mixedRaw := strings.Repeat("б", 40) + "&<>\"'abcde"
+	issued4, err := issuer.IssuePhone(ifce, mixedRaw, 0)
+	require.NoError(t, err)
+	wantMixed := strings.Repeat("б", 40) + "-----abc"
+	assert.Equal(t, wantMixed, issued4.Record.Name)
+	assert.Len(t, []rune(issued4.Record.Name), phoneMaxDisplayNameRunes)
+	prof4, err := DecodePhoneProfileQR(issued4.QRText)
+	require.NoError(t, err)
+	assert.Equal(t, wantMixed, prof4.Name)
 }
 
 func TestPhoneIssuer_IssuePhoneErrorsAndMainConfigTest(t *testing.T) {

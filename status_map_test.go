@@ -287,3 +287,36 @@ func TestLinkFlagExitNat_EndToEnd(t *testing.T) {
 	assert.Contains(t, uiW.Body.String(), `flags.push("exitNat")`)
 	assert.Contains(t, uiW.Body.String(), `r.exitNat ? "E"`)
 }
+
+func Test_StatusServer_MapViewReflectsRenamedPhoneName(t *testing.T) {
+	l := test.NewLogger()
+	now := time.Now().UTC().Truncate(time.Second)
+	phoneIP := netip.MustParseAddr("10.99.0.174")
+
+	nm := newNodeLinkMap()
+	nm.setOriginName(phoneIP, "phone-174")
+	nm.apply(phoneIP, 1, 0, nil, now)
+
+	reg, err := newPhoneRegistry(l, PhoneVpnConfig{Enabled: true}, nil, nil)
+	require.NoError(t, err)
+	reg.nowFn = func() time.Time { return now }
+	fp := strings.Repeat("a", 64)
+	require.NoError(t, reg.RegisterPhone(PhoneRecord{
+		Fingerprint: fp,
+		Name:        "phone-174",
+		IP:          phoneIP.String(),
+		CreatedAt:   now.Unix(),
+		ExpiresAt:   now.Add(24 * time.Hour).Unix(),
+	}))
+	_, err = reg.RenamePhone(fp, "Travel Phone")
+	require.NoError(t, err)
+
+	s := &statusServer{
+		l:    l,
+		ctrl: &Control{f: &Interface{lightHouse: &LightHouse{nodeMap: nm}, phoneRegistry: reg}},
+	}
+	rep, ok := s.mapView(now)
+	require.True(t, ok)
+	require.Len(t, rep.Rows, 1)
+	assert.Equal(t, "Travel Phone", rep.Rows[0].Name)
+}

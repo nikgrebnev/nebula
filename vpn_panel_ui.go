@@ -77,6 +77,11 @@ textarea{min-height:60px;resize:vertical;width:100%}
 .tabs button.active{background:rgba(88,166,255,.22);border-color:var(--accent);color:#fff}
 .kpi{display:flex;flex-wrap:wrap;gap:8px}
 .empty{padding:14px;text-align:center;color:var(--muted)}
+.actions{display:flex;gap:6px;align-items:center;flex-wrap:nowrap}
+dialog{background:var(--panel);color:var(--txt);border:1px solid var(--line);border-radius:10px;padding:16px;width:min(400px,calc(100vw - 24px));max-width:100%;margin:auto;box-shadow:0 12px 36px rgba(0,0,0,.6)}
+dialog::backdrop{background:rgba(0,0,0,.65)}
+dialog h3{margin:0 0 6px;font-size:15px}
+dialog .field-err{color:#ff7b72;font-size:12px;margin-top:6px;display:none}
 </style>
 </head>
 <body>
@@ -241,7 +246,6 @@ textarea{min-height:60px;resize:vertical;width:100%}
       </span>
     </h2>
     <div id="phoneIssueBar" class="row" style="display:none">
-      <input id="phoneNameInput" placeholder="Phone label (optional)" maxlength="48" style="flex:1;min-width:min(200px,100%)">
       <button id="issuePhoneBtn" class="primary" type="button">Authorize Phone</button>
     </div>
     <div id="phoneQrBox" class="row" style="display:none;align-items:flex-start;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--panel2);gap:14px">
@@ -254,6 +258,7 @@ textarea{min-height:60px;resize:vertical;width:100%}
           <button id="copyPhoneQrBtn" class="sm" type="button">Copy payload</button>
         </details>
         <div class="row">
+          <button id="renamePhoneQrBtn" type="button">Rename</button>
           <button id="hidePhoneQrBtn" type="button">Hide QR</button>
         </div>
       </div>
@@ -277,6 +282,19 @@ textarea{min-height:60px;resize:vertical;width:100%}
   </section>
 </main>
 
+<dialog id="phoneNameDialog" aria-labelledby="phoneNameDialogTitle">
+  <form id="phoneNameForm" novalidate>
+    <h3 id="phoneNameDialogTitle">Authorize Phone</h3>
+    <div id="phoneNameDialogSub" class="sub" style="margin-bottom:10px"></div>
+    <input id="phoneNameDialogInput" type="text" maxlength="48" autocomplete="off" aria-label="Phone name" placeholder="e.g. Pixel 9, Work phone" style="width:100%;min-height:44px">
+    <div id="phoneNameDialogErr" class="field-err" role="alert"></div>
+    <div class="row" style="justify-content:flex-end;margin-top:14px">
+      <button id="phoneNameCancelBtn" type="button" style="min-height:44px">Cancel</button>
+      <button id="phoneNameSubmitBtn" class="primary" type="submit" style="min-height:44px">Authorize</button>
+    </div>
+  </form>
+</dialog>
+
 <div id="toast"></div>
 
 <script>
@@ -291,6 +309,10 @@ textarea{min-height:60px;resize:vertical;width:100%}
   let phonesPollInFlight = false;
   let activePhoneQrFp = '';
   let activePhoneQrIssuerFp = '';
+  let activePhoneQrRec = null;
+  let phoneDialogState = null;
+  let phoneDialogBusy = false;
+  let phoneDialogSeq = 0;
 
   const $ = id => document.getElementById(id);
   const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -510,6 +532,42 @@ textarea{min-height:60px;resize:vertical;width:100%}
     return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
   }
 
+  function fmtDurationShort(sec) {
+    if (!sec || sec <= 0) return '0h';
+    if (sec < 86400) return Math.max(1, Math.round(sec / 3600)) + 'h';
+    return Math.max(1, Math.round(sec / 86400)) + 'd';
+  }
+
+  function fmtValidUntil(expiresSec, createdSec) {
+    if (!expiresSec) return '—';
+    const nowSec = Math.floor(Date.now() / 1000);
+    const remSec = expiresSec - nowSec;
+    if (remSec <= 0) {
+      return 'expired (' + fmtTs(expiresSec) + ')';
+    }
+    const spanSec = (createdSec && expiresSec > createdSec && remSec >= (expiresSec - createdSec) - 60)
+      ? (expiresSec - createdSec)
+      : remSec;
+    if (spanSec < 86400) {
+      const hrs = Math.max(1, Math.round(spanSec / 3600));
+      return 'valid ' + hrs + ' ' + (hrs === 1 ? 'hour' : 'hours') + ' (until ' + fmtTs(expiresSec) + ')';
+    }
+    const days = Math.max(1, Math.round(spanSec / 86400));
+    return 'valid ' + days + ' ' + (days === 1 ? 'day' : 'days') + ' (until ' + fmtTs(expiresSec) + ')';
+  }
+
+  function renderPhoneQrMeta(rec) {
+    if (!rec) {
+      $('phoneQrMeta').textContent = '';
+      return;
+    }
+    const name = rec.n || rec.name || 'phone';
+    const ip = rec.ip || '—';
+    const ea = rec.ea || rec.expires_at || 0;
+    const ca = rec.ca || rec.created_at || 0;
+    $('phoneQrMeta').textContent = name + ' • ' + ip + ' • ' + fmtValidUntil(ea, ca);
+  }
+
   function renderPhonesSummary(s) {
     const pv = s.phoneVpn;
     const enabled = !!(pv && pv.enabled);
@@ -575,6 +633,11 @@ textarea{min-height:60px;resize:vertical;width:100%}
       const shown = list.find(p => (p.fingerprint || '') === activePhoneQrFp);
       if (shown && shown.revoked) {
         clearPhoneQr();
+      } else if (shown && activePhoneQrRec) {
+        if ((shown.name || '') !== (activePhoneQrRec.n || activePhoneQrRec.name || '')) {
+          activePhoneQrRec = Object.assign({}, activePhoneQrRec, { n: shown.name, name: shown.name });
+        }
+        renderPhoneQrMeta(activePhoneQrRec);
       }
     }
 
@@ -583,6 +646,7 @@ textarea{min-height:60px;resize:vertical;width:100%}
       tbody.innerHTML = '<tr><td colspan="6" class="empty">No phones registered</td></tr>';
       return;
     }
+    const nowSec = Math.floor(Date.now() / 1000);
     tbody.innerHTML = list.map(p => {
       const fp = p.fingerprint || '';
       const issuer = p.issuer_name || (p.issuer_fingerprint ? p.issuer_fingerprint.slice(0, 8) : '—');
@@ -596,7 +660,10 @@ textarea{min-height:60px;resize:vertical;width:100%}
       } else {
         statusHtml = '<span class="pill info">Active</span>';
       }
-      const dates = fmtTs(p.created_at) + ' / ' + fmtTs(p.expires_at);
+      const isExpired = !!p.expired || (p.expires_at > 0 && p.expires_at <= nowSec);
+      const durSuffix = isExpired ? ' (expired)' : ((p.expires_at > 0 && p.created_at > 0 && p.expires_at > p.created_at) ? (' (' + fmtDurationShort(p.expires_at - p.created_at) + ')') : '');
+      const dates = fmtTs(p.created_at) + ' → ' + fmtTs(p.expires_at) + durSuffix;
+      const renameBtn = '<button class="sm" type="button" data-rename-phone="' + esc(fp) + '" data-phone-name="' + esc(p.name || '') + '"' + (p.revoked ? ' disabled' : '') + '>Rename</button>';
       const killBtn = '<button class="sm danger" type="button" data-kill-phone="' + esc(fp) + '" data-phone-label="' + esc(p.name || p.ip || fp.slice(0, 8)) + '"' + (p.revoked ? ' disabled' : '') + '>Kill</button>';
       return '<tr class="' + (p.online ? 'active-row' : '') + '">' +
         '<td>' + esc(p.name || '—') + '</td>' +
@@ -604,7 +671,7 @@ textarea{min-height:60px;resize:vertical;width:100%}
         '<td>' + esc(issuer) + '</td>' +
         '<td>' + statusHtml + '</td>' +
         '<td class="mono">' + esc(dates) + '</td>' +
-        '<td>' + killBtn + '</td>' +
+        '<td><div class="actions">' + renameBtn + killBtn + '</div></td>' +
         '</tr>';
     }).join('');
   }
@@ -625,6 +692,7 @@ textarea{min-height:60px;resize:vertical;width:100%}
   function clearPhoneQr() {
     activePhoneQrFp = '';
     activePhoneQrIssuerFp = '';
+    activePhoneQrRec = null;
     $('phoneQrBox').style.display = 'none';
     $('phoneQrImg').removeAttribute('src');
     $('phoneQrMeta').textContent = '';
@@ -839,26 +907,137 @@ textarea{min-height:60px;resize:vertical;width:100%}
     }
   };
 
-  $('issuePhoneBtn').onclick = async () => {
-    const btn = $('issuePhoneBtn');
-    btn.disabled = true;
+  function openPhoneNameDialog(mode, fp, currentName) {
+    phoneDialogSeq++;
+    phoneDialogBusy = false;
+    phoneDialogState = { mode, fp: fp || '' };
+    const dlg = $('phoneNameDialog');
+    const inp = $('phoneNameDialogInput');
+    const errEl = $('phoneNameDialogErr');
+    const cancelBtn = $('phoneNameCancelBtn');
+    const submitBtn = $('phoneNameSubmitBtn');
+    cancelBtn.disabled = false;
+    submitBtn.disabled = false;
+    errEl.textContent = '';
+    errEl.style.display = 'none';
+    if (mode === 'rename') {
+      $('phoneNameDialogTitle').textContent = 'Rename Phone';
+      $('phoneNameDialogSub').textContent = 'Enter a new display name for this phone.';
+      $('phoneNameSubmitBtn').textContent = 'Save name';
+      inp.value = currentName || '';
+    } else {
+      $('phoneNameDialogTitle').textContent = 'Authorize Phone';
+      $('phoneNameDialogSub').textContent = 'Enter a display name for this phone certificate.';
+      $('phoneNameSubmitBtn').textContent = 'Authorize';
+      inp.value = '';
+    }
+    if (dlg.showModal) {
+      if (!dlg.open) dlg.showModal();
+    } else {
+      dlg.setAttribute('open', '');
+    }
+    inp.focus();
+    if (mode === 'rename' && inp.value) inp.select();
+  }
+
+  function closePhoneNameDialog() {
+    if (phoneDialogBusy) return;
+    const dlg = $('phoneNameDialog');
+    phoneDialogState = null;
+    if (dlg.close) {
+      if (dlg.open) dlg.close();
+    } else {
+      dlg.removeAttribute('open');
+    }
+  }
+
+  $('phoneNameCancelBtn').onclick = () => {
+    if (!phoneDialogBusy) closePhoneNameDialog();
+  };
+  $('phoneNameDialog').addEventListener('cancel', e => {
+    if (phoneDialogBusy) {
+      e.preventDefault();
+      return;
+    }
+    phoneDialogState = null;
+  });
+  $('phoneNameDialogInput').oninput = () => {
+    $('phoneNameDialogErr').style.display = 'none';
+  };
+
+  $('issuePhoneBtn').onclick = () => openPhoneNameDialog('issue', '', '');
+
+  $('renamePhoneQrBtn').onclick = () => {
+    if (!activePhoneQrFp) return;
+    const curName = activePhoneQrRec ? (activePhoneQrRec.n || activePhoneQrRec.name || '') : '';
+    openPhoneNameDialog('rename', activePhoneQrFp, curName);
+  };
+
+  $('phoneNameForm').onsubmit = async e => {
+    e.preventDefault();
+    if (!phoneDialogState || phoneDialogBusy) return;
+    const inp = $('phoneNameDialogInput');
+    const errEl = $('phoneNameDialogErr');
+    const cancelBtn = $('phoneNameCancelBtn');
+    const submitBtn = $('phoneNameSubmitBtn');
+    const name = inp.value.trim();
+    if (!name) {
+      errEl.textContent = 'Phone name is required.';
+      errEl.style.display = 'block';
+      inp.focus();
+      return;
+    }
+    phoneDialogBusy = true;
+    const seq = ++phoneDialogSeq;
+    cancelBtn.disabled = true;
+    submitBtn.disabled = true;
+    errEl.style.display = 'none';
+    const mode = phoneDialogState.mode;
+    const fp = phoneDialogState.fp;
     try {
-      const name = $('phoneNameInput').value.trim();
-      const res = await api('POST', '/api/phones/issue', { name });
-      const rec = res.phone || {};
-      activePhoneQrFp = rec.fp || '';
-      activePhoneQrIssuerFp = rec.ifp || '';
-      $('phoneQrImg').src = res.qrPngDataUrl || '';
-      $('phoneQrMeta').textContent = (rec.n || 'phone') + ' • ' + (rec.ip || '—') + ' • expires ' + fmtTs(rec.ea);
-      $('phoneQrText').textContent = res.qrText || '';
-      $('phoneQrBox').style.display = 'flex';
-      $('phoneNameInput').value = '';
-      toast('Phone authorized: ' + (rec.n || rec.ip || ''), 'ok');
-      await refreshPhones();
-    } catch (e) {
-      toast(e.message, 'err');
+      if (mode === 'rename') {
+        const res = await api('POST', '/api/phones/rename', { fingerprint: fp, name });
+        if (seq !== phoneDialogSeq) return;
+        const rec = res.phone || {};
+        if (activePhoneQrFp && activePhoneQrFp === fp) {
+          activePhoneQrRec = Object.assign({}, activePhoneQrRec || {}, rec);
+          renderPhoneQrMeta(activePhoneQrRec);
+        }
+        phoneDialogBusy = false;
+        cancelBtn.disabled = false;
+        submitBtn.disabled = false;
+        closePhoneNameDialog();
+        toast('Phone renamed: ' + (rec.n || name), 'ok');
+        await refreshPhones();
+      } else {
+        const res = await api('POST', '/api/phones/issue', { name });
+        if (seq !== phoneDialogSeq) return;
+        const rec = res.phone || {};
+        activePhoneQrRec = rec;
+        activePhoneQrFp = rec.fp || '';
+        activePhoneQrIssuerFp = rec.ifp || '';
+        $('phoneQrImg').src = res.qrPngDataUrl || '';
+        renderPhoneQrMeta(activePhoneQrRec);
+        $('phoneQrText').textContent = res.qrText || '';
+        $('phoneQrBox').style.display = 'flex';
+        phoneDialogBusy = false;
+        cancelBtn.disabled = false;
+        submitBtn.disabled = false;
+        closePhoneNameDialog();
+        toast('Phone authorized: ' + (rec.n || rec.ip || ''), 'ok');
+        await refreshPhones();
+      }
+    } catch (err) {
+      if (seq !== phoneDialogSeq) return;
+      errEl.textContent = err.message;
+      errEl.style.display = 'block';
+      inp.focus();
     } finally {
-      btn.disabled = false;
+      if (seq === phoneDialogSeq) {
+        phoneDialogBusy = false;
+        cancelBtn.disabled = false;
+        submitBtn.disabled = false;
+      }
     }
   };
 
@@ -885,6 +1064,13 @@ textarea{min-height:60px;resize:vertical;width:100%}
   };
 
   $('phonesBody').onclick = async e => {
+    const renameBtn = e.target.closest('button[data-rename-phone]');
+    if (renameBtn) {
+      const fp = renameBtn.getAttribute('data-rename-phone') || '';
+      const curName = renameBtn.getAttribute('data-phone-name') || '';
+      if (fp) openPhoneNameDialog('rename', fp, curName);
+      return;
+    }
     const btn = e.target.closest('button[data-kill-phone]');
     if (!btn) return;
     const fp = btn.getAttribute('data-kill-phone');

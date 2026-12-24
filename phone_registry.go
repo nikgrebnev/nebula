@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/rcrowley/go-metrics"
@@ -39,6 +40,8 @@ const (
 	phoneSyncExitPullInterval         = 30 * time.Second
 	phoneOnlineThreshold              = 2 * time.Minute
 	phoneMaxNameLen                   = 64
+	phoneMaxDisplayNameRunes          = 48
+	phoneMaxDisplayNameBytes          = phoneMaxDisplayNameRunes * utf8.UTFMax
 	phoneMaxFingerprintLen            = 128
 
 	phoneSyncOpReg  = "reg"
@@ -56,6 +59,10 @@ var (
 	ErrPhonePoolExhausted = errors.New("phone VPN IP pool is exhausted")
 	// ErrInvalidPhoneRecord is returned when a PhoneRecord fails validation.
 	ErrInvalidPhoneRecord = errors.New("invalid phone record")
+	// ErrPhoneNotFound is returned when a requested phone record does not exist.
+	ErrPhoneNotFound = errors.New("phone record not found")
+	// ErrPhoneRevoked is returned when mutating a phone record that has already been revoked.
+	ErrPhoneRevoked = errors.New("phone record is revoked")
 )
 
 // PhoneRecord describes one issued phone certificate in the distributed registry.
@@ -64,6 +71,7 @@ var (
 type PhoneRecord struct {
 	Fingerprint       string `json:"fp"`
 	Name              string `json:"n,omitempty"`
+	NameUpdatedAt     int64  `json:"nu,omitempty"`
 	IP                string `json:"ip,omitempty"`
 	IssuerFingerprint string `json:"ifp,omitempty"`
 	IssuerName        string `json:"in,omitempty"`
@@ -78,6 +86,7 @@ type PhoneRecord struct {
 type PhoneView struct {
 	Fingerprint       string `json:"fingerprint"`
 	Name              string `json:"name"`
+	NameUpdatedAt     int64  `json:"name_updated_at,omitempty"`
 	IP                string `json:"ip"`
 	IssuerFingerprint string `json:"issuer_fingerprint"`
 	IssuerName        string `json:"issuer_name"`
@@ -274,6 +283,28 @@ func (r *PhoneRegistry) clampFutureTimestamp(ts, nowUnix int64) int64 {
 	return ts
 }
 
+func sanitizePhoneDisplayName(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	var b strings.Builder
+	b.Grow(min(len(trimmed), phoneMaxDisplayNameBytes))
+
+	runes := 0
+	for _, r := range trimmed {
+		if r == utf8.RuneError {
+			continue
+		}
+		if unicode.IsControl(r) || r == '<' || r == '>' || r == '"' || r == '\'' || r == '\\' || r == '/' || r == '`' || r == '&' || r == '\u2028' || r == '\u2029' {
+			r = '-'
+		}
+		if runes >= phoneMaxDisplayNameRunes {
+			break
+		}
+		b.WriteRune(r)
+		runes++
+	}
+	return strings.TrimSpace(b.String())
+}
+
 func sanitizePhoneString(s string, maxBytes int) string {
 	var b strings.Builder
 	b.Grow(min(len(s), maxBytes))
@@ -327,7 +358,8 @@ func normalizePhoneRecord(rec PhoneRecord, allowTombstone bool) (PhoneRecord, ne
 
 	out := PhoneRecord{
 		Fingerprint:       fp,
-		Name:              sanitizePhoneString(rec.Name, phoneMaxNameLen),
+		Name:              sanitizePhoneDisplayName(rec.Name),
+		NameUpdatedAt:     max(rec.NameUpdatedAt, 0),
 		IP:                normIP,
 		IssuerFingerprint: issuerFp,
 		IssuerName:        sanitizePhoneString(rec.IssuerName, phoneMaxNameLen),
@@ -357,6 +389,7 @@ func (r *PhoneRegistry) mergeRecord(rec PhoneRecord, allowTombstone bool) bool {
 	}
 	nowUnix := r.now().Unix()
 	norm.RevokedAt = r.clampFutureTimestamp(norm.RevokedAt, nowUnix)
+	norm.NameUpdatedAt = r.clampFutureTimestamp(norm.NameUpdatedAt, nowUnix)
 	incomingLastSeen := norm.LastSeen
 	norm.LastSeen = 0
 
@@ -394,9 +427,19 @@ func (r *PhoneRegistry) mergeRecordLocked(norm PhoneRecord, parsedIP netip.Addr)
 		changed = true
 	}
 
-	if cur.Name == "" && norm.Name != "" {
-		cur.Name = norm.Name
-		changed = true
+	if norm.Name != "" {
+		if cur.Name == "" {
+			cur.Name = norm.Name
+			cur.NameUpdatedAt = max(cur.NameUpdatedAt, norm.NameUpdatedAt)
+			changed = true
+		} else if norm.NameUpdatedAt > cur.NameUpdatedAt {
+			cur.Name = norm.Name
+			cur.NameUpdatedAt = norm.NameUpdatedAt
+			changed = true
+		} else if norm.NameUpdatedAt > 0 && norm.NameUpdatedAt == cur.NameUpdatedAt && norm.Name > cur.Name {
+			cur.Name = norm.Name
+			changed = true
+		}
 	}
 	if cur.IP == "" && norm.IP != "" {
 		cur.IP = norm.IP
@@ -765,6 +808,7 @@ func (r *PhoneRegistry) Load() error {
 			continue
 		}
 		norm.RevokedAt = r.clampFutureTimestamp(norm.RevokedAt, nowUnix)
+		norm.NameUpdatedAt = r.clampFutureTimestamp(norm.NameUpdatedAt, nowUnix)
 		ls := norm.LastSeen
 		norm.LastSeen = 0
 		r.mergeRecordLocked(norm, parsedIP)
@@ -1076,6 +1120,7 @@ func (r *PhoneRegistry) ListPhones() []PhoneView {
 		views = append(views, PhoneView{
 			Fingerprint:       rec.Fingerprint,
 			Name:              rec.Name,
+			NameUpdatedAt:     rec.NameUpdatedAt,
 			IP:                rec.IP,
 			IssuerFingerprint: rec.IssuerFingerprint,
 			IssuerName:        rec.IssuerName,
@@ -1129,6 +1174,7 @@ func (r *PhoneRegistry) RegisterPhone(rec PhoneRecord) error {
 		norm.CreatedAt = nowUnix
 	}
 	norm.RevokedAt = r.clampFutureTimestamp(norm.RevokedAt, nowUnix)
+	norm.NameUpdatedAt = r.clampFutureTimestamp(norm.NameUpdatedAt, nowUnix)
 	norm.LastSeen = 0
 
 	r.mu.Lock()
@@ -1154,6 +1200,104 @@ func (r *PhoneRegistry) RegisterPhone(rec PhoneRecord) error {
 		r.broadcastToLighthouses(raw)
 	}
 	return nil
+}
+
+// RenamePhone updates a registered phone's display name locally with a monotonic
+// NameUpdatedAt timestamp, persists atomically, and broadcasts the updated
+// PhoneRecord to lighthouses (or sync_with peers when invoked on a lighthouse).
+func (r *PhoneRegistry) RenamePhone(fp, newName string) (PhoneRecord, error) {
+	if r == nil {
+		return PhoneRecord{}, errors.New("phone registry is not enabled")
+	}
+	normFp := normalizePhoneFingerprint(fp)
+	if normFp == "" {
+		return PhoneRecord{}, fmt.Errorf("%w: invalid phone fingerprint", ErrInvalidPhoneRecord)
+	}
+	cleanName := sanitizePhoneDisplayName(newName)
+	if cleanName == "" {
+		return PhoneRecord{}, fmt.Errorf("%w: phone name is required", ErrInvalidPhoneRecord)
+	}
+
+	nowUnix := r.now().Unix()
+	r.mu.Lock()
+	cur := r.state.Records[normFp]
+	if cur == nil {
+		r.mu.Unlock()
+		return PhoneRecord{}, ErrPhoneNotFound
+	}
+	if r.isRecordRevokedLocked(cur) {
+		r.mu.Unlock()
+		return PhoneRecord{}, ErrPhoneRevoked
+	}
+	prevName := cur.Name
+	prevNameUpdatedAt := cur.NameUpdatedAt
+	nextNameUpdatedAt := max(nowUnix, prevNameUpdatedAt+1)
+
+	cp := *cur
+	cp.Name = cleanName
+	cp.NameUpdatedAt = nextNameUpdatedAt
+	cp.LastSeen = 0
+
+	raw, err := marshalPhoneSyncPacket(phoneSyncMsg{Op: phoneSyncOpReg, Rec: &cp})
+	if err != nil {
+		r.mu.Unlock()
+		return PhoneRecord{}, err
+	}
+
+	cur.Name = cleanName
+	cur.NameUpdatedAt = nextNameUpdatedAt
+	r.mu.Unlock()
+
+	if err := r.Save(); err != nil {
+		r.mu.Lock()
+		if r.state.Records[normFp] == cur && cur.Name == cleanName && cur.NameUpdatedAt == nextNameUpdatedAt {
+			cur.Name = prevName
+			cur.NameUpdatedAt = prevNameUpdatedAt
+		}
+		r.mu.Unlock()
+		return PhoneRecord{}, err
+	}
+
+	r.broadcastToLighthouses(raw)
+	return cp, nil
+}
+
+// DisplayNameForIP returns the current display name for an active (non-revoked,
+// non-expired) phone record assigned to ip, or "" when ip does not belong to an
+// active phone. Performs an O(1) RLock lookup via ipIndex.
+func (r *PhoneRegistry) DisplayNameForIP(ip netip.Addr) string {
+	if r == nil || !ip.IsValid() {
+		return ""
+	}
+	nowUnix := r.now().Unix()
+	ip = ip.Unmap()
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	fps := r.ipIndex[ip]
+	if len(fps) == 0 {
+		return ""
+	}
+	var best *PhoneRecord
+	for _, fp := range fps {
+		rec := r.state.Records[fp]
+		if rec == nil || rec.Name == "" {
+			continue
+		}
+		if r.isRecordRevokedLocked(rec) {
+			continue
+		}
+		if rec.ExpiresAt > 0 && nowUnix >= rec.ExpiresAt {
+			continue
+		}
+		if best == nil || rec.CreatedAt > best.CreatedAt || (rec.CreatedAt == best.CreatedAt && rec.Fingerprint < best.Fingerprint) {
+			best = rec
+		}
+	}
+	if best == nil {
+		return ""
+	}
+	return best.Name
 }
 
 // RevokePhone revokes a single phone certificate fingerprint locally, tears down
@@ -1494,12 +1638,25 @@ func (r *PhoneRegistry) encodeSyncChunks() ([][]byte, error) {
 				}
 			}
 			cur.Recs = []PhoneRecord{rec}
-			// If a single record somehow still exceeds budget (defensive), trim optional metadata.
+			// If a single record somehow still exceeds budget (defensive), trim optional metadata
+			// and finally truncate/clear Name on the chunk copy so snapshot sync cannot stall.
 			if !phoneSyncFits(cur) {
 				trimmed := rec
 				trimmed.IssuerName = ""
 				trimmed.RevokedBy = ""
 				cur.Recs = []PhoneRecord{trimmed}
+				if !phoneSyncFits(cur) {
+					runes := []rune(trimmed.Name)
+					for len(runes) > 0 && !phoneSyncFits(cur) {
+						runes = runes[:len(runes)/2]
+						trimmed.Name = strings.TrimSpace(string(runes))
+						cur.Recs = []PhoneRecord{trimmed}
+					}
+					if !phoneSyncFits(cur) {
+						trimmed.Name = ""
+						cur.Recs = []PhoneRecord{trimmed}
+					}
+				}
 			}
 		}
 	}
@@ -1984,6 +2141,7 @@ func (lhh *LightHouseHandler) handlePhoneSync(n *NebulaMeta, fromVpnAddrs []neti
 			norm.CreatedAt = now.Unix()
 		}
 		norm.RevokedAt = reg.clampFutureTimestamp(norm.RevokedAt, now.Unix())
+		norm.NameUpdatedAt = reg.clampFutureTimestamp(norm.NameUpdatedAt, now.Unix())
 		norm.LastSeen = 0
 		if !isPeerLH && norm.RevokedAt > 0 && peerCert != nil && peerCert.Certificate != nil {
 			if authName := sanitizePhoneString(peerCert.Certificate.Name(), phoneMaxNameLen); authName != "" {

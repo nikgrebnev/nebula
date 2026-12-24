@@ -11,14 +11,12 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/slackhq/nebula/cert"
 )
 
 const (
-	phoneIssuerMaxNameRunes    = 48
 	phoneIssuerMaxLighthouses  = 10
 	phoneIssuerQRPNGSizePixels = 320
 )
@@ -451,26 +449,7 @@ func resolvePhoneIssuerSelfName(ifce *Interface, fallback string) string {
 }
 
 func sanitizePhoneIssueName(raw string, ip netip.Addr) string {
-	trimmed := strings.TrimSpace(raw)
-	var b strings.Builder
-	b.Grow(min(len(trimmed), phoneIssuerMaxNameRunes*utf8.UTFMax))
-
-	runes := 0
-	for _, r := range trimmed {
-		if r == utf8.RuneError {
-			continue
-		}
-		if unicode.IsControl(r) || r == '<' || r == '>' || r == '"' || r == '\'' || r == '\\' || r == '/' || r == '`' {
-			r = '-'
-		}
-		if runes >= phoneIssuerMaxNameRunes {
-			break
-		}
-		b.WriteRune(r)
-		runes++
-	}
-
-	cleaned := strings.TrimSpace(b.String())
+	cleaned := sanitizePhoneDisplayName(raw)
 	if cleaned == "" {
 		rawIP := ip.AsSlice()
 		return fmt.Sprintf("phone-%d", rawIP[len(rawIP)-1])
