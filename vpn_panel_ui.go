@@ -134,7 +134,7 @@ dialog .field-err{color:#ff7b72;font-size:12px;margin-top:6px;display:none}
         <div class="sub" style="margin-bottom:6px">Priority queue (top = primary):</div>
         <div id="queueList" class="queue-list"></div>
         <div class="row" style="margin-top:8px">
-          <input id="customExitIp" class="mono" placeholder="192.168.110.3" style="flex:1;min-width:120px">
+          <input id="customExitIp" class="mono" placeholder="10.100.0.1" style="flex:1;min-width:120px">
           <button id="addCustomExitBtn" type="button">+ Add IP</button>
         </div>
       </div>

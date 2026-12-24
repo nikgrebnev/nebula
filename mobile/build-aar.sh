@@ -79,10 +79,19 @@ if ! command -v gomobile >/dev/null 2>&1; then
 fi
 
 mkdir -p "$(dirname "${OUT_AAR}")"
+OUT_AAR="$(cd "$(dirname "${OUT_AAR}")" && pwd)/$(basename "${OUT_AAR}")"
 
-cd "${SCRIPT_DIR}"
-exec gomobile bind \
+# Stage source outside $HOME without .git so gomobile's generated go.mod replace
+# directives do not embed the developer's local workspace path into BuildInfo.
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+STAGE_DIR="$(mktemp -d /tmp/nebula-aar-src.XXXXXX)"
+trap 'rm -rf "${STAGE_DIR}"' EXIT
+tar -C "${REPO_ROOT}" --exclude='.git' -cf - . | tar -C "${STAGE_DIR}" -xf -
+
+cd "${STAGE_DIR}/mobile"
+gomobile bind \
   -v \
+  -trimpath \
   -ldflags="-s -w" \
   -target="${TARGET}" \
   -androidapi="${ANDROID_API}" \

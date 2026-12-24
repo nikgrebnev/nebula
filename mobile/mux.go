@@ -40,12 +40,14 @@ type rawMuxConfig struct {
 }
 
 type rawMuxNetwork struct {
-	ID           string `json:"id"`
-	Name         string `json:"name"`
-	QR           string `json:"qr"`
-	Primary      bool   `json:"primary"`
-	PanelListen  string `json:"panel_listen"`
-	StatusListen string `json:"status_listen"`
+	ID            string   `json:"id"`
+	Name          string   `json:"name"`
+	QR            string   `json:"qr"`
+	Primary       bool     `json:"primary"`
+	PanelListen   string   `json:"panel_listen"`
+	StatusListen  string   `json:"status_listen"`
+	PreferredExit string   `json:"preferred_exit,omitempty"`
+	AllowedExits  []string `json:"allowed_exits,omitempty"`
 }
 
 type rawMuxAppRoute struct {
@@ -65,14 +67,16 @@ type muxAppRoute struct {
 }
 
 type parsedMuxNetwork struct {
-	id           string
-	name         string
-	primary      bool
-	profile      *nebula.PhoneProfile
-	vpnIP        netip.Addr
-	vpnIP4       [4]byte
-	panelListen  string
-	statusListen string
+	id            string
+	name          string
+	primary       bool
+	profile       *nebula.PhoneProfile
+	vpnIP         netip.Addr
+	vpnIP4        [4]byte
+	panelListen   string
+	statusListen  string
+	preferredExit string
+	allowedExits  []string
 }
 
 type parsedMuxConfig struct {
@@ -489,6 +493,19 @@ func startMultiNodeWithIO(configJSON string, tun io.ReadWriteCloser, dataDir str
 		}
 		m.networks = append(m.networks, mn)
 		m.networksByID[mn.id] = mn
+
+		if len(netCfg.allowedExits) > 0 {
+			if err := ctrl.SetExitPool(netCfg.allowedExits); err != nil {
+				rollback()
+				return nil, fmt.Errorf("set exit pool for network %q: %w", netCfg.id, err)
+			}
+		}
+		if netCfg.preferredExit != "" {
+			if err := ctrl.SelectExit(netCfg.preferredExit); err != nil {
+				rollback()
+				return nil, fmt.Errorf("select preferred exit for network %q: %w", netCfg.id, err)
+			}
+		}
 	}
 
 	if err := m.applyAppRoutes(cfg.appRoutes, cfg.defaultNetworkID); err != nil {
@@ -634,6 +651,46 @@ func (m *MultiNode) SelectExit(networkID string, exitIP string) error {
 		return fmt.Errorf("unknown network %q", networkID)
 	}
 	return mn.ctrl.SelectExit(exitIP)
+}
+
+// SetExitPool updates the eligible exit pool for automatic exit selection and
+// failover on the specified network live with zero reconnect. exitsJSON is a
+// JSON array of IP strings (e.g. ["10.0.0.1","10.0.0.2"]); "[]" or empty
+// clears the filter so all configured and discovered exits are eligible.
+func (m *MultiNode) SetExitPool(networkID string, exitsJSON string) error {
+	if err := m.ensureRunning(); err != nil {
+		return err
+	}
+	id := strings.TrimSpace(networkID)
+	mn := m.networkByID(id)
+	if mn == nil || mn.ctrl == nil {
+		return fmt.Errorf("unknown network %q", networkID)
+	}
+	ips, err := parseMuxExitPoolJSON(exitsJSON)
+	if err != nil {
+		return err
+	}
+	return mn.ctrl.SetExitPool(ips)
+}
+
+func parseMuxExitPoolJSON(exitsJSON string) ([]string, error) {
+	trimmed := strings.TrimSpace(exitsJSON)
+	if trimmed == "" {
+		return nil, nil
+	}
+	var ips []string
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	if err := dec.Decode(&ips); err != nil {
+		return nil, fmt.Errorf("invalid exit pool JSON: %w", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, errors.New("invalid exit pool JSON: unexpected trailing data")
+	}
+	if ips == nil {
+		return nil, errors.New("exit pool JSON must be an array")
+	}
+	return ips, nil
 }
 
 // SetAppRoutes updates per-app network routing and pushes per-network exit
@@ -1108,15 +1165,39 @@ func parseMuxConfigJSON(configJSON string) (parsedMuxConfig, error) {
 			name = prof.Name
 		}
 
+		prefExit := strings.TrimSpace(n.PreferredExit)
+		if prefExit != "" {
+			ip, err := netip.ParseAddr(prefExit)
+			if err != nil || ip.IsUnspecified() {
+				return out, fmt.Errorf("networks[%d] (%s) invalid preferred_exit %q", i, n.ID, n.PreferredExit)
+			}
+			prefExit = ip.Unmap().String()
+		}
+
+		var allowedExits []string
+		if len(n.AllowedExits) > 0 {
+			allowedExits = make([]string, 0, len(n.AllowedExits))
+			for j, rawIP := range n.AllowedExits {
+				s := strings.TrimSpace(rawIP)
+				ip, err := netip.ParseAddr(s)
+				if err != nil || ip.IsUnspecified() {
+					return out, fmt.Errorf("networks[%d] (%s) invalid allowed_exits[%d] %q", i, n.ID, j, rawIP)
+				}
+				allowedExits = append(allowedExits, ip.Unmap().String())
+			}
+		}
+
 		out.networks = append(out.networks, parsedMuxNetwork{
-			id:           n.ID,
-			name:         name,
-			primary:      isPrimary,
-			profile:      prof,
-			vpnIP:        vpnIP,
-			vpnIP4:       vpnIP.As4(),
-			panelListen:  panelListen,
-			statusListen: statusListen,
+			id:            n.ID,
+			name:          name,
+			primary:       isPrimary,
+			profile:       prof,
+			vpnIP:         vpnIP,
+			vpnIP4:        vpnIP.As4(),
+			panelListen:   panelListen,
+			statusListen:  statusListen,
+			preferredExit: prefExit,
+			allowedExits:  allowedExits,
 		})
 	}
 

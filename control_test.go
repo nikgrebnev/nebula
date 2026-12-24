@@ -2,6 +2,7 @@ package nebula
 
 import (
 	"bytes"
+	"encoding/json"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -316,4 +317,209 @@ func Test_ControlPathStats_MatchedFallback(t *testing.T) {
 	assert.False(t, exactStats[0].Chain.IsValid())
 	assert.False(t, exactStats[1].Current)
 	assert.True(t, exactStats[1].Chain.IsValid())
+}
+
+func TestControl_MobileStatus_ExitHopPathAndJSON(t *testing.T) {
+	now := time.Now()
+	l := test.NewLogger()
+	hm := newHostMap(l)
+
+	relayKnownIP := netip.MustParseAddr("10.42.0.2")
+	relayChainHop2MapIP := netip.MustParseAddr("10.42.0.3")
+	relayUnknownIP := netip.MustParseAddr("10.42.0.9")
+
+	exitDirectIP := netip.MustParseAddr("10.42.0.10")
+	exitSingleHopIP := netip.MustParseAddr("10.42.0.11")
+	exitChainIP := netip.MustParseAddr("10.42.0.12")
+	exitUnknownHopIP := netip.MustParseAddr("10.42.0.13")
+	exitColdIP := netip.MustParseAddr("10.42.0.14")
+
+	// Known relay in hostMap with certificate name.
+	relayKnownHI := &HostInfo{
+		vpnAddrs: []netip.Addr{relayKnownIP},
+		ConnectionState: &ConnectionState{
+			peerCert: &cert.CachedCertificate{Certificate: &dummyCert{name: "relay-eu"}},
+		},
+	}
+	relayKnownHI.relayState.InsertRelay(exitSingleHopIP, 201, &Relay{
+		Type: TerminalType, State: Established, LocalIndex: 201, PeerAddr: exitSingleHopIP,
+	})
+	relayKnownHI.relayState.InsertRelay(exitChainIP, 202, &Relay{
+		Type: TerminalType, State: Established, LocalIndex: 202, PeerAddr: exitChainIP, ChainNext: relayChainHop2MapIP,
+	})
+	hm.Hosts[relayKnownIP] = relayKnownHI
+
+	// Relay without cert name in hostMap (name unknown -> via_name omitted, chain falls back to IP).
+	relayUnknownHI := &HostInfo{vpnAddrs: []netip.Addr{relayUnknownIP}}
+	relayUnknownHI.relayState.InsertRelay(exitUnknownHopIP, 203, &Relay{
+		Type: TerminalType, State: Established, LocalIndex: 203, PeerAddr: exitUnknownHopIP, ChainNext: netip.MustParseAddr("10.42.0.99"),
+	})
+	hm.Hosts[relayUnknownIP] = relayUnknownHI
+
+	// Second hop relay name supplied via linkMap (nodeMap) even without a direct hostMap tunnel.
+	lm := newLinkMap()
+	lm.rows[relayChainHop2MapIP] = &linkRow{
+		seq:     1,
+		updated: now,
+		name:    "relay-us",
+		entries: map[linkKey]linkSample{
+			{peer: exitChainIP}: {seq: 1, rttUs: 25000, at: now},
+		},
+	}
+
+	// 1. Direct exit with 12.5% loss (1 lost of 8 rounds -> roundTenth = 12.5%).
+	directHI := hostWithStats(exitDirectIP.String(), map[pathKey]pathStat{
+		{uplink: 1}: statRTT(now, 14*time.Millisecond, ".......X"),
+	})
+	directHI.ConnectionState = &ConnectionState{
+		peerCert: &cert.CachedCertificate{Certificate: &dummyCert{name: "exit-direct"}},
+	}
+	directHI.remote.Store(&remoteVia{addr: netip.MustParseAddrPort("1.2.3.4:4242"), uplink: 1})
+	hm.Hosts[exitDirectIP] = directHI
+
+	// 2. Single-hop relayed exit via known relay ("relay-eu").
+	singleHopHI := &HostInfo{
+		vpnAddrs: []netip.Addr{exitSingleHopIP},
+		ConnectionState: &ConnectionState{
+			peerCert: &cert.CachedCertificate{Certificate: &dummyCert{name: "exit-single"}},
+		},
+	}
+	singleHopHI.relayState.InsertRelayTo(relayKnownIP)
+	hm.Hosts[exitSingleHopIP] = singleHopHI
+
+	// 3. Multi-hop chained exit: relay-eu -> relay-us (linkMap name).
+	chainHI := hostWithStats(exitChainIP.String(), map[pathKey]pathStat{
+		{relay: relayKnownIP, chainNext: relayChainHop2MapIP}: statRTT(now, 33*time.Millisecond, "....X"),
+	})
+	chainHI.ConnectionState = &ConnectionState{
+		peerCert: &cert.CachedCertificate{Certificate: &dummyCert{name: "exit-chain"}},
+	}
+	chainHI.relayState.InsertRelayTo(relayKnownIP)
+	chainHI.pinPath(relayKnownIP, relayChainHop2MapIP)
+	hm.Hosts[exitChainIP] = chainHI
+
+	// 4. Multi-hop chained exit where neither relay has a known friendly name -> fallback to IP in chain, via_name omitted.
+	unknownHopHI := &HostInfo{
+		vpnAddrs: []netip.Addr{exitUnknownHopIP},
+		ConnectionState: &ConnectionState{
+			peerCert: &cert.CachedCertificate{Certificate: &dummyCert{name: "exit-unknown-via"}},
+		},
+	}
+	unknownHopHI.relayState.InsertRelayTo(relayUnknownIP)
+	hm.Hosts[exitUnknownHopIP] = unknownHopHI
+
+	ifce := &Interface{
+		hostMap:    hm,
+		myVpnAddrs: []netip.Addr{netip.MustParseAddr("10.42.0.1")},
+		lightHouse: &LightHouse{nodeMap: lm},
+	}
+	ec, err := newExitClientForInterface(l, nil, ifce, ExitClientConfig{
+		Exits: []netip.Addr{exitDirectIP, exitSingleHopIP, exitChainIP, exitUnknownHopIP, exitColdIP},
+	})
+	require.NoError(t, err)
+	ifce.exitClient = ec
+
+	c := &Control{state: StateStarted, f: ifce, l: l}
+	snap := c.MobileStatus()
+	require.Len(t, snap.Exits, 5)
+
+	// Verify struct values.
+	assert.Equal(t, MobileExitStatus{
+		IP:        exitDirectIP.String(),
+		Name:      "exit-direct",
+		Healthy:   true,
+		RTTMs:     14,
+		Selected:  true,
+		HasTunnel: true,
+		Direct:    true,
+		LossPct:   12.5,
+	}, snap.Exits[0])
+
+	assert.Equal(t, MobileExitStatus{
+		IP:        exitSingleHopIP.String(),
+		Name:      "exit-single",
+		Healthy:   true,
+		Selected:  false,
+		HasTunnel: true,
+		Direct:    false,
+		Via:       relayKnownIP.String(),
+		ViaName:   "relay-eu",
+	}, snap.Exits[1])
+
+	assert.Equal(t, MobileExitStatus{
+		IP:        exitChainIP.String(),
+		Name:      "exit-chain",
+		Healthy:   true,
+		RTTMs:     33,
+		Selected:  false,
+		HasTunnel: true,
+		Direct:    false,
+		Via:       relayKnownIP.String(),
+		ViaName:   "relay-eu",
+		Chain:     []string{"relay-eu", "relay-us"},
+		LossPct:   20,
+	}, snap.Exits[2])
+
+	assert.Equal(t, MobileExitStatus{
+		IP:        exitUnknownHopIP.String(),
+		Name:      "exit-unknown-via",
+		Healthy:   true,
+		Selected:  false,
+		HasTunnel: true,
+		Direct:    false,
+		Via:       relayUnknownIP.String(),
+		ViaName:   "",
+		Chain:     []string{relayUnknownIP.String(), "10.42.0.99"},
+	}, snap.Exits[3])
+
+	assert.Equal(t, MobileExitStatus{
+		IP:        exitColdIP.String(),
+		Healthy:   true,
+		HasTunnel: false,
+		Direct:    false,
+	}, snap.Exits[4])
+
+	// Verify MobileStatusJSON exact JSON field names and omitempty behavior.
+	raw := c.MobileStatusJSON()
+	var parsed struct {
+		Exits []map[string]any `json:"exits"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(raw), &parsed))
+	require.Len(t, parsed.Exits, 5)
+
+	// Direct exit: has_tunnel=true, direct=true, loss_pct=12.5, via/via_name/chain omitted.
+	assert.Equal(t, true, parsed.Exits[0]["has_tunnel"])
+	assert.Equal(t, true, parsed.Exits[0]["direct"])
+	assert.Equal(t, 12.5, parsed.Exits[0]["loss_pct"])
+	assert.NotContains(t, parsed.Exits[0], "via")
+	assert.NotContains(t, parsed.Exits[0], "via_name")
+	assert.NotContains(t, parsed.Exits[0], "chain")
+
+	// Single-hop relay: via & via_name present, chain & loss_pct omitted.
+	assert.Equal(t, true, parsed.Exits[1]["has_tunnel"])
+	assert.Equal(t, false, parsed.Exits[1]["direct"])
+	assert.Equal(t, relayKnownIP.String(), parsed.Exits[1]["via"])
+	assert.Equal(t, "relay-eu", parsed.Exits[1]["via_name"])
+	assert.NotContains(t, parsed.Exits[1], "chain")
+	assert.NotContains(t, parsed.Exits[1], "loss_pct")
+
+	// Multi-hop chain: via, via_name, chain, loss_pct all present.
+	assert.Equal(t, true, parsed.Exits[2]["has_tunnel"])
+	assert.Equal(t, false, parsed.Exits[2]["direct"])
+	assert.Equal(t, relayKnownIP.String(), parsed.Exits[2]["via"])
+	assert.Equal(t, "relay-eu", parsed.Exits[2]["via_name"])
+	assert.Equal(t, []any{"relay-eu", "relay-us"}, parsed.Exits[2]["chain"])
+	assert.Equal(t, 20.0, parsed.Exits[2]["loss_pct"])
+
+	// Unknown relay name: via present, via_name omitted, chain uses IP fallbacks.
+	assert.Equal(t, relayUnknownIP.String(), parsed.Exits[3]["via"])
+	assert.NotContains(t, parsed.Exits[3], "via_name")
+	assert.Equal(t, []any{relayUnknownIP.String(), "10.42.0.99"}, parsed.Exits[3]["chain"])
+
+	// Cold exit: has_tunnel=false, direct=false explicitly serialized.
+	assert.Equal(t, false, parsed.Exits[4]["has_tunnel"])
+	assert.Equal(t, false, parsed.Exits[4]["direct"])
+	assert.NotContains(t, parsed.Exits[4], "via")
+	assert.NotContains(t, parsed.Exits[4], "chain")
+	assert.NotContains(t, parsed.Exits[4], "loss_pct")
 }

@@ -702,3 +702,137 @@ func Test_ConnectionManager_RehandshakeIntervalMustBeADuration(t *testing.T) {
 	assert.Equal(t, int64(30*time.Minute), nc.pathRecheckInterval.Load())
 	assert.Contains(t, logged.String(), "timers.rehandshake_interval is not a valid duration")
 }
+
+func Test_ConnectionManager_RebindRecoverySweepAbortsStaleProbeAndProbesIdleExit(t *testing.T) {
+	l := test.NewLogger()
+	hm := newHostMap(l)
+	lh := newTestLighthouse()
+	lh.relaysForMe.Store(&[]netip.Addr{})
+	exitIP := netip.MustParseAddr("10.42.0.10")
+
+	ec, err := newExitClient(exitClientOptions{
+		Config: ExitClientConfig{
+			DefaultEnabled: true,
+			Exits:          []netip.Addr{exitIP},
+		},
+		Logger: l,
+	})
+	require.NoError(t, err)
+
+	conf := config.NewC(l)
+	require.NoError(t, conf.LoadString("timers:\n  path_probe_interval: 20s\n"))
+	punchy := NewPunchyFromConfig(l, conf, nil)
+	cm, err := newConnectionManagerFromConfig(l, conf, hm, punchy)
+	require.NoError(t, err)
+
+	ifce := &Interface{
+		l:                 l,
+		hostMap:           hm,
+		lightHouse:        lh,
+		outside:           &udp.NoopConn{},
+		writers:           []udp.Conn{&udp.NoopConn{}},
+		exitClient:        ec,
+		connectionManager: cm,
+	}
+	cm.intf = ifce
+
+	now := time.Unix(1700006000, 0)
+	hi := &HostInfo{
+		vpnAddrs:        []netip.Addr{exitIP},
+		localIndexId:    77,
+		remoteIndexId:   88,
+		ConnectionState: &ConnectionState{myCert: &dummyCert{version: cert.Version1}},
+		lastUsed:        now.Add(-60 * time.Second), // idle well beyond 2*checkInterval
+	}
+	hi.SetRemote(netip.MustParseAddrPort("198.51.100.10:4242"))
+	cm.probeRound.Store(5)
+	// Simulate an in-flight pre-rebind probe round started 1s ago.
+	hi.probe = &pathProbeState{
+		round:   5,
+		started: now.Add(-time.Second),
+		legs:    []probeLeg{{uplink: 0}},
+	}
+	hi.lastProbeAt = now.Add(-time.Second)
+	hm.unlockedAddHostInfo(hi, ifce)
+
+	nb, out := make([]byte, 12), make([]byte, mtu)
+	cm.runRebindRecoverySweep(nb, out, now)
+
+	require.NotNil(t, hi.probe, "idle configured exit peer must start a fresh probe round on rebind")
+	assert.Greater(t, hi.probe.round, uint64(5), "stale pre-rebind probe round must be aborted and replaced")
+}
+
+func Test_ConnectionManager_RebindRecoverySweepJudgesAndPinsRelayWithinPathProbeWait(t *testing.T) {
+	l := test.NewLogger()
+	hm := newHostMap(l)
+	lh := newTestLighthouse()
+	relayIP := netip.MustParseAddr("10.42.0.2")
+	exitIP := netip.MustParseAddr("10.42.0.10")
+	lh.relaysForMe.Store(&[]netip.Addr{relayIP})
+
+	ec, err := newExitClient(exitClientOptions{
+		Config: ExitClientConfig{
+			DefaultEnabled: true,
+			Exits:          []netip.Addr{exitIP},
+		},
+		Logger: l,
+	})
+	require.NoError(t, err)
+
+	conf := config.NewC(l)
+	require.NoError(t, conf.LoadString("timers:\n  path_probe_interval: 20s\n"))
+	punchy := NewPunchyFromConfig(l, conf, nil)
+	cm, err := newConnectionManagerFromConfig(l, conf, hm, punchy)
+	require.NoError(t, err)
+
+	ifce := &Interface{
+		l:                 l,
+		hostMap:           hm,
+		lightHouse:        lh,
+		outside:           &udp.NoopConn{},
+		writers:           []udp.Conn{&udp.NoopConn{}},
+		exitClient:        ec,
+		connectionManager: cm,
+	}
+	cm.intf = ifce
+
+	// Add established relay tunnel so probeCandidates includes relayIP.
+	relayHi := &HostInfo{
+		vpnAddrs:        []netip.Addr{relayIP},
+		localIndexId:    55,
+		remoteIndexId:   66,
+		ConnectionState: &ConnectionState{myCert: &dummyCert{version: cert.Version1}},
+	}
+	relayHi.SetRemote(netip.MustParseAddrPort("198.51.100.2:4242"))
+	hm.unlockedAddHostInfo(relayHi, ifce)
+
+	hi := &HostInfo{
+		vpnAddrs:        []netip.Addr{exitIP},
+		localIndexId:    77,
+		remoteIndexId:   88,
+		ConnectionState: &ConnectionState{myCert: &dummyCert{version: cert.Version1}},
+	}
+	hi.SetRemote(netip.MustParseAddrPort("198.51.100.10:4242"))
+	hm.unlockedAddHostInfo(hi, ifce)
+	_, err = AddRelay(l, relayHi, hm, exitIP, nil, TerminalType, Established)
+	require.NoError(t, err)
+
+	now := time.Unix(1700007000, 0)
+	nb, out := make([]byte, 12), make([]byte, mtu)
+	// Anchor earlyProbeTimer wheel clock before rebind sweep.
+	cm.runEarlyProbes(nb, out, now)
+
+	cm.runRebindRecoverySweep(nb, out, now)
+	require.NotNil(t, hi.probe)
+	round := hi.probe.round
+	// Relay leg (index 1) replies promptly; direct leg (index 0) is dead.
+	hi.notePathProbeReply(pathProbePayload(round, 1), now.Add(25*time.Millisecond))
+
+	// Advance earlyProbeTimer past pathProbeWait (3s) without waiting 10-20s.
+	for step := 500 * time.Millisecond; step <= emergencyProbeWakeup+500*time.Millisecond; step += 500 * time.Millisecond {
+		cm.runEarlyProbes(nb, out, now.Add(step))
+	}
+
+	assert.Equal(t, relayIP, hi.PinnedRelay(), "post-rebind probe must pin healthy relay within ~3.25s")
+	assert.False(t, hi.isPendingDeletion(), "idle tunnel must not be marked pendingDeletion during fast rebind judgment")
+}

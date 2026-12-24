@@ -602,7 +602,36 @@ func TestExitClient_ProbeInterfacePeerHealth(t *testing.T) {
 	assert.True(t, h.Reachable)
 	assert.False(t, h.Direct)
 	assert.Equal(t, relayIP, h.Via)
+	assert.False(t, h.Chain.IsValid())
 	assert.True(t, h.isHealthy())
+
+	// Peer reachable via an unpinned 2-hop relay chain -> populates Via and Chain.
+	hop2IP := netip.MustParseAddr("10.42.0.3")
+	chainedIP := netip.MustParseAddr("10.42.0.14")
+	relayHI.relayState.InsertRelay(chainedIP, 101, &Relay{
+		Type: TerminalType, State: Established, LocalIndex: 101, PeerAddr: chainedIP, ChainNext: hop2IP,
+	})
+	chainedHI := &HostInfo{vpnAddrs: []netip.Addr{chainedIP}}
+	chainedHI.relayState.InsertRelayTo(relayIP)
+	hm.Hosts[chainedIP] = chainedHI
+
+	h = probeInterfacePeerHealth(ifce, chainedIP, now)
+	assert.True(t, h.HasTunnel)
+	assert.True(t, h.Reachable)
+	assert.False(t, h.Direct)
+	assert.Equal(t, relayIP, h.Via)
+	assert.Equal(t, hop2IP, h.Chain)
+	assert.True(t, h.isHealthy())
+
+	// Pinned 2-hop chain overrides direct remote and populates Via and Chain.
+	chainedHI.remote.Store(&remoteVia{addr: netip.MustParseAddrPort("5.6.7.8:4242"), uplink: 1})
+	chainedHI.pinPath(relayIP, hop2IP)
+	h = probeInterfacePeerHealth(ifce, chainedIP, now)
+	assert.True(t, h.HasTunnel)
+	assert.True(t, h.Reachable)
+	assert.False(t, h.Direct)
+	assert.Equal(t, relayIP, h.Via)
+	assert.Equal(t, hop2IP, h.Chain)
 }
 
 type stubRouteDevice struct {
@@ -1134,9 +1163,15 @@ func TestExitClient_FastestRTTSmartFailback(t *testing.T) {
 		require.True(t, ok)
 		assert.Equal(t, exitD, cand)
 
-		// When no healthy candidate has a measured RTT, fall back to exits order.
+		// Warm unmeasured candidate (HasTunnel=true, RTTMs=0) beats cold candidate (HasTunnel=false).
 		health[exitC] = exitPeerHealth{HasTunnel: true, Reachable: false}
 		health[exitD] = exitPeerHealth{HasTunnel: true, Reachable: true, RTTMs: 0}
+		cand, ok = bestHealthyCandidate([]netip.Addr{exitA, exitB, exitC, exitD}, exitA, health)
+		require.True(t, ok)
+		assert.Equal(t, exitD, cand)
+
+		// When all healthy candidates are cold (or same unmeasured tier), fall back to exits order.
+		health[exitD] = exitPeerHealth{HasTunnel: false}
 		cand, ok = bestHealthyCandidate([]netip.Addr{exitA, exitB, exitC, exitD}, exitA, health)
 		require.True(t, ok)
 		assert.Equal(t, exitB, cand)
@@ -1261,4 +1296,394 @@ func TestExitClient_FastestRTTSmartFailback(t *testing.T) {
 		assert.Equal(t, slowExit, snap.ActiveExit)
 		assert.Contains(t, snap.LastSwitchReason, "failback")
 	})
+}
+
+func TestExitClient_RebindGraceWindow(t *testing.T) {
+	exitA := netip.MustParseAddr("10.42.0.10")
+	exitB := netip.MustParseAddr("10.42.0.11")
+
+	t.Run("NotifyRebind suppresses failover during grace window even with NotifyPeerDegraded", func(t *testing.T) {
+		var mu sync.Mutex
+		now := time.Unix(1700004000, 0)
+		health := map[netip.Addr]exitPeerHealth{
+			exitA: {HasTunnel: true, Reachable: false, BulkState: "fail"},
+			exitB: {HasTunnel: true, Reachable: true, RTTMs: 12},
+		}
+		probeCount := 0
+		ec, err := newExitClient(exitClientOptions{
+			Config: ExitClientConfig{
+				DefaultEnabled:    true,
+				Exits:             []netip.Addr{exitA, exitB},
+				AutoFailover:      true,
+				AutoFailback:      true,
+				FailoverInterval:  20 * time.Millisecond,
+				FailoverThreshold: 2,
+			},
+			Logger: test.NewLogger(),
+			Now: func() time.Time {
+				mu.Lock()
+				defer mu.Unlock()
+				return now
+			},
+			Probe: func(ip netip.Addr, _ time.Time) exitPeerHealth {
+				mu.Lock()
+				defer mu.Unlock()
+				probeCount++
+				return health[ip]
+			},
+		})
+		require.NoError(t, err)
+		require.NoError(t, ec.SelectActiveExit(exitA))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ec.Start(ctx)
+		defer func() { require.NoError(t, ec.Close()) }()
+
+		ec.NotifyRebind()
+		for i := 0; i < 4; i++ {
+			ec.NotifyPeerDegraded(exitA)
+			time.Sleep(15 * time.Millisecond)
+		}
+
+		assert.Equal(t, exitA, ec.Snapshot(now).ActiveExit)
+		ec.mu.Lock()
+		assert.Equal(t, 0, ec.unhealthyTicks)
+		assert.True(t, ec.lastUnhealthyAt.IsZero())
+		assert.True(t, ec.coldSince.IsZero())
+		ec.mu.Unlock()
+
+		// Also verify auto mode (no manualExit) is protected during the 8s grace window.
+		require.NoError(t, ec.Configure(ExitClientUpdate{ActiveExit: &exitA}))
+		ec.NotifyRebind()
+		ec.evaluateFailover(now.Add(3 * time.Second))
+		ec.evaluateFailover(now.Add(5 * time.Second))
+		ec.evaluateFailover(now.Add(7 * time.Second))
+		assert.Equal(t, exitA, ec.Snapshot(now).ActiveExit)
+		mu.Lock()
+		assert.GreaterOrEqual(t, probeCount, 1)
+		mu.Unlock()
+	})
+
+	t.Run("persistent failure fails over after 8s grace expires and auto_failback restores manualExit", func(t *testing.T) {
+		var mu sync.Mutex
+		now := time.Unix(1700005000, 0)
+		health := map[netip.Addr]exitPeerHealth{
+			exitA: {HasTunnel: true, Reachable: true, RTTMs: 40},
+			exitB: {HasTunnel: true, Reachable: true, RTTMs: 12},
+		}
+		ec, err := newExitClient(exitClientOptions{
+			Config: ExitClientConfig{
+				DefaultEnabled:    true,
+				Exits:             []netip.Addr{exitA, exitB},
+				AutoFailover:      true,
+				AutoFailback:      true,
+				FailoverInterval:  2 * time.Second,
+				FailoverThreshold: 2,
+			},
+			Logger: test.NewLogger(),
+			Now: func() time.Time {
+				mu.Lock()
+				defer mu.Unlock()
+				return now
+			},
+			Probe: func(ip netip.Addr, _ time.Time) exitPeerHealth {
+				mu.Lock()
+				defer mu.Unlock()
+				return health[ip]
+			},
+		})
+		require.NoError(t, err)
+		require.NoError(t, ec.SelectActiveExit(exitA))
+
+		// Simulate roam drop during 8s grace window: stays on exitA.
+		ec.NotifyRebind()
+		mu.Lock()
+		health[exitA] = exitPeerHealth{HasTunnel: true, Reachable: false}
+		mu.Unlock()
+		ec.evaluateFailover(now.Add(3 * time.Second))
+		ec.evaluateFailover(now.Add(7 * time.Second))
+		assert.Equal(t, exitA, ec.Snapshot(now).ActiveExit)
+
+		// After grace window expires (8s), persistent failure triggers failover after threshold=2 ticks.
+		ec.evaluateFailover(now.Add(8 * time.Second))
+		assert.Equal(t, exitA, ec.Snapshot(now).ActiveExit) // 1 unhealthy tick
+		ec.evaluateFailover(now.Add(10 * time.Second))
+		assert.Equal(t, exitB, ec.Snapshot(now).ActiveExit) // failed over to exitB
+
+		// Once exitA recovers healthy and holds for threshold=2 ticks, auto_failback returns to manual exitA.
+		mu.Lock()
+		health[exitA] = exitPeerHealth{HasTunnel: true, Reachable: true, RTTMs: 40}
+		mu.Unlock()
+		ec.evaluateFailover(now.Add(12 * time.Second))
+		assert.Equal(t, exitB, ec.Snapshot(now).ActiveExit) // 1 failback tick
+		ec.evaluateFailover(now.Add(14 * time.Second))
+		snap := ec.Snapshot(now.Add(14 * time.Second))
+		assert.Equal(t, exitA, snap.ActiveExit)
+		assert.Contains(t, snap.LastSwitchReason, "failback")
+	})
+
+	t.Run("post-rebind probe clears grace window early on confirmed 100% loss or recovery", func(t *testing.T) {
+		var mu sync.Mutex
+		now := time.Unix(1700005500, 0)
+		health := map[netip.Addr]exitPeerHealth{
+			exitA: {HasTunnel: true, Reachable: true, LossPct: 0, LastProbeAt: now.Add(-10 * time.Second)},
+			exitB: {HasTunnel: true, Reachable: true, RTTMs: 12},
+		}
+		ec, err := newExitClient(exitClientOptions{
+			Config: ExitClientConfig{
+				DefaultEnabled:    true,
+				Exits:             []netip.Addr{exitA, exitB},
+				AutoFailover:      true,
+				AutoFailback:      true,
+				FailoverInterval:  2 * time.Second,
+				FailoverThreshold: 2,
+			},
+			Logger: test.NewLogger(),
+			Now: func() time.Time {
+				mu.Lock()
+				defer mu.Unlock()
+				return now
+			},
+			Probe: func(ip netip.Addr, _ time.Time) exitPeerHealth {
+				mu.Lock()
+				defer mu.Unlock()
+				return health[ip]
+			},
+		})
+		require.NoError(t, err)
+		require.NoError(t, ec.SelectActiveExit(exitA))
+
+		ec.NotifyRebind()
+
+		// Pre-rebind stale probe (LastProbeAt <= rebindAt) with 100% loss does NOT end grace early.
+		mu.Lock()
+		health[exitA] = exitPeerHealth{HasTunnel: true, Reachable: false, LossPct: 100, LastProbeAt: now.Add(-time.Second)}
+		mu.Unlock()
+		ec.evaluateFailover(now.Add(1 * time.Second))
+		assert.Equal(t, exitA, ec.Snapshot(now).ActiveExit)
+		ec.mu.Lock()
+		assert.False(t, ec.rebindGraceUntil.IsZero())
+		assert.Equal(t, 0, ec.unhealthyTicks)
+		ec.mu.Unlock()
+
+		// Post-rebind probe completes (LastProbeAt > rebindAt) with 100% loss: ends grace early at +2s!
+		mu.Lock()
+		health[exitA] = exitPeerHealth{HasTunnel: true, Reachable: false, LossPct: 100, LastProbeAt: now.Add(500 * time.Millisecond)}
+		mu.Unlock()
+		ec.evaluateFailover(now.Add(2 * time.Second))
+		ec.mu.Lock()
+		assert.True(t, ec.rebindGraceUntil.IsZero(), "post-rebind 100% loss probe must clear rebind grace early")
+		assert.Equal(t, 1, ec.unhealthyTicks)
+		ec.mu.Unlock()
+		assert.Equal(t, exitA, ec.Snapshot(now).ActiveExit)
+
+		// Second unhealthy tick at +4s (still well inside 8s grace) fails over to exitB immediately.
+		ec.evaluateFailover(now.Add(4 * time.Second))
+		assert.Equal(t, exitB, ec.Snapshot(now.Add(4*time.Second)).ActiveExit)
+	})
+}
+
+func TestExitClient_PinManualExitNeverFailsOver(t *testing.T) {
+	exitA := netip.MustParseAddr("10.42.0.10")
+	slowExit := netip.MustParseAddr("10.42.0.11")
+	t0 := time.Unix(1700006000, 0)
+
+	health := map[netip.Addr]exitPeerHealth{
+		exitA:    {HasTunnel: true, Reachable: true, RTTMs: 10},
+		slowExit: {HasTunnel: true, Reachable: true, RTTMs: 60},
+	}
+
+	ec, err := newExitClient(exitClientOptions{
+		Config: ExitClientConfig{
+			DefaultEnabled:    true,
+			Exits:             []netip.Addr{exitA, slowExit},
+			PinManualExit:     true,
+			AutoFailover:      true,
+			AutoFailback:      true,
+			FailoverInterval:  2 * time.Second,
+			FailoverThreshold: 2,
+		},
+		Logger: test.NewLogger(),
+		Now:    func() time.Time { return t0 },
+		Probe:  func(ip netip.Addr, _ time.Time) exitPeerHealth { return health[ip] },
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, ec.SelectActiveExit(slowExit))
+	assert.Equal(t, slowExit, ec.Snapshot(t0).ActiveExit)
+
+	// Even after FailoverThreshold + 5 unhealthy ticks, pinned slowExit never fails over.
+	health[slowExit] = exitPeerHealth{HasTunnel: true, Reachable: false, BulkState: "fail"}
+	for i := 1; i <= 7; i++ {
+		ec.evaluateFailover(t0.Add(time.Duration(i*2) * time.Second))
+		assert.Equal(t, slowExit, ec.Snapshot(t0).ActiveExit)
+	}
+	ec.mu.Lock()
+	assert.Equal(t, 0, ec.unhealthyTicks)
+	assert.True(t, ec.coldSince.IsZero())
+	ec.mu.Unlock()
+
+	// Clearing manual pin (Auto mode) restores automatic failover.
+	auto := netip.Addr{}
+	require.NoError(t, ec.Configure(ExitClientUpdate{ActiveExit: &auto}))
+	assert.Equal(t, exitA, ec.Snapshot(t0).ActiveExit)
+
+	health[exitA] = exitPeerHealth{HasTunnel: true, Reachable: false}
+	health[slowExit] = exitPeerHealth{HasTunnel: true, Reachable: true, RTTMs: 60}
+	ec.evaluateFailover(t0.Add(20 * time.Second))
+	ec.evaluateFailover(t0.Add(22 * time.Second))
+	assert.Equal(t, slowExit, ec.Snapshot(t0).ActiveExit)
+}
+
+func TestExitClient_ExitPoolRestrictsAutoAndFailover(t *testing.T) {
+	exitA := netip.MustParseAddr("10.42.0.10")
+	exitB := netip.MustParseAddr("10.42.0.11")
+	exitC := netip.MustParseAddr("10.42.0.12")
+	t0 := time.Unix(1700007000, 0)
+
+	health := map[netip.Addr]exitPeerHealth{
+		exitA: {HasTunnel: true, Reachable: true, RTTMs: 8},
+		exitB: {HasTunnel: true, Reachable: true, RTTMs: 30},
+		exitC: {HasTunnel: true, Reachable: true, RTTMs: 20},
+	}
+
+	ec, err := newExitClient(exitClientOptions{
+		Config: ExitClientConfig{
+			DefaultEnabled:    true,
+			Exits:             []netip.Addr{exitA, exitB, exitC},
+			AutoFailover:      true,
+			AutoFailback:      true,
+			FailoverInterval:  2 * time.Second,
+			FailoverThreshold: 2,
+		},
+		Logger: test.NewLogger(),
+		Now:    func() time.Time { return t0 },
+		Probe:  func(ip netip.Addr, _ time.Time) exitPeerHealth { return health[ip] },
+	})
+	require.NoError(t, err)
+	assert.Equal(t, exitA, ec.Snapshot(t0).ActiveExit)
+
+	// Restricting exitPool to [exitB, exitC] immediately switches off exitA to fastest in pool (exitC).
+	ec.SetExitPool([]netip.Addr{exitB, exitC})
+	snap := ec.Snapshot(t0)
+	assert.Equal(t, exitC, snap.ActiveExit)
+	assert.Equal(t, "exit pool updated", snap.LastSwitchReason)
+
+	// AvailableExits still includes excluded exitA.
+	var availableIPs []netip.Addr
+	for _, ex := range snap.AvailableExits {
+		availableIPs = append(availableIPs, ex.VPNIP)
+	}
+	assert.Contains(t, availableIPs, exitA)
+	assert.Contains(t, availableIPs, exitB)
+	assert.Contains(t, availableIPs, exitC)
+
+	// Auto-failback must NEVER return to exitA even though exitA is healthy & fastest.
+	for i := 1; i <= 4; i++ {
+		ec.evaluateFailover(t0.Add(time.Duration(i*2) * time.Second))
+		assert.Equal(t, exitC, ec.Snapshot(t0).ActiveExit)
+	}
+
+	// If exitC becomes unhealthy, failover picks exitB (in pool), NEVER exitA.
+	health[exitC] = exitPeerHealth{HasTunnel: true, Reachable: false}
+	ec.evaluateFailover(t0.Add(10 * time.Second))
+	ec.evaluateFailover(t0.Add(12 * time.Second))
+	assert.Equal(t, exitB, ec.Snapshot(t0).ActiveExit)
+
+	// Clearing exitPool allows exitA again on auto-failback.
+	ec.SetExitPool(nil)
+	ec.evaluateFailover(t0.Add(14 * time.Second))
+	ec.evaluateFailover(t0.Add(16 * time.Second))
+	assert.Equal(t, exitA, ec.Snapshot(t0).ActiveExit)
+}
+
+func TestExitClient_PendingDeletionInboundRecovery(t *testing.T) {
+	l := test.NewLogger()
+	now := time.Unix(1700005000, 0)
+	hm := newHostMap(l)
+	ifce := &Interface{hostMap: hm}
+
+	exitIP := netip.MustParseAddr("10.42.0.10")
+	hi := &HostInfo{
+		vpnAddrs: []netip.Addr{exitIP},
+	}
+	hi.remote.Store(&remoteVia{addr: netip.MustParseAddrPort("1.2.3.4:4242"), uplink: 0})
+	hi.notePathRound(&pathProbeState{
+		started: now.Add(-time.Second),
+		legs:    []probeLeg{{uplink: 0, rtt: 28 * time.Millisecond, got: true}},
+	})
+	hm.Hosts[exitIP] = hi
+
+	// Enter pendingDeletion (no inbound traffic yet) -> unhealthy.
+	hi.setPendingDeletion(true)
+	h := probeInterfacePeerHealth(ifce, exitIP, now)
+	assert.False(t, h.Reachable)
+	assert.False(t, h.isHealthy())
+
+	// Inbound TestReply arrives via markIn() before next doTrafficCheck tick:
+	// peer health must immediately recover to Reachable=true / isHealthy()=true.
+	hi.markIn()
+	h = probeInterfacePeerHealth(ifce, exitIP, now)
+	assert.True(t, h.Reachable)
+	assert.True(t, h.isHealthy())
+
+	// And connectionManager.In clears pendingDeletion immediately while keeping stateIn.
+	cm := &connectionManager{}
+	hi.state.Store(0)
+	hi.setPendingDeletion(true)
+	cm.In(hi)
+	assert.False(t, hi.isPendingDeletion())
+	assert.True(t, hi.hasInboundTraffic())
+	h = probeInterfacePeerHealth(ifce, exitIP, now)
+	assert.True(t, h.Reachable)
+	assert.True(t, h.isHealthy())
+}
+
+func TestExitClient_FailoverPrefersWarmExitOverColdExit(t *testing.T) {
+	activeExit := netip.MustParseAddr("10.42.0.10")
+	coldExit := netip.MustParseAddr("10.42.0.11")
+	warmExit := netip.MustParseAddr("10.42.0.12")
+	t0 := time.Unix(1700008000, 0)
+
+	health := map[netip.Addr]exitPeerHealth{
+		activeExit: {HasTunnel: true, Reachable: true, RTTMs: 12},
+		coldExit:   {HasTunnel: false},
+		warmExit:   {HasTunnel: true, Reachable: true, RTTMs: 40},
+	}
+
+	ec, err := newExitClient(exitClientOptions{
+		Config: ExitClientConfig{
+			DefaultEnabled:    true,
+			Exits:             []netip.Addr{activeExit, coldExit, warmExit},
+			AutoFailover:      true,
+			AutoFailback:      false,
+			FailoverInterval:  2 * time.Second,
+			FailoverThreshold: 2,
+		},
+		Logger: test.NewLogger(),
+		Now:    func() time.Time { return t0 },
+		Probe:  func(ip netip.Addr, _ time.Time) exitPeerHealth { return health[ip] },
+	})
+	require.NoError(t, err)
+	assert.Equal(t, activeExit, ec.Snapshot(t0).ActiveExit)
+
+	// Active exit fails; even though coldExit precedes warmExit in exits,
+	// failover must pick warmExit (Tier 1) over coldExit (Tier 3).
+	health[activeExit] = exitPeerHealth{HasTunnel: true, Reachable: false}
+	ec.evaluateFailover(t0.Add(2 * time.Second))
+	ec.evaluateFailover(t0.Add(4 * time.Second))
+	assert.Equal(t, warmExit, ec.Snapshot(t0).ActiveExit)
+
+	// Also verify Tier 2 (warm healthy exit with RTTMs == 0) beats Tier 3 (cold exit).
+	cand, ok := bestHealthyCandidate(
+		[]netip.Addr{coldExit, warmExit},
+		netip.Addr{},
+		map[netip.Addr]exitPeerHealth{
+			coldExit: {HasTunnel: false},
+			warmExit: {HasTunnel: true, Reachable: true, RTTMs: 0},
+		},
+	)
+	assert.True(t, ok)
+	assert.Equal(t, warmExit, cand)
 }

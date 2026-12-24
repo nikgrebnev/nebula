@@ -22,6 +22,7 @@ const (
 	defaultExitFailoverInterval      = 3 * time.Second
 	defaultExitFailoverThreshold     = 3
 	minExitColdGrace                 = 15 * time.Second
+	defaultExitRebindGrace           = 8 * time.Second
 	defaultExitStandbyWarmupInterval = 20 * time.Second
 	defaultExitStandbyWarmupCount    = 2
 	maxExitStandbyWarmupCount        = 3
@@ -44,6 +45,7 @@ type ExitSplitRoute struct {
 type ExitClientConfig struct {
 	DefaultEnabled        bool
 	Exits                 []netip.Addr
+	PinManualExit         bool
 	AutoFailover          bool
 	AutoFailback          bool
 	FailoverInterval      time.Duration
@@ -60,6 +62,7 @@ type ExitClientUpdate struct {
 	DefaultEnabled        *bool             `json:"defaultEnabled,omitempty"`
 	Exits                 *[]netip.Addr     `json:"exits,omitempty"`
 	ActiveExit            *netip.Addr       `json:"activeExit,omitempty"`
+	PinManualExit         *bool             `json:"pinManualExit,omitempty"`
 	AutoFailover          *bool             `json:"autoFailover,omitempty"`
 	AutoFailback          *bool             `json:"autoFailback,omitempty"`
 	FailoverInterval      *time.Duration    `json:"failoverInterval,omitempty"`
@@ -80,6 +83,7 @@ type ExitNodeView struct {
 	Direct     bool       `json:"direct"`
 	Uplink     uint32     `json:"uplink,omitempty"`
 	Via        netip.Addr `json:"via,omitzero"`
+	Chain      netip.Addr `json:"chain,omitzero"`
 	RTTMs      float64    `json:"rttMs,omitempty"`
 	LossPct    float64    `json:"lossPct"`
 	BulkState  string     `json:"bulkState,omitempty"`
@@ -123,15 +127,17 @@ type statusExitClient struct {
 
 // exitPeerHealth summarizes live tunnel health for one exit candidate.
 type exitPeerHealth struct {
-	Reachable bool
-	Direct    bool
-	RTTMs     float64
-	LossPct   float64
-	BulkState string
-	HasTunnel bool
-	Name      string
-	Uplink    uint32
-	Via       netip.Addr
+	Reachable   bool
+	Direct      bool
+	RTTMs       float64
+	LossPct     float64
+	LastProbeAt time.Time
+	BulkState   string
+	HasTunnel   bool
+	Name        string
+	Uplink      uint32
+	Via         netip.Addr
+	Chain       netip.Addr
 }
 
 // isHealthy reports whether an exit node is eligible to carry traffic. A cold
@@ -177,17 +183,20 @@ type exitRouteSnapshot struct {
 	splitTable     *bart.Table[ExitSplitRoute]
 	defaultEnabled bool
 	activeExit     netip.Addr
+	exits          map[netip.Addr]struct{}
 }
 
 type exitClientOptions struct {
-	Config   ExitClientConfig
-	Logger   *slog.Logger
-	Now      func() time.Time
-	Probe    func(ip netip.Addr, now time.Time) exitPeerHealth
-	MapNodes func(now time.Time) []exitNatMapNode
-	IsSelf   func(ip netip.Addr) bool
-	OnChange func(ExitClientSnapshot)
-	WarmPeer func(ip netip.Addr)
+	Config        ExitClientConfig
+	PinManualExit bool
+	Logger        *slog.Logger
+	Now           func() time.Time
+	RebindGrace   time.Duration
+	Probe         func(ip netip.Addr, now time.Time) exitPeerHealth
+	MapNodes      func(now time.Time) []exitNatMapNode
+	IsSelf        func(ip netip.Addr) bool
+	OnChange      func(ExitClientSnapshot)
+	WarmPeer      func(ip netip.Addr)
 }
 
 // exitClient manages strict single-exit Active-Standby failover and longest-prefix
@@ -212,18 +221,24 @@ type exitClient struct {
 	flowCache *appFlowCache
 	probeMu   sync.Mutex
 
-	mu                sync.Mutex
-	cfg               ExitClientConfig
-	activeExit        netip.Addr
-	manualExit        netip.Addr
-	gen               uint64
-	unhealthyTicks    int
-	lastUnhealthyAt   time.Time
-	coldSince         time.Time
-	failbackCandidate netip.Addr
-	failbackTicks     int
-	lastSwitchReason  string
-	lastSwitchAt      time.Time
+	mu                  sync.Mutex
+	cfg                 ExitClientConfig
+	pinManualExit       bool
+	exitPool            map[netip.Addr]struct{}
+	exitPoolOrder       []netip.Addr
+	activeExit          netip.Addr
+	manualExit          netip.Addr
+	gen                 uint64
+	unhealthyTicks      int
+	lastUnhealthyAt     time.Time
+	coldSince           time.Time
+	rebindGraceDuration time.Duration
+	rebindAt            time.Time
+	rebindGraceUntil    time.Time
+	failbackCandidate   netip.Addr
+	failbackTicks       int
+	lastSwitchReason    string
+	lastSwitchAt        time.Time
 
 	started    bool
 	closed     bool
@@ -267,20 +282,30 @@ func newExitClient(opts exitClientOptions) (*exitClient, error) {
 		mapFn = func(time.Time) []exitNatMapNode { return nil }
 	}
 
+	rebindGrace := opts.RebindGrace
+	if rebindGrace <= 0 {
+		rebindGrace = defaultExitRebindGrace
+	}
+
+	pinManualExit := opts.PinManualExit || cfg.PinManualExit
+	cfg.PinManualExit = pinManualExit
+
 	ec := &exitClient{
-		l:               l,
-		nowFn:           nowFn,
-		probeFn:         probeFn,
-		mapFn:           mapFn,
-		hasMapDiscovery: opts.MapNodes != nil,
-		isSelfFn:        opts.IsSelf,
-		onChange:   opts.OnChange,
-		warmPeerFn: opts.WarmPeer,
-		cfg:        cfg,
-		flowCache:  newAppFlowCache(appFlowCacheMaxEntries),
-		stopCh:     make(chan struct{}),
-		wakeCh:     make(chan struct{}, 1),
-		degradedCh: make(chan struct{}, 1),
+		l:                   l,
+		nowFn:               nowFn,
+		probeFn:             probeFn,
+		mapFn:               mapFn,
+		hasMapDiscovery:     opts.MapNodes != nil,
+		isSelfFn:            opts.IsSelf,
+		onChange:            opts.OnChange,
+		warmPeerFn:          opts.WarmPeer,
+		cfg:                 cfg,
+		pinManualExit:       pinManualExit,
+		rebindGraceDuration: rebindGrace,
+		flowCache:           newAppFlowCache(appFlowCacheMaxEntries),
+		stopCh:              make(chan struct{}),
+		wakeCh:              make(chan struct{}, 1),
+		degradedCh:          make(chan struct{}, 1),
 	}
 	if len(cfg.Exits) > 0 {
 		ec.activeExit = cfg.Exits[0]
@@ -368,6 +393,9 @@ func (ec *exitClient) Configure(update ExitClientUpdate) error {
 	if update.Exits != nil {
 		next.Exits = slices.Clone(*update.Exits)
 	}
+	if update.PinManualExit != nil {
+		next.PinManualExit = *update.PinManualExit
+	}
 	if update.AutoFailover != nil {
 		next.AutoFailover = *update.AutoFailover
 	}
@@ -403,6 +431,7 @@ func (ec *exitClient) Configure(update ExitClientUpdate) error {
 	}
 
 	ec.cfg = norm
+	ec.pinManualExit = norm.PinManualExit
 	ec.gen++
 	ec.reconcileAppExitRulesLocked(norm.Exits)
 	if update.ActiveExit != nil {
@@ -420,7 +449,11 @@ func (ec *exitClient) Configure(update ExitClientUpdate) error {
 		ec.failbackCandidate = netip.Addr{}
 		ec.failbackTicks = 0
 		if update.ActiveExit != nil && nextActive.IsValid() {
-			ec.lastSwitchReason = "manual"
+			if (*update.ActiveExit).IsValid() {
+				ec.lastSwitchReason = "manual"
+			} else {
+				ec.lastSwitchReason = "auto"
+			}
 			ec.lastSwitchAt = now
 		}
 	}
@@ -435,14 +468,119 @@ func (ec *exitClient) Configure(update ExitClientUpdate) error {
 	return nil
 }
 
+func (ec *exitClient) inExitPoolLocked(addr netip.Addr) bool {
+	if len(ec.exitPool) == 0 {
+		return true
+	}
+	_, ok := ec.exitPool[addr.Unmap()]
+	return ok
+}
+
+func (ec *exitClient) poolExitsLocked(exits []netip.Addr) []netip.Addr {
+	if len(ec.exitPool) == 0 {
+		return exits
+	}
+	out := make([]netip.Addr, 0, len(exits)+len(ec.exitPoolOrder))
+	seen := make(map[netip.Addr]struct{}, len(ec.exitPool))
+	for _, ip := range exits {
+		if ec.inExitPoolLocked(ip) {
+			out = append(out, ip)
+			seen[ip] = struct{}{}
+		}
+	}
+	for _, ip := range ec.exitPoolOrder {
+		if _, ok := seen[ip]; !ok {
+			out = append(out, ip)
+			seen[ip] = struct{}{}
+		}
+	}
+	return out
+}
+
+func (ec *exitClient) pickBestInPoolLocked(exits []netip.Addr) netip.Addr {
+	pool := ec.poolExitsLocked(exits)
+	if len(pool) == 0 {
+		return netip.Addr{}
+	}
+	if snap := ec.healthSnap.Load(); snap != nil && len(snap.peers) > 0 {
+		if cand, ok := bestHealthyCandidate(pool, netip.Addr{}, snap.peers); ok {
+			return cand
+		}
+	}
+	return pool[0]
+}
+
+// SetExitPool restricts automatic exit selection, auto_failover, and
+// auto_failback to addrs. An empty slice clears the filter so all exits are
+// eligible. Excluded exits remain in Exits and AvailableExits (MobileStatus).
+func (ec *exitClient) SetExitPool(addrs []netip.Addr) {
+	if ec == nil {
+		return
+	}
+	dedup := make([]netip.Addr, 0, len(addrs))
+	pool := make(map[netip.Addr]struct{}, len(addrs))
+	for _, raw := range addrs {
+		ip, err := validateExitAddr(raw, ec.isSelfFn)
+		if err != nil {
+			continue
+		}
+		if _, dup := pool[ip]; dup {
+			continue
+		}
+		pool[ip] = struct{}{}
+		dedup = append(dedup, ip)
+	}
+
+	now := ec.now()
+	ec.mu.Lock()
+	ec.exitPool = pool
+	ec.exitPoolOrder = dedup
+	ec.gen++
+	manualValid := ec.manualExit.IsValid()
+	active := ec.activeExit
+	inPool := ec.inExitPoolLocked(active)
+	needSwitch := !manualValid && len(pool) > 0 && !inPool
+	gen := ec.gen
+	ec.mu.Unlock()
+
+	if needSwitch {
+		health := make(map[netip.Addr]exitPeerHealth, len(dedup))
+		for _, ip := range dedup {
+			health[ip] = ec.probeFn(ip, now)
+		}
+		cand, ok := bestHealthyCandidate(dedup, netip.Addr{}, health)
+		if !ok && len(dedup) > 0 {
+			cand = dedup[0]
+		}
+
+		ec.mu.Lock()
+		if ec.gen == gen && !ec.manualExit.IsValid() && len(ec.exitPool) > 0 && !ec.inExitPoolLocked(ec.activeExit) && cand.IsValid() {
+			prev := ec.activeExit
+			ec.switchActiveLocked(cand, "exit pool updated", now)
+			onChange := ec.onChange
+			ec.mu.Unlock()
+
+			if prev != cand {
+				ec.l.Info("Switched active exit gateway", "from", prev, "to", cand, "reason", "exit pool updated")
+			}
+			ec.nudgeMonitor()
+			if onChange != nil {
+				onChange(ec.Snapshot(now))
+			}
+			return
+		}
+		ec.mu.Unlock()
+	}
+
+	ec.nudgeMonitor()
+}
+
 func (ec *exitClient) resolveNextActiveLocked(exits []netip.Addr, explicit *netip.Addr) (netip.Addr, bool, error) {
 	if explicit != nil {
 		ip := *explicit
 		if !ip.IsValid() {
-			if len(exits) > 0 {
-				return exits[0], ec.activeExit != exits[0], nil
-			}
-			return netip.Addr{}, ec.activeExit.IsValid(), nil
+			cand := ec.pickBestInPoolLocked(exits)
+			return cand, ec.activeExit != cand, nil
 		}
 		ip, err := validateExitAddr(ip, ec.isSelfFn)
 		if err != nil {
@@ -451,12 +589,12 @@ func (ec *exitClient) resolveNextActiveLocked(exits []netip.Addr, explicit *neti
 		return ip, ec.activeExit != ip, nil
 	}
 	if ec.activeExit.IsValid() && slices.Contains(exits, ec.activeExit) {
-		return ec.activeExit, false, nil
+		if ec.manualExit.IsValid() || ec.inExitPoolLocked(ec.activeExit) {
+			return ec.activeExit, false, nil
+		}
 	}
-	if len(exits) > 0 {
-		return exits[0], ec.activeExit != exits[0], nil
-	}
-	return netip.Addr{}, ec.activeExit.IsValid(), nil
+	cand := ec.pickBestInPoolLocked(exits)
+	return cand, ec.activeExit != cand, nil
 }
 
 // SelectActiveExit manually switches the single active exit gateway to ip.
@@ -569,6 +707,7 @@ func (ec *exitClient) buildAvailableExits(exits []netip.Addr, active netip.Addr,
 			Direct:     h.Direct,
 			Uplink:     h.Uplink,
 			Via:        h.Via,
+			Chain:      h.Chain,
 			RTTMs:      h.RTTMs,
 			LossPct:    h.LossPct,
 			BulkState:  h.BulkState,
@@ -669,7 +808,7 @@ func (ec *exitClient) monitorSchedule() (interval, warmup time.Duration, active 
 	defer ec.mu.Unlock()
 	appSnap := ec.appRulesSnap.Load()
 	hasAppExits := appSnap != nil && len(appSnap.extraExits) > 0
-	globalActive := ec.cfg.AutoFailover && len(ec.cfg.Exits) >= 2
+	globalActive := ec.cfg.AutoFailover && (len(ec.cfg.Exits) >= 2 || len(ec.poolExitsLocked(ec.cfg.Exits)) >= 2)
 	if !ec.cfg.DefaultEnabled || (!globalActive && !hasAppExits) {
 		return 0, 0, false
 	}
@@ -681,6 +820,29 @@ func (ec *exitClient) nudgeMonitor() {
 	case ec.wakeCh <- struct{}{}:
 	default:
 	}
+}
+
+// NotifyRebind opens a grace window and clears transient degradation counters
+// so temporary UDP/relay drops during Wi-Fi/cellular roaming do not trigger
+// an unwanted exit failover.
+func (ec *exitClient) NotifyRebind() {
+	if ec == nil {
+		return
+	}
+	now := ec.now()
+	ec.mu.Lock()
+	grace := ec.rebindGraceDuration
+	if grace <= 0 {
+		grace = defaultExitRebindGrace
+	}
+	ec.rebindAt = now
+	ec.rebindGraceUntil = now.Add(grace)
+	ec.unhealthyTicks = 0
+	ec.lastUnhealthyAt = time.Time{}
+	ec.coldSince = time.Time{}
+	ec.failbackCandidate = netip.Addr{}
+	ec.failbackTicks = 0
+	ec.mu.Unlock()
 }
 
 // NotifyPeerDegraded wakes the failover monitor immediately when the active exit
@@ -855,7 +1017,7 @@ func (ec *exitClient) evaluateFailover(now time.Time) {
 	if appSnap != nil {
 		appExits = appSnap.extraExits
 	}
-	globalFailover := ec.cfg.DefaultEnabled && ec.cfg.AutoFailover && len(ec.cfg.Exits) >= 2
+	globalFailover := ec.cfg.DefaultEnabled && ec.cfg.AutoFailover && (len(ec.cfg.Exits) >= 2 || len(ec.poolExitsLocked(ec.cfg.Exits)) >= 2)
 	probeAppExits := ec.cfg.DefaultEnabled && len(appExits) > 0
 	if !globalFailover && !probeAppExits {
 		ec.unhealthyTicks = 0
@@ -867,16 +1029,22 @@ func (ec *exitClient) evaluateFailover(now time.Time) {
 		return
 	}
 	exits := slices.Clone(ec.cfg.Exits)
+	poolOrder := slices.Clone(ec.exitPoolOrder)
 	active := ec.activeExit
 	gen := ec.gen
 	ec.mu.Unlock()
 
 	ec.probeMu.Lock()
-	health := make(map[netip.Addr]exitPeerHealth, len(exits)+len(appExits)+1)
+	health := make(map[netip.Addr]exitPeerHealth, len(exits)+len(poolOrder)+len(appExits)+1)
 	if active.IsValid() {
 		health[active] = ec.probeFn(active, now)
 	}
 	for _, ip := range exits {
+		if _, ok := health[ip]; !ok {
+			health[ip] = ec.probeFn(ip, now)
+		}
+	}
+	for _, ip := range poolOrder {
 		if _, ok := health[ip]; !ok {
 			health[ip] = ec.probeFn(ip, now)
 		}
@@ -901,7 +1069,7 @@ func (ec *exitClient) evaluateFailover(now time.Time) {
 	}
 
 	ec.mu.Lock()
-	if ec.gen != gen || !ec.cfg.DefaultEnabled || !ec.cfg.AutoFailover || len(ec.cfg.Exits) < 2 {
+	if ec.gen != gen || !ec.cfg.DefaultEnabled || !ec.cfg.AutoFailover || (len(ec.cfg.Exits) < 2 && len(ec.poolExitsLocked(ec.cfg.Exits)) < 2) {
 		ec.mu.Unlock()
 		return
 	}
@@ -923,20 +1091,56 @@ func (ec *exitClient) coldGraceLocked() time.Duration {
 
 func (ec *exitClient) applyFailoverLocked(now time.Time, health map[netip.Addr]exitPeerHealth) (switched bool, from, to netip.Addr, reason string) {
 	active := ec.activeExit
+	if ec.pinManualExit && ec.manualExit.IsValid() {
+		ec.unhealthyTicks = 0
+		ec.lastUnhealthyAt = time.Time{}
+		ec.coldSince = time.Time{}
+		ec.failbackCandidate = netip.Addr{}
+		ec.failbackTicks = 0
+		if ec.activeExit != ec.manualExit {
+			ec.activeExit = ec.manualExit
+			ec.publishSnapshotLocked()
+		}
+		return false, netip.Addr{}, netip.Addr{}, ""
+	}
+	poolExits := ec.poolExitsLocked(ec.cfg.Exits)
 	if !active.IsValid() {
-		if len(ec.cfg.Exits) == 0 {
+		if len(poolExits) == 0 {
 			return false, netip.Addr{}, netip.Addr{}, ""
 		}
-		cand, ok := bestHealthyCandidate(ec.cfg.Exits, netip.Addr{}, health)
+		cand, ok := bestHealthyCandidate(poolExits, netip.Addr{}, health)
 		if !ok {
-			cand = ec.cfg.Exits[0]
+			cand = poolExits[0]
 		}
 		reason = fmt.Sprintf("auto: %s selected", cand)
 		ec.switchActiveLocked(cand, reason, now)
 		return true, netip.Addr{}, cand, reason
 	}
-	threshold := ec.cfg.FailoverThreshold
+	if !ec.manualExit.IsValid() && len(ec.exitPool) > 0 && !ec.inExitPoolLocked(active) && len(poolExits) > 0 {
+		cand, ok := bestHealthyCandidate(poolExits, netip.Addr{}, health)
+		if !ok {
+			cand = poolExits[0]
+		}
+		reason = "exit pool updated"
+		ec.switchActiveLocked(cand, reason, now)
+		return true, active, cand, reason
+	}
 	activeHealth := health[active]
+	if !ec.rebindGraceUntil.IsZero() {
+		earlyClear := !ec.rebindAt.IsZero() &&
+			activeHealth.LastProbeAt.After(ec.rebindAt) &&
+			(activeHealth.isHealthy() || activeHealth.LossPct >= 100)
+		if !earlyClear && now.Before(ec.rebindGraceUntil) {
+			ec.unhealthyTicks = 0
+			ec.lastUnhealthyAt = time.Time{}
+			ec.coldSince = time.Time{}
+			ec.failbackCandidate = netip.Addr{}
+			ec.failbackTicks = 0
+			return false, netip.Addr{}, netip.Addr{}, ""
+		}
+		ec.rebindGraceUntil = time.Time{}
+	}
+	threshold := ec.cfg.FailoverThreshold
 
 	activeHealthy := activeHealth.isHealthy()
 	if !activeHealth.HasTunnel {
@@ -961,7 +1165,7 @@ func (ec *exitClient) applyFailoverLocked(now time.Time, health map[netip.Addr]e
 		if ec.unhealthyTicks < threshold {
 			return false, netip.Addr{}, netip.Addr{}, ""
 		}
-		cand, ok := bestHealthyCandidate(ec.cfg.Exits, active, health)
+		cand, ok := bestHealthyCandidate(poolExits, active, health)
 		if !ok {
 			ec.unhealthyTicks = threshold
 			return false, netip.Addr{}, netip.Addr{}, ""
@@ -992,7 +1196,7 @@ func (ec *exitClient) applyFailoverLocked(now time.Time, health map[netip.Addr]e
 			ok = true
 		}
 	} else {
-		cand, ok = bestFailbackCandidate(ec.cfg.Exits, active, activeHealth, health)
+		cand, ok = bestFailbackCandidate(poolExits, active, activeHealth, health)
 	}
 	if !ok {
 		ec.failbackCandidate = netip.Addr{}
@@ -1032,13 +1236,18 @@ func (ec *exitClient) switchActiveLocked(next netip.Addr, reason string, now tim
 	ec.publishSnapshotLocked()
 }
 
-// bestHealthyCandidate picks the lowest-RTT healthy exit != skip from exits.
-// Candidates with a measured RTT (HasTunnel && RTTMs > 0) are preferred over
-// unmeasured healthy candidates, with ties broken by configured exits order.
+// bestHealthyCandidate picks the best healthy exit != skip from exits using
+// strict 3-tier priority:
+//  1. Healthy warm exits with measured RTT (HasTunnel && RTTMs > 0): lowest RTT
+//     wins, preserving configured exits order on ties.
+//  2. Healthy warm exits without measured RTT yet (HasTunnel == true): first in
+//     configured exits order.
+//  3. Healthy cold exits (HasTunnel == false) as a last resort: first in
+//     configured exits order.
 func bestHealthyCandidate(exits []netip.Addr, skip netip.Addr, health map[netip.Addr]exitPeerHealth) (netip.Addr, bool) {
-	var bestMeasured, firstUnmeasured netip.Addr
+	var bestMeasured, firstWarmUnmeasured, firstCold netip.Addr
 	var bestRTT float64
-	var haveMeasured, haveUnmeasured bool
+	var haveMeasured, haveWarmUnmeasured, haveCold bool
 
 	for _, ip := range exits {
 		if ip == skip {
@@ -1056,16 +1265,26 @@ func bestHealthyCandidate(exits []netip.Addr, skip netip.Addr, health map[netip.
 			}
 			continue
 		}
-		if !haveUnmeasured {
-			firstUnmeasured = ip
-			haveUnmeasured = true
+		if h.HasTunnel {
+			if !haveWarmUnmeasured {
+				firstWarmUnmeasured = ip
+				haveWarmUnmeasured = true
+			}
+			continue
+		}
+		if !haveCold {
+			firstCold = ip
+			haveCold = true
 		}
 	}
 	if haveMeasured {
 		return bestMeasured, true
 	}
-	if haveUnmeasured {
-		return firstUnmeasured, true
+	if haveWarmUnmeasured {
+		return firstWarmUnmeasured, true
+	}
+	if haveCold {
+		return firstCold, true
 	}
 	return netip.Addr{}, false
 }
@@ -1154,7 +1373,50 @@ func (ec *exitClient) publishSnapshotLocked() {
 		splitTable:     tbl,
 		defaultEnabled: ec.cfg.DefaultEnabled,
 		activeExit:     ec.activeExit,
+		exits:          buildExitPeerSet(ec.activeExit, ec.cfg.Exits, ec.cfg.SplitRoutes),
 	})
+}
+
+func buildExitPeerSet(active netip.Addr, exits []netip.Addr, splitRoutes []ExitSplitRoute) map[netip.Addr]struct{} {
+	if !active.IsValid() && len(exits) == 0 && len(splitRoutes) == 0 {
+		return nil
+	}
+	out := make(map[netip.Addr]struct{}, len(exits)+len(splitRoutes)+1)
+	if active.IsValid() {
+		out[active.Unmap()] = struct{}{}
+	}
+	for _, ip := range exits {
+		if ip.IsValid() {
+			out[ip.Unmap()] = struct{}{}
+		}
+	}
+	for _, r := range splitRoutes {
+		if !r.Direct && r.Via.IsValid() {
+			out[r.Via.Unmap()] = struct{}{}
+		}
+	}
+	return out
+}
+
+func (ec *exitClient) hasExitPeer(ip netip.Addr) bool {
+	if ec == nil || !ip.IsValid() {
+		return false
+	}
+	ip = ip.Unmap()
+	if snap := ec.routeSnap.Load(); snap != nil {
+		if snap.activeExit == ip {
+			return true
+		}
+		if _, ok := snap.exits[ip]; ok {
+			return true
+		}
+	}
+	if appSnap := ec.appRulesSnap.Load(); appSnap != nil {
+		if _, ok := appSnap.extraSet[ip]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (ec *exitClient) now() time.Time {
@@ -1180,6 +1442,7 @@ func (ec *exitClient) ReloadConfig(c *config.C, r *config.Reload) {
 	err = ec.Configure(ExitClientUpdate{
 		DefaultEnabled:        &cfg.DefaultEnabled,
 		Exits:                 &exits,
+		PinManualExit:         &cfg.PinManualExit,
 		AutoFailover:          &cfg.AutoFailover,
 		AutoFailback:          &cfg.AutoFailback,
 		FailoverInterval:      &cfg.FailoverInterval,
@@ -1218,13 +1481,14 @@ func probeInterfacePeerHealth(f *Interface, ip netip.Addr, now time.Time) exitPe
 	}
 
 	hasPath := resolveExitPeerPath(f.hostMap, hi, &h)
-	h.Reachable = hasPath && !hi.isPendingDeletion()
+	h.Reachable = hasPath && (!hi.isPendingDeletion() || hi.hasInboundTraffic())
 
 	if curKey, haveCur := hi.currentPathKey(); haveCur {
 		hi.probeMu.Lock()
 		st, ok := hi.statFor(curKey)
 		hi.probeMu.Unlock()
 		if ok && st.rounds > 0 {
+			h.LastProbeAt = st.lastAt
 			h.LossPct = roundTenth(st.lossRatio() * 100)
 			if typ, okTyp := st.typical(); okTyp {
 				h.RTTMs = roundTenth(float64(typ.Microseconds()) / 1000)
@@ -1243,9 +1507,14 @@ func resolveExitPeerPath(hm *HostMap, hi *HostInfo, out *exitPeerHealth) bool {
 	hasDirect := remote.IsValid()
 
 	if pin.IsValid() && hi.relayState.hasRelay(pin) {
-		if rhi, _, err := hm.QueryVpnAddrsRelayFor(hi.vpnAddrs, pin); err == nil && rhi != nil {
+		if rhi, r, err := hm.QueryVpnAddrsRelayFor(hi.vpnAddrs, pin); err == nil && rhi != nil {
 			out.Direct = false
 			out.Via = pin
+			if next := hi.PinnedChainNext(); next.IsValid() {
+				out.Chain = next
+			} else if r != nil && r.ChainNext.IsValid() {
+				out.Chain = r.ChainNext
+			}
 			return true
 		}
 	}
@@ -1255,9 +1524,12 @@ func resolveExitPeerPath(hm *HostMap, hi *HostInfo, out *exitPeerHealth) bool {
 		return true
 	}
 	for _, relayIP := range hi.relayState.CopyRelayIps() {
-		if rhi, _, err := hm.QueryVpnAddrsRelayFor(hi.vpnAddrs, relayIP); err == nil && rhi != nil {
+		if rhi, r, err := hm.QueryVpnAddrsRelayFor(hi.vpnAddrs, relayIP); err == nil && rhi != nil {
 			out.Direct = false
 			out.Via = relayIP
+			if r != nil && r.ChainNext.IsValid() {
+				out.Chain = r.ChainNext
+			}
 			return true
 		}
 	}
@@ -1272,6 +1544,9 @@ func parseExitClientConfig(c *config.C) (ExitClientConfig, error) {
 	}
 	var err error
 	if cfg.DefaultEnabled, err = parseExitNatBool(c, "exit_client.default_enabled", false); err != nil {
+		return cfg, err
+	}
+	if cfg.PinManualExit, err = parseExitNatBool(c, "exit_client.pin_manual_exit", false); err != nil {
 		return cfg, err
 	}
 	if cfg.AutoFailover, err = parseExitNatBool(c, "exit_client.auto_failover", true); err != nil {

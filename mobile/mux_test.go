@@ -1233,3 +1233,72 @@ func TestMultiNode_SetAppRoutesDiscoveredExitAndFlowInvalidation(t *testing.T) {
 	tun2.readCh <- makeIPv4Packet(m.tunIP4, remote, ipProtoUDP, nil, makeUDPSegment(51001, 443, []byte("a2")))
 	assert.Equal(t, net2.vpnIP4[:], readMem(net2.memDev)[12:16])
 }
+
+func TestMultiNode_PreferredExitAllowedExitsAndSetExitPool(t *testing.T) {
+	qr1, qr2 := buildTwoTestQRs(t)
+	cfgPayload := map[string]any{
+		"tun_ip":             "100.64.250.2",
+		"default_network_id": "net-1",
+		"networks": []map[string]any{
+			{
+				"id":             "net-1",
+				"name":           "Main",
+				"qr":             qr1,
+				"primary":        true,
+				"panel_listen":   "127.0.0.1:0",
+				"status_listen":  "127.0.0.1:0",
+				"allowed_exits":  []string{"10.99.1.11", "10.99.1.12"},
+				"preferred_exit": "10.99.1.12",
+			},
+			{
+				"id":            "net-2",
+				"name":          "Work",
+				"qr":            qr2,
+				"primary":       false,
+				"panel_listen":  "127.0.0.1:0",
+				"status_listen": "127.0.0.1:0",
+			},
+		},
+	}
+	rawJSON, err := json.Marshal(cfgPayload)
+	require.NoError(t, err)
+
+	tun := newMockTunIO()
+	mn, err := startMultiNodeWithIO(string(rawJSON), tun, t.TempDir(), nil)
+	require.NoError(t, err)
+	defer func() { _ = mn.Stop() }()
+
+	// Initial preferred_exit is selected on net-1.
+	assert.Equal(t, "10.99.1.12", mn.networks[0].ctrl.MobileStatus().ActiveExit)
+
+	// Clearing manual pin (SelectExit("")) switches into allowed_exits pool (10.99.1.11), not 10.99.1.10.
+	require.NoError(t, mn.SelectExit("net-1", ""))
+	assert.Equal(t, "10.99.1.11", mn.networks[0].ctrl.MobileStatus().ActiveExit)
+
+	// Live SetExitPool updates active exit to new pool without reconnect.
+	require.NoError(t, mn.SetExitPool("net-1", `["10.99.1.12"]`))
+	assert.Equal(t, "10.99.1.12", mn.networks[0].ctrl.MobileStatus().ActiveExit)
+
+	// Empty array or empty string clears exit pool filter cleanly.
+	require.NoError(t, mn.SetExitPool("net-1", `[]`))
+	require.NoError(t, mn.SetExitPool("net-1", ``))
+
+	// Invalid JSON or invalid IP or unknown network returns error.
+	assert.Error(t, mn.SetExitPool("net-1", `null`))
+	assert.Error(t, mn.SetExitPool("net-1", `{}`))
+	assert.Error(t, mn.SetExitPool("net-1", `["not-an-ip"]`))
+	assert.Error(t, mn.SetExitPool("unknown-net", `[]`))
+
+	// parseMuxConfigJSON rejects invalid preferred_exit / allowed_exits.
+	badPref, _ := json.Marshal(map[string]any{
+		"networks": []map[string]any{{"id": "net-1", "qr": qr1, "preferred_exit": "bad-ip"}},
+	})
+	_, err = parseMuxConfigJSON(string(badPref))
+	require.Error(t, err)
+
+	badPool, _ := json.Marshal(map[string]any{
+		"networks": []map[string]any{{"id": "net-1", "qr": qr1, "allowed_exits": []string{"0.0.0.0"}}},
+	})
+	_, err = parseMuxConfigJSON(string(badPool))
+	require.Error(t, err)
+}

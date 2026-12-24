@@ -971,6 +971,12 @@ func (i *HostInfo) markIn() {
 	}
 }
 
+// hasInboundTraffic reports whether inbound traffic has been observed since
+// the last traffic check tick.
+func (i *HostInfo) hasInboundTraffic() bool {
+	return i.state.Load()&stateIn != 0
+}
+
 // markOut records a send and reports whether the epoch moved, meaning we want a punch from the far side
 func (i *HostInfo) markOut(epoch uint32) bool {
 	e := epoch << stateEpochShift
@@ -1149,6 +1155,7 @@ func (i *HostInfo) resetDirectRecoveryAndWakeProbe() {
 	hasDirect := i.GetRemote().IsValid()
 	isPinned := i.PinnedRelay().IsValid()
 	i.probeMu.Lock()
+	i.probe = nil
 	i.lastProbeAt = time.Time{}
 	i.lastEmergencyProbeAt = time.Time{}
 	if !hasDirect || isPinned {

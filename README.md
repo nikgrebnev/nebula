@@ -22,6 +22,13 @@ In-tree guides for additional features in this branch:
 - [Local Web Control Panel (`vpn_panel`) & CLI (`nebula ctl vpn-*`)](docs/vpn-panel.md) — Active-Standby `exit_client` control, split routing, fail-closed macOS PF killswitch & interface switching, Always-On restart, and HTTP JSON API.
 - [Fragmented Handshakes](docs/fragmented-handshakes.md) — wire format and operational guide for fragmented Nebula handshakes over constrained-MTU paths.
 
+### Dabula Android Client
+
+Looking for the companion multi-network Android VPN client built on [`mobile/`](mobile/README.md)?
+
+- Source & setup: **[nikgrebnev/dabula-android](https://github.com/nikgrebnev/dabula-android)**
+- APK downloads: **[Latest Releases](https://github.com/nikgrebnev/dabula-android/releases/latest)**
+
 ## Supported Platforms
 
 #### Desktop and Server

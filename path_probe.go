@@ -286,6 +286,23 @@ func (i *HostInfo) hasInFlightProbe() bool {
 	return i.probe != nil && !i.probe.measureOnly
 }
 
+// hasPendingProbe reports whether any probe round (multi-path or measureOnly)
+// is currently open.
+func (i *HostInfo) hasPendingProbe() bool {
+	i.probeMu.Lock()
+	defer i.probeMu.Unlock()
+	return i.probe != nil
+}
+
+// abortPathProbe discards any in-flight probe round and resets the probe
+// cooldown so a post-rebind recovery sweep can open a fresh round immediately.
+func (i *HostInfo) abortPathProbe() {
+	i.probeMu.Lock()
+	i.probe = nil
+	i.lastProbeAt = time.Time{}
+	i.probeMu.Unlock()
+}
+
 // takeSilentPathProbe returns an in-flight round early when a tunnel is silent
 // (about to enter pendingDeletion) and at least one alternate leg has already
 // answered, allowing failover before pending_deletion_interval expires.

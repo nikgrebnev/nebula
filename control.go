@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math"
 	"net/netip"
@@ -345,13 +346,20 @@ func (c *Control) rebindLocked() error {
 		}
 	}
 
-	// Trigger a lighthouse update, useful for mobile clients that should have an update interval of 0
+	// Trigger a lighthouse update immediately instead of waiting for lighthouse.interval.
+	// SendUpdate handles interval==0 (no update worker); TriggerUpdate wakes the worker
+	// so whoami + update also run when interval > 0.
 	if c.f.lightHouse != nil {
 		c.f.lightHouse.SendUpdate()
+		c.f.lightHouse.TriggerUpdate()
 	}
 
 	// Let the main interface know that we rebound so that underlying tunnels know to trigger punches from their remotes
 	c.f.rebindEpoch.Add(1)
+
+	if c.f != nil && c.f.exitClient != nil {
+		c.f.exitClient.NotifyRebind()
+	}
 
 	// Immediately wake direct-path recovery and path probes for active/relay-only peers.
 	c.f.ResetDirectRecoveryAndWakePathProbes()
@@ -692,13 +700,49 @@ func (c *Control) SelectExit(exitIP string) error {
 	return c.f.exitClient.SelectActiveExit(ip.Unmap())
 }
 
+// SetExitPool restricts automatic exit selection, auto_failover, and
+// auto_failback on exitClient to ipStrings. Passing an empty slice clears the
+// filter so all configured and discovered exits are eligible.
+func (c *Control) SetExitPool(ipStrings []string) error {
+	if c == nil || c.f == nil || c.f.exitClient == nil {
+		return errors.New("exit_client is unavailable")
+	}
+	addrs := make([]netip.Addr, 0, len(ipStrings))
+	for i, raw := range ipStrings {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			return fmt.Errorf("exit_pool[%d]: empty exit IP", i)
+		}
+		ip, err := netip.ParseAddr(s)
+		if err != nil {
+			return fmt.Errorf("exit_pool[%d] %q: %w", i, raw, err)
+		}
+		ip = ip.Unmap()
+		if !ip.IsValid() || ip.IsUnspecified() {
+			return fmt.Errorf("exit_pool[%d]: invalid exit IP %q", i, raw)
+		}
+		if c.f.myVpnAddrsTable != nil && c.f.myVpnAddrsTable.Contains(ip) {
+			return fmt.Errorf("exit_pool[%d]: exit IP %s cannot be this node's own overlay address", i, ip)
+		}
+		addrs = append(addrs, ip)
+	}
+	c.f.exitClient.SetExitPool(addrs)
+	return nil
+}
+
 // MobileExitStatus describes one candidate exit gateway for mobile status consumers.
 type MobileExitStatus struct {
-	IP       string  `json:"ip"`
-	Name     string  `json:"name,omitempty"`
-	Healthy  bool    `json:"healthy"`
-	RTTMs    float64 `json:"rtt_ms"`
-	Selected bool    `json:"selected"`
+	IP        string   `json:"ip"`
+	Name      string   `json:"name,omitempty"`
+	Healthy   bool     `json:"healthy"`
+	RTTMs     float64  `json:"rtt_ms"`
+	Selected  bool     `json:"selected"`
+	HasTunnel bool     `json:"has_tunnel"`
+	Direct    bool     `json:"direct"`
+	Via       string   `json:"via,omitempty"`
+	ViaName   string   `json:"via_name,omitempty"`
+	Chain     []string `json:"chain,omitempty"`
+	LossPct   float64  `json:"loss_pct,omitempty"`
 }
 
 // MobileStatusSnapshot summarizes the live mobile node and exit_client state.
@@ -738,23 +782,76 @@ func (c *Control) MobileStatus() MobileStatusSnapshot {
 		snap.VpnIP = c.f.myVpnAddrs[0].String()
 	}
 	if c.f.exitClient != nil {
-		ecSnap := c.f.exitClient.Snapshot(time.Now())
+		now := time.Now()
+		ecSnap := c.f.exitClient.Snapshot(now)
 		if ecSnap.ActiveExit.IsValid() {
 			snap.ActiveExit = ecSnap.ActiveExit.String()
 		}
+		peerName := c.peerNameResolver(now)
 		exits := make([]MobileExitStatus, 0, len(ecSnap.AvailableExits))
 		for _, ex := range ecSnap.AvailableExits {
-			exits = append(exits, MobileExitStatus{
-				IP:       ex.VPNIP.String(),
-				Name:     ex.Name,
-				Healthy:  ex.Healthy,
-				RTTMs:    ex.RTTMs,
-				Selected: ex.Active,
-			})
+			item := MobileExitStatus{
+				IP:        ex.VPNIP.String(),
+				Name:      ex.Name,
+				Healthy:   ex.Healthy,
+				RTTMs:     ex.RTTMs,
+				Selected:  ex.Active,
+				HasTunnel: ex.HasTunnel,
+				Direct:    ex.Direct,
+				LossPct:   ex.LossPct,
+			}
+			if !ex.Direct && ex.Via.IsValid() {
+				item.Via = ex.Via.String()
+				item.ViaName = peerName(ex.Via)
+				if ex.Chain.IsValid() {
+					hop1 := item.ViaName
+					if hop1 == "" {
+						hop1 = item.Via
+					}
+					hop2 := peerName(ex.Chain)
+					if hop2 == "" {
+						hop2 = ex.Chain.String()
+					}
+					item.Chain = []string{hop1, hop2}
+				}
+			}
+			exits = append(exits, item)
 		}
 		snap.Exits = exits
 	}
 	return snap
+}
+
+func (c *Control) peerNameResolver(now time.Time) func(netip.Addr) string {
+	var mapNames map[netip.Addr]string
+	return func(ip netip.Addr) string {
+		if !ip.IsValid() || c == nil || c.f == nil {
+			return ""
+		}
+		ip = ip.Unmap()
+		if reg := c.f.phoneRegistry; reg != nil {
+			if dn := reg.DisplayNameForIP(ip); dn != "" {
+				return dn
+			}
+		}
+		if name := c.certNameFor(ip); name != "" {
+			return name
+		}
+		if mapNames == nil {
+			rows, ok := c.linkMapView(now)
+			if ok {
+				mapNames = make(map[netip.Addr]string, len(rows))
+				for _, row := range rows {
+					if row.Origin.IsValid() && row.Name != "" {
+						mapNames[row.Origin.Unmap()] = trimOriginName(row.Name)
+					}
+				}
+			} else {
+				mapNames = map[netip.Addr]string{}
+			}
+		}
+		return mapNames[ip]
+	}
 }
 
 // MobileStatusJSON serializes MobileStatus() to JSON for gomobile callers.

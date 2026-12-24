@@ -694,9 +694,10 @@ func RenderPhoneProfileConfigYAML(p *PhoneProfile, opts PhoneConfigOptions) (str
 		},
 		"static_host_map": staticHostMap,
 		"lighthouse": map[string]any{
-			"am_lighthouse": false,
-			"interval":      60,
-			"hosts":         lhHosts,
+			"am_lighthouse":        false,
+			"interval":             60,
+			"link_report_interval": "30s",
+			"hosts":                lhHosts,
 		},
 		"listen": map[string]any{
 			"host": listenHost,
@@ -709,13 +710,20 @@ func RenderPhoneProfileConfigYAML(p *PhoneProfile, opts PhoneConfigOptions) (str
 		"relay": map[string]any{
 			"am_relay":   false,
 			"use_relays": true,
+			"use_map":    true,
 			"relays":     relays,
 		},
 		"exit_client": map[string]any{
 			"enabled":         true,
 			"exits":           exits,
 			"default_enabled": true,
+			"pin_manual_exit": true,
 			"auto_failover":   true,
+			"auto_failback":   false,
+		},
+		"timers": map[string]any{
+			"path_probe_interval": "20s",
+			"bulk_probe_interval": "0s",
 		},
 		"vpn_panel": vpnPanelCfg,
 		"status": map[string]any{

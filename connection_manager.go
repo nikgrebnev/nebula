@@ -254,6 +254,9 @@ func (cm *connectionManager) getInactivityTimeout() time.Duration {
 
 func (cm *connectionManager) In(h *HostInfo) {
 	h.markIn()
+	if h.isPendingDeletion() {
+		h.setPendingDeletion(false)
+	}
 }
 
 // OutNoRebind records outbound traffic without consuming the rebind epoch, for relayed sends: the direct path
@@ -323,10 +326,26 @@ func (cm *connectionManager) runRebindRecoverySweep(nb, out []byte, now time.Tim
 			cm.maybeRetryDirectForRelayOnly(hi, nb, out, now)
 		}
 		if cm.pathProbeInterval.Load() > 0 &&
-			(hi.PinnedRelay().IsValid() || (hi.state.Load()&(stateIn|stateOut) != 0) || (!hi.lastUsed.IsZero() && now.Sub(hi.lastUsed) <= 2*cm.checkInterval)) {
-			cm.maybePathProbe(hi, nb, out, now, false)
+			(hi.PinnedRelay().IsValid() ||
+				(hi.state.Load()&(stateIn|stateOut) != 0) ||
+				(!hi.lastUsed.IsZero() && now.Sub(hi.lastUsed) <= 2*cm.checkInterval) ||
+				cm.isExitPeer(hi)) {
+			hi.abortPathProbe()
+			if (cm.maybePathProbe(hi, nb, out, now, false) || hi.hasPendingProbe()) && cm.earlyProbeTimer != nil {
+				// Judge via earlyProbeTimer instead of trafficTimer so post-rebind
+				// probe evaluation never duplicates trafficTimer entries or marks
+				// idle tunnels pendingDeletion.
+				cm.earlyProbeTimer.Add(hi.localIndexId, lighthouseEarlyJudgeDelay)
+			}
 		}
 	}
+}
+
+func (cm *connectionManager) isExitPeer(hi *HostInfo) bool {
+	if cm.intf == nil || cm.intf.exitClient == nil || len(hi.vpnAddrs) == 0 {
+		return false
+	}
+	return cm.intf.exitClient.hasExitPeer(hi.vpnAddrs[0])
 }
 
 func (cm *connectionManager) Start(ctx context.Context) {
@@ -412,7 +431,7 @@ func (cm *connectionManager) runEarlyProbes(nb, out []byte, now time.Time) {
 }
 
 func (cm *connectionManager) doEarlyProbe(localIndex uint32, nb, out []byte, now time.Time) {
-	if !cm.isMultiUplinkLighthouse() || cm.pathProbeInterval.Load() <= 0 {
+	if cm.pathProbeInterval.Load() <= 0 {
 		return
 	}
 	cm.hostMap.RLock()
@@ -422,8 +441,8 @@ func (cm *connectionManager) doEarlyProbe(localIndex uint32, nb, out []byte, now
 	if !isPrimary || hostinfo.ConnectionState == nil {
 		return
 	}
-	if hostinfo.hasInFlightProbe() {
-		if !cm.judgeInFlightProbe(hostinfo, now, false) && hostinfo.hasInFlightProbe() && cm.earlyProbeTimer != nil {
+	if hostinfo.hasPendingProbe() {
+		if !cm.judgeInFlightProbe(hostinfo, now, false) && hostinfo.hasPendingProbe() && cm.earlyProbeTimer != nil {
 			cm.earlyProbeTimer.Add(localIndex, lighthouseEarlyJudgeDelay)
 		}
 		return
