@@ -261,7 +261,10 @@ dialog .field-err{color:#ff7b72;font-size:12px;margin-top:6px;display:none}
         <details>
           <summary style="cursor:pointer;color:var(--accent)">Bootstrap text payload (dabula1:...)</summary>
           <pre id="phoneQrText" class="mono" style="white-space:pre-wrap;word-break:break-all;margin:8px 0;padding:8px;background:#0b1015;border:1px solid var(--line);border-radius:6px;max-width:100%"></pre>
-          <button id="copyPhoneQrBtn" class="sm" type="button">Copy payload</button>
+          <div class="row">
+            <button id="copyPhoneQrBtn" class="sm" type="button">Copy payload</button>
+            <button id="copyPhoneLinkBtn" class="sm" type="button">Copy dabula:// link</button>
+          </div>
         </details>
         <div class="row">
           <button id="enlargePhoneQrBtn" type="button">Enlarge QR</button>
@@ -286,6 +289,29 @@ dialog .field-err{color:#ff7b72;font-size:12px;margin-top:6px;display:none}
         <tbody id="phonesBody"><tr><td colspan="6" class="empty">No phones registered</td></tr></tbody>
       </table>
     </div>
+  </section>
+
+  <section class="card span-12" id="desktopImportCard">
+    <details id="desktopImportDetails">
+      <summary style="cursor:pointer;font-size:14px;font-weight:600">Import Desktop Profile (dabula1: / dabula://)</summary>
+      <div style="display:flex;flex-direction:column;gap:10px;margin-top:10px">
+        <div class="sub">Paste a <span class="mono">dabula1:...</span> payload or <span class="mono">dabula://import?p=...</span> link, inspect the parsed endpoints, then confirm to save a <span class="mono">0600</span> YAML config.</div>
+        <textarea id="desktopImportInput" class="mono" placeholder="dabula1:... or dabula://import?p=dabula1:..."></textarea>
+        <div class="row">
+          <input id="desktopImportName" class="mono" maxlength="48" placeholder="Optional profile name override (e.g. laptop-home)" style="flex:1;min-width:200px">
+          <button id="desktopImportInspectBtn" class="primary" type="button">Inspect</button>
+        </div>
+        <div id="desktopImportErr" class="sub" style="color:#ff7b72;display:none" role="alert"></div>
+        <div id="desktopImportPreview" style="display:none;flex-direction:column;gap:8px;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--panel2)">
+          <div id="desktopImportSummary" class="mono" style="white-space:pre-wrap"></div>
+          <pre id="desktopImportYaml" class="mono" style="max-height:220px;overflow:auto;margin:0;padding:8px;background:#0b1015;border:1px solid var(--line);border-radius:6px"></pre>
+          <div class="row">
+            <button id="desktopImportConfirmBtn" class="on" type="button">Confirm &amp; Save Config</button>
+          </div>
+          <div id="desktopImportSaved" class="mono sub" style="display:none;color:#7ee787;white-space:pre-wrap"></div>
+        </div>
+      </div>
+    </details>
   </section>
 </main>
 
@@ -1102,8 +1128,7 @@ dialog .field-err{color:#ff7b72;font-size:12px;margin-top:6px;display:none}
     if (e.target === $('phoneQrZoomDialog')) closePhoneQrZoomDialog();
   });
 
-  $('copyPhoneQrBtn').onclick = async () => {
-    const txt = $('phoneQrText').textContent;
+  async function copyTextToClipboard(txt, okMsg) {
     if (!txt) return;
     try {
       if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -1116,9 +1141,92 @@ dialog .field-err{color:#ff7b72;font-size:12px;margin-top:6px;display:none}
         document.execCommand('copy');
         ta.remove();
       }
-      toast('Bootstrap payload copied', 'ok');
+      toast(okMsg, 'ok');
     } catch (e) {
       toast('Copy failed: ' + e.message, 'err');
+    }
+  }
+
+  $('copyPhoneQrBtn').onclick = () => copyTextToClipboard($('phoneQrText').textContent, 'Bootstrap payload copied');
+
+  $('copyPhoneLinkBtn').onclick = () => {
+    const qrText = $('phoneQrText').textContent.trim();
+    if (!qrText) return;
+    copyTextToClipboard('dabula://import?p=' + encodeURIComponent(qrText), 'dabula:// link copied');
+  };
+
+  let inspectedDesktopPayload = '';
+
+  $('desktopImportInput').oninput = () => {
+    inspectedDesktopPayload = '';
+    $('desktopImportPreview').style.display = 'none';
+    $('desktopImportSaved').style.display = 'none';
+    $('desktopImportErr').style.display = 'none';
+  };
+
+  $('desktopImportInspectBtn').onclick = async () => {
+    const raw = $('desktopImportInput').value.trim();
+    const errEl = $('desktopImportErr');
+    errEl.style.display = 'none';
+    $('desktopImportSaved').style.display = 'none';
+    if (!raw) {
+      errEl.textContent = 'Paste a dabula1: payload or dabula:// link first.';
+      errEl.style.display = 'block';
+      return;
+    }
+    const btn = $('desktopImportInspectBtn');
+    btn.disabled = true;
+    try {
+      const res = await api('POST', '/api/desktop/import/inspect', { payload: raw });
+      inspectedDesktopPayload = raw;
+      const lhs = (res.lighthouses || []).map(l => (l.vpn_ip || '') + ((l.endpoints && l.endpoints.length) ? ' [' + l.endpoints.join(', ') + ']' : '')).join('; ') || 'none';
+      const exits = (res.exits || []).map(x => (x.name ? x.name + ' (' + x.vpn_ip + ')' : x.vpn_ip)).join(', ') || 'none';
+      const relays = (res.relays || []).join(', ') || 'none';
+      $('desktopImportSummary').textContent =
+        'Name: ' + (res.name || '') +
+        '\nVPN IP: ' + (res.cidr || res.vpn_ip || '') +
+        '\nCert Expires: ' + (res.cert_not_after || '') +
+        '\nLighthouses: ' + lhs +
+        '\nExits: ' + exits +
+        '\nRelays: ' + relays;
+      $('desktopImportYaml').textContent = res.config_yaml || '';
+      if (!$('desktopImportName').value.trim() && res.name) {
+        $('desktopImportName').value = res.name;
+      }
+      $('desktopImportPreview').style.display = 'flex';
+      toast('Profile inspected (not saved yet)', 'ok');
+    } catch (e) {
+      inspectedDesktopPayload = '';
+      $('desktopImportPreview').style.display = 'none';
+      errEl.textContent = e.message;
+      errEl.style.display = 'block';
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  $('desktopImportConfirmBtn').onclick = async () => {
+    const raw = inspectedDesktopPayload || $('desktopImportInput').value.trim();
+    const errEl = $('desktopImportErr');
+    errEl.style.display = 'none';
+    if (!raw) return;
+    const btn = $('desktopImportConfirmBtn');
+    btn.disabled = true;
+    try {
+      const res = await api('POST', '/api/desktop/import/save', {
+        payload: raw,
+        name: $('desktopImportName').value.trim(),
+        confirm: true,
+      });
+      const savedEl = $('desktopImportSaved');
+      savedEl.textContent = 'Saved: ' + (res.saved_path || '') + '\nLaunch: ' + (res.launch_command || '');
+      savedEl.style.display = 'block';
+      toast('Desktop config saved: ' + (res.name || ''), 'ok');
+    } catch (e) {
+      errEl.textContent = e.message;
+      errEl.style.display = 'block';
+    } finally {
+      btn.disabled = false;
     }
   };
 

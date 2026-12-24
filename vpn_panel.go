@@ -636,6 +636,8 @@ func (p *vpnPanel) handler() http.Handler {
 	mux.HandleFunc("/api/phones/rename", p.servePhonesRename)
 	mux.HandleFunc("/api/phones/revoke", p.servePhonesRevoke)
 	mux.HandleFunc("/api/phones/sync", p.servePhonesSync)
+	mux.HandleFunc("/api/desktop/import/inspect", p.serveDesktopImportInspect)
+	mux.HandleFunc("/api/desktop/import/save", p.serveDesktopImportSave)
 	return p.securityMiddleware(mux)
 }
 
