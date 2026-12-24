@@ -809,3 +809,103 @@ phone_vpn:
 	_, err = newPhoneIssuerFromConfig(badCfg)
 	require.Error(t, err)
 }
+
+func TestPhoneIssuer_ReissuePhone(t *testing.T) {
+	l := test.NewLogger()
+	curTime := time.Now().UTC().Truncate(time.Second)
+
+	root, _, subCA, subPriv, nodeCert, nodePriv, pool := makePhoneIssuerTestMaterials(t, cert.Curve_CURVE25519, curTime)
+	rootPEM, err := root.MarshalPEM()
+	require.NoError(t, err)
+	subPEM, err := subCA.MarshalPEM()
+	require.NoError(t, err)
+	subKeyPEM := cert.MarshalSigningPrivateKeyToPEM(subCA.Curve(), subPriv)
+
+	cs, err := newCertState(cert.Version2, nil, nodeCert, false, nodeCert.Curve(), nodePriv, "aes")
+	require.NoError(t, err)
+	pki := &PKI{l: l, dynamicBlocklist: cert.NewDynamicBlocklist()}
+	pki.cs.Store(cs)
+	pki.caPool.Store(pool)
+
+	cfg := PhoneVpnConfig{
+		Enabled:    true,
+		StateFile:  filepath.Join(t.TempDir(), "phone_state.json"),
+		PoolCIDR:   netip.MustParsePrefix("10.99.0.160/27"),
+		IssuerCert: string(subPEM),
+		IssuerKey:  string(subKeyPEM),
+		RootCACert: string(rootPEM),
+		DefaultTTL: 24 * time.Hour,
+	}
+	issuer, err := newPhoneIssuerFromConfig(cfg)
+	require.NoError(t, err)
+
+	ifce := &Interface{
+		pki:           pki,
+		myVpnNetworks: cs.myVpnNetworks,
+		myVpnAddrs:    cs.myVpnAddrs,
+		l:             l,
+	}
+	reg, err := newPhoneRegistry(l, cfg, ifce, nil)
+	require.NoError(t, err)
+	reg.nowFn = func() time.Time { return curTime }
+	ifce.phoneRegistry = reg
+	ifce.phoneIssuer = issuer
+
+	// 1. Issue initial phone
+	orig, err := issuer.IssuePhone(ifce, "Pixel 9", 24*time.Hour)
+	require.NoError(t, err)
+	origProf, err := DecodePhoneProfileQR(orig.QRText)
+	require.NoError(t, err)
+	origCert, err := cert.UnmarshalCertificate(origProf.PhoneCertVersion, origProf.PhoneCert)
+	require.NoError(t, err)
+	origIssuerCert, err := cert.UnmarshalCertificate(origProf.IssuerCertVersion, origProf.IssuerCert)
+	require.NoError(t, err)
+	origCC, err := pool.VerifyCertificateChain(curTime, origCert, origIssuerCert)
+	require.NoError(t, err)
+	assert.False(t, reg.IsRevokedCert(origCC))
+
+	// 2. Reissue active phone -> preserves exact IP & Name, revokes old cert, issues valid new cert & PNG
+	curTime = curTime.Add(time.Hour)
+	reissued, err := issuer.ReissuePhone(ifce, strings.ToUpper(orig.Record.Fingerprint), 48*time.Hour, "panel-admin")
+	require.NoError(t, err)
+	assert.Equal(t, orig.Record.IP, reissued.Record.IP)
+	assert.Equal(t, orig.Record.Name, reissued.Record.Name)
+	assert.NotEqual(t, orig.Record.Fingerprint, reissued.Record.Fingerprint)
+	assert.Equal(t, curTime.Add(48*time.Hour).Unix(), reissued.Record.ExpiresAt)
+
+	const pngPrefix = "data:image/png;base64,"
+	require.True(t, strings.HasPrefix(reissued.QRPngDataURL, pngPrefix))
+	pngRaw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(reissued.QRPngDataURL, pngPrefix))
+	require.NoError(t, err)
+	pngCfg, err := png.DecodeConfig(bytes.NewReader(pngRaw))
+	require.NoError(t, err)
+	assert.Equal(t, pngCfg.Width, pngCfg.Height)
+	assert.Zero(t, pngCfg.Width%6)
+
+	newProf, err := DecodePhoneProfileQR(reissued.QRText)
+	require.NoError(t, err)
+	assert.Equal(t, orig.Record.Name, newProf.Name)
+	assert.Equal(t, orig.Record.IP, newProf.VpnPrefix.Addr().String())
+	assert.NotEqual(t, origProf.PhoneKey, newProf.PhoneKey)
+
+	newCert, err := cert.UnmarshalCertificate(newProf.PhoneCertVersion, newProf.PhoneCert)
+	require.NoError(t, err)
+	newCC, err := pool.VerifyCertificateChain(curTime, newCert, origIssuerCert)
+	require.NoError(t, err)
+	assert.True(t, reg.IsRevokedCert(origCC), "old certificate must be revoked after reissue")
+	assert.False(t, reg.IsRevokedCert(newCC), "new certificate must not be revoked")
+	assert.Equal(t, orig.Record.Name, reg.DisplayNameForIP(netip.MustParseAddr(reissued.Record.IP)))
+
+	// 3. Reissuing the already-revoked old fingerprint fails with ErrPhoneRevoked
+	_, err = issuer.ReissuePhone(ifce, orig.Record.Fingerprint, 0, "panel-admin")
+	require.ErrorIs(t, err, ErrPhoneRevoked)
+
+	// 4. Unknown fingerprint fails with ErrPhoneNotFound
+	_, err = issuer.ReissuePhone(ifce, strings.Repeat("a", 64), 0, "panel-admin")
+	require.ErrorIs(t, err, ErrPhoneNotFound)
+
+	// 5. Expired phone fails with ErrPhoneExpired
+	curTime = curTime.Add(48 * time.Hour)
+	_, err = issuer.ReissuePhone(ifce, reissued.Record.Fingerprint, 0, "panel-admin")
+	require.ErrorIs(t, err, ErrPhoneExpired)
+}

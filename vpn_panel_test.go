@@ -1290,6 +1290,8 @@ func TestVpnPanel_PhoneQRZoomUIContract(t *testing.T) {
 		`id="phoneQrZoomCard"`,
 		`id="phoneQrZoomImg"`,
 		`id="phoneQrZoomCloseBtn"`,
+		`data-reissue-phone`,
+		`/api/phones/reissue`,
 		`#phoneQrImg{background:#fff;padding:16px;border-radius:10px;display:block;max-width:420px;width:100%;height:auto;cursor:zoom-in}`,
 		`width:min(85vmin,640px)`,
 	} {

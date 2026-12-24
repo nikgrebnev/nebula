@@ -683,6 +683,7 @@ dialog .field-err{color:#ff7b72;font-size:12px;margin-top:6px;display:none}
       const isExpired = !!p.expired || (p.expires_at > 0 && p.expires_at <= nowSec);
       const durSuffix = isExpired ? ' (expired)' : ((p.expires_at > 0 && p.created_at > 0 && p.expires_at > p.created_at) ? (' (' + fmtDurationShort(p.expires_at - p.created_at) + ')') : '');
       const dates = fmtTs(p.created_at) + ' → ' + fmtTs(p.expires_at) + durSuffix;
+      const reissueBtn = (d.canIssue && !p.revoked && !p.expired) ? '<button class="sm" type="button" data-reissue-phone="' + esc(fp) + '" data-phone-label="' + esc(p.name || p.ip || fp.slice(0, 8)) + '">New QR</button>' : '';
       const renameBtn = '<button class="sm" type="button" data-rename-phone="' + esc(fp) + '" data-phone-name="' + esc(p.name || '') + '"' + (p.revoked ? ' disabled' : '') + '>Rename</button>';
       const killBtn = '<button class="sm danger" type="button" data-kill-phone="' + esc(fp) + '" data-phone-label="' + esc(p.name || p.ip || fp.slice(0, 8)) + '"' + (p.revoked ? ' disabled' : '') + '>Kill</button>';
       return '<tr class="' + (p.online ? 'active-row' : '') + '">' +
@@ -691,7 +692,7 @@ dialog .field-err{color:#ff7b72;font-size:12px;margin-top:6px;display:none}
         '<td>' + esc(issuer) + '</td>' +
         '<td>' + statusHtml + '</td>' +
         '<td class="mono">' + esc(dates) + '</td>' +
-        '<td><div class="actions">' + renameBtn + killBtn + '</div></td>' +
+        '<td><div class="actions">' + reissueBtn + renameBtn + killBtn + '</div></td>' +
         '</tr>';
     }).join('');
   }
@@ -1122,6 +1123,31 @@ dialog .field-err{color:#ff7b72;font-size:12px;margin-top:6px;display:none}
   };
 
   $('phonesBody').onclick = async e => {
+    const reissueBtn = e.target.closest('button[data-reissue-phone]');
+    if (reissueBtn) {
+      const fp = reissueBtn.getAttribute('data-reissue-phone') || '';
+      const label = reissueBtn.getAttribute('data-phone-label') || fp;
+      if (!fp || reissueBtn.disabled || !window.confirm('Issue a new QR for "' + label + '" with the same IP & name and revoke the old QR?')) return;
+      reissueBtn.disabled = true;
+      try {
+        const res = await api('POST', '/api/phones/reissue', { fingerprint: fp });
+        const rec = res.phone || {};
+        activePhoneQrRec = rec;
+        activePhoneQrFp = rec.fp || '';
+        activePhoneQrIssuerFp = rec.ifp || '';
+        $('phoneQrImg').src = res.qrPngDataUrl || '';
+        renderPhoneQrMeta(activePhoneQrRec);
+        $('phoneQrText').textContent = res.qrText || '';
+        $('phoneQrBox').style.display = 'flex';
+        toast('New QR issued: ' + (rec.n || rec.ip || label), 'ok');
+        await refreshPhones();
+      } catch (err) {
+        toast(err.message, 'err');
+      } finally {
+        reissueBtn.disabled = false;
+      }
+      return;
+    }
     const renameBtn = e.target.closest('button[data-rename-phone]');
     if (renameBtn) {
       const fp = renameBtn.getAttribute('data-rename-phone') || '';

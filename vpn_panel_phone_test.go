@@ -150,6 +150,10 @@ func TestVpnPanel_PhonesDisabled(t *testing.T) {
 	rec = doPanelJSONReq(h, http.MethodPost, "/api/phones/issue", p.csrfToken, map[string]any{"name": "test"})
 	assert.Equal(t, http.StatusNotFound, rec.Code)
 
+	// POST /api/phones/reissue -> 404 with valid CSRF
+	rec = doPanelJSONReq(h, http.MethodPost, "/api/phones/reissue", p.csrfToken, map[string]any{"fingerprint": strings.Repeat("a", 64)})
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+
 	// POST /api/phones/revoke -> 404 with valid CSRF
 	rec = doPanelJSONReq(h, http.MethodPost, "/api/phones/revoke", p.csrfToken, map[string]any{"scope": "all"})
 	assert.Equal(t, http.StatusNotFound, rec.Code)
@@ -367,6 +371,81 @@ func TestVpnPanel_PhonesAPI_RegistryWithoutIssuer(t *testing.T) {
 
 	rec = doPanelJSONReq(h, http.MethodPost, "/api/phones/issue", p.csrfToken, map[string]any{"name": "nope"})
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	rec = doPanelJSONReq(h, http.MethodPost, "/api/phones/reissue", p.csrfToken, map[string]any{"fingerprint": strings.Repeat("a", 64)})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
+func TestVpnPanel_PhonesAPI_Reissue(t *testing.T) {
+	p, reg, _ := newTestVpnPanelWithPhones(t, true)
+	h := p.handler()
+
+	rec := doPanelJSONReq(h, http.MethodPost, "/api/phones/issue", p.csrfToken, map[string]any{
+		"name":     "iPhone 16",
+		"ttlHours": 24,
+	})
+	require.Equal(t, http.StatusOK, rec.Code)
+	var issued IssuedPhone
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &issued))
+
+	// Method, CSRF, and input validation
+	rec = doPanelJSONReq(h, http.MethodGet, "/api/phones/reissue", "", nil)
+	assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
+
+	rec = doPanelJSONReq(h, http.MethodPost, "/api/phones/reissue", "", map[string]any{
+		"fingerprint": issued.Record.Fingerprint,
+	})
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+
+	rec = doPanelJSONReq(h, http.MethodPost, "/api/phones/reissue", p.csrfToken, map[string]any{
+		"fingerprint": "bad",
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	rec = doPanelJSONReq(h, http.MethodPost, "/api/phones/reissue", p.csrfToken, map[string]any{
+		"fingerprint": strings.Repeat("f", 64),
+	})
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+
+	// Reissue active phone preserves IP & Name, returns Cache-Control: no-store + QR PNG
+	rec = doPanelJSONReq(h, http.MethodPost, "/api/phones/reissue", p.csrfToken, map[string]any{
+		"fingerprint": issued.Record.Fingerprint,
+		"ttl_hours":   12,
+	})
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
+	var reissued IssuedPhone
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &reissued))
+	assert.Equal(t, issued.Record.IP, reissued.Record.IP)
+	assert.Equal(t, issued.Record.Name, reissued.Record.Name)
+	assert.NotEqual(t, issued.Record.Fingerprint, reissued.Record.Fingerprint)
+	assert.True(t, strings.HasPrefix(reissued.QRPngDataURL, "data:image/png;base64,"))
+	reissuedProf, err := DecodePhoneProfileQR(reissued.QRText)
+	require.NoError(t, err)
+	assert.Equal(t, issued.Record.IP, reissuedProf.VpnPrefix.Addr().String())
+	assert.Equal(t, issued.Record.Name, reissuedProf.Name)
+
+	// Old fingerprint is now revoked -> 409 Conflict
+	rec = doPanelJSONReq(h, http.MethodPost, "/api/phones/reissue", p.csrfToken, map[string]any{
+		"fingerprint": issued.Record.Fingerprint,
+	})
+	assert.Equal(t, http.StatusConflict, rec.Code)
+
+	// Expired record -> 409 Conflict
+	expiredFP := strings.Repeat("d", 64)
+	require.NoError(t, reg.RegisterPhone(PhoneRecord{
+		Fingerprint:       expiredFP,
+		Name:              "Expired Phone",
+		IP:                "10.99.0.181",
+		IssuerFingerprint: issued.Record.IssuerFingerprint,
+		IssuerName:        issued.Record.IssuerName,
+		CreatedAt:         reg.now().Add(-48 * time.Hour).Unix(),
+		ExpiresAt:         reg.now().Add(-time.Hour).Unix(),
+	}))
+	rec = doPanelJSONReq(h, http.MethodPost, "/api/phones/reissue", p.csrfToken, map[string]any{
+		"fingerprint": expiredFP,
+	})
+	assert.Equal(t, http.StatusConflict, rec.Code)
 }
 
 func TestVpnPanel_And_Map_MobileUIContracts(t *testing.T) {

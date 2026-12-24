@@ -91,6 +91,12 @@ type vpnPanelPhoneIssueRequest struct {
 	TTLHours int    `json:"ttlHours,omitempty"`
 }
 
+type vpnPanelPhoneReissueRequest struct {
+	Fingerprint   string `json:"fingerprint"`
+	TTLHours      int    `json:"ttlHours,omitempty"`
+	TTLHoursSnake int    `json:"ttl_hours,omitempty"`
+}
+
 type vpnPanelPhoneRevokeRequest struct {
 	Scope  string `json:"scope"`
 	Target string `json:"target,omitempty"`
@@ -623,6 +629,7 @@ func (p *vpnPanel) handler() http.Handler {
 	mux.HandleFunc("/api/external-ip", p.serveExternalIP)
 	mux.HandleFunc("/api/phones", p.servePhonesList)
 	mux.HandleFunc("/api/phones/issue", p.servePhonesIssue)
+	mux.HandleFunc("/api/phones/reissue", p.servePhonesReissue)
 	mux.HandleFunc("/api/phones/rename", p.servePhonesRename)
 	mux.HandleFunc("/api/phones/revoke", p.servePhonesRevoke)
 	mux.HandleFunc("/api/phones/sync", p.servePhonesSync)
@@ -1235,6 +1242,64 @@ func (p *vpnPanel) servePhonesIssue(w http.ResponseWriter, r *http.Request) {
 	p.l.Info("phone_vpn certificate issued",
 		"name", issued.Record.Name,
 		"ip", issued.Record.IP,
+		"fingerprint", issued.Record.Fingerprint,
+	)
+	w.Header().Set("Cache-Control", "no-store")
+	writePanelJSON(w, http.StatusOK, issued)
+}
+
+func (p *vpnPanel) servePhonesReissue(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		writePanelError(w, r, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	ifce, reg := p.phoneRegistryIfce()
+	if reg == nil {
+		writePanelError(w, r, http.StatusNotFound, "phone_vpn not enabled")
+		return
+	}
+	if ifce.phoneIssuer == nil {
+		writePanelError(w, r, http.StatusBadRequest, "phone issuer is not configured on this node")
+		return
+	}
+	var req vpnPanelPhoneReissueRequest
+	if err := decodePanelJSONLimit(w, r, &req, maxPhonePanelBodyBytes); err != nil {
+		writePanelError(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	if strings.TrimSpace(req.Fingerprint) == "" {
+		writePanelError(w, r, http.StatusBadRequest, "fingerprint is required")
+		return
+	}
+	hours := req.TTLHours
+	if hours <= 0 {
+		hours = req.TTLHoursSnake
+	}
+	var ttl time.Duration
+	if hours > 0 {
+		if hours > maxPhoneIssueTTLHours {
+			hours = maxPhoneIssueTTLHours
+		}
+		ttl = time.Duration(hours) * time.Hour
+	}
+	by := p.selfName()
+	issued, err := ifce.phoneIssuer.ReissuePhone(ifce, req.Fingerprint, ttl, by)
+	if err != nil {
+		code := http.StatusBadRequest
+		switch {
+		case errors.Is(err, ErrPhoneNotFound):
+			code = http.StatusNotFound
+		case errors.Is(err, ErrPhoneRevoked), errors.Is(err, ErrPhoneExpired), errors.Is(err, ErrPhoneIPConflict):
+			code = http.StatusConflict
+		}
+		writePanelError(w, r, code, err.Error())
+		return
+	}
+	p.l.Info("phone_vpn certificate reissued",
+		"name", issued.Record.Name,
+		"ip", issued.Record.IP,
+		"oldFingerprint", normalizePhoneFingerprint(req.Fingerprint),
 		"fingerprint", issued.Record.Fingerprint,
 	)
 	w.Header().Set("Cache-Control", "no-store")

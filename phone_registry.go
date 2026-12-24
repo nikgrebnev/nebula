@@ -63,6 +63,10 @@ var (
 	ErrPhoneNotFound = errors.New("phone record not found")
 	// ErrPhoneRevoked is returned when mutating a phone record that has already been revoked.
 	ErrPhoneRevoked = errors.New("phone record is revoked")
+	// ErrPhoneExpired is returned when reissuing a phone record that has already expired.
+	ErrPhoneExpired = errors.New("phone record is expired")
+	// ErrPhoneIPConflict is returned when reissuing a phone whose IP is already held by another active record.
+	ErrPhoneIPConflict = errors.New("phone IP is already held by another active record")
 )
 
 // PhoneRecord describes one issued phone certificate in the distributed registry.
@@ -1260,6 +1264,54 @@ func (r *PhoneRegistry) RenamePhone(fp, newName string) (PhoneRecord, error) {
 
 	r.broadcastToLighthouses(raw)
 	return cp, nil
+}
+
+// lookupActiveForReissue validates that fp identifies an active (non-revoked,
+// non-expired) phone record whose IP is not currently held by any other active
+// record, and returns a defensive copy of that record.
+func (r *PhoneRegistry) lookupActiveForReissue(fp string, nowUnix int64) (PhoneRecord, error) {
+	if r == nil {
+		return PhoneRecord{}, errors.New("phone registry is not enabled")
+	}
+	normFp := normalizePhoneFingerprint(fp)
+	if normFp == "" {
+		return PhoneRecord{}, fmt.Errorf("%w: invalid phone fingerprint", ErrInvalidPhoneRecord)
+	}
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	cur := r.state.Records[normFp]
+	if cur == nil {
+		return PhoneRecord{}, ErrPhoneNotFound
+	}
+	if r.isRecordRevokedLocked(cur) {
+		return PhoneRecord{}, ErrPhoneRevoked
+	}
+	if cur.ExpiresAt > 0 && nowUnix >= cur.ExpiresAt {
+		return PhoneRecord{}, ErrPhoneExpired
+	}
+	if strings.TrimSpace(cur.IP) == "" {
+		return PhoneRecord{}, fmt.Errorf("%w: missing IP", ErrInvalidPhoneRecord)
+	}
+	_, ip, err := normalizePhoneIP(cur.IP)
+	if err != nil {
+		return PhoneRecord{}, err
+	}
+	for _, otherFp := range r.ipIndex[ip] {
+		if otherFp == normFp {
+			continue
+		}
+		other := r.state.Records[otherFp]
+		if other == nil || r.isRecordRevokedLocked(other) {
+			continue
+		}
+		if other.ExpiresAt > 0 && nowUnix >= other.ExpiresAt {
+			continue
+		}
+		return PhoneRecord{}, fmt.Errorf("%w: %s", ErrPhoneIPConflict, ip)
+	}
+	return *cur, nil
 }
 
 // DisplayNameForIP returns the current display name for an active (non-revoked,

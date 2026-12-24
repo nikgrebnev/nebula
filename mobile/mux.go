@@ -211,6 +211,19 @@ func (ft *flowTable) put(key flowKey, entry flowEntry, nowNano int64) {
 	ft.mu.Unlock()
 }
 
+func (ft *flowTable) invalidateMatching(shouldDelete func(flowKey, flowEntry) bool) {
+	if ft == nil {
+		return
+	}
+	ft.mu.Lock()
+	for k, e := range ft.entries {
+		if shouldDelete == nil || shouldDelete(k, flowEntry{uid: e.uid, netID: e.netID}) {
+			delete(ft.entries, k)
+		}
+	}
+	ft.mu.Unlock()
+}
+
 func (ft *flowTable) evictLocked(nowNano int64) {
 	for k, e := range ft.entries {
 		ttl := e.ttlNanos
@@ -689,6 +702,19 @@ func (m *MultiNode) applyAppRoutes(routes []muxAppRoute, defaultNetID string) er
 	m.defaultNetworkID = defaultNetID
 	m.appRoutes = append([]muxAppRoute(nil), routes...)
 	m.appNetworkMap = nextMap
+	if m.flowTable != nil {
+		m.flowTable.invalidateMatching(func(k flowKey, e flowEntry) bool {
+			if e.uid < 0 {
+				return true
+			}
+			preferredID := nextMap[e.uid]
+			if preferredID == "" {
+				preferredID = defaultNetID
+			}
+			target := m.pickNetwork(netip.AddrFrom4(k.remoteIP), preferredID)
+			return target == nil || target.id != e.netID
+		})
+	}
 	return nil
 }
 

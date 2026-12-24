@@ -722,3 +722,91 @@ func TestControl_SelectExitRoutesThroughVpnPanelAndBoundAddrOnBindErr(t *testing
 	ss := &statusServer{listen: "127.0.0.1:4280", bindErr: assert.AnError}
 	assert.Equal(t, "", ss.BoundAddr())
 }
+
+func TestExitClient_AppRouting_DiscoveredExitsAndStartup(t *testing.T) {
+	selfIP := netip.MustParseAddr("10.42.0.1")
+	staticExit := netip.MustParseAddr("10.42.0.10")
+	discoveredExit := netip.MustParseAddr("10.42.0.20")
+	startupSavedExit := netip.MustParseAddr("10.42.0.30")
+
+	t0 := time.Unix(1_700_000_000, 0)
+	var mu sync.Mutex
+	now := t0
+	mapNodes := []exitNatMapNode{
+		{VPNAddr: discoveredExit, Name: "exit-discovered"},
+	}
+	health := map[netip.Addr]exitPeerHealth{
+		staticExit:       {HasTunnel: true, Reachable: true, RTTMs: 40},
+		discoveredExit:   {HasTunnel: true, Reachable: true, RTTMs: 8},
+		startupSavedExit: {HasTunnel: true, Reachable: true, RTTMs: 12},
+	}
+
+	ec, err := newExitClient(exitClientOptions{
+		Config: ExitClientConfig{
+			DefaultEnabled: true,
+			Exits:          []netip.Addr{staticExit},
+		},
+		Logger: test.NewLogger(),
+		Now:    func() time.Time { mu.Lock(); defer mu.Unlock(); return now },
+		MapNodes: func(time.Time) []exitNatMapNode {
+			mu.Lock()
+			defer mu.Unlock()
+			return append([]exitNatMapNode(nil), mapNodes...)
+		},
+		Probe: func(ip netip.Addr, _ time.Time) exitPeerHealth {
+			mu.Lock()
+			defer mu.Unlock()
+			return health[ip]
+		},
+		IsSelf: func(ip netip.Addr) bool { return ip == selfIP },
+	})
+	require.NoError(t, err)
+
+	var currentUID atomic.Int32
+	currentUID.Store(1001)
+	ec.SetConnectionUIDResolver(func(uint8, netip.Addr, uint16, netip.Addr, uint16) int32 {
+		return currentUID.Load()
+	})
+
+	// 1. Accept both a currently-discovered exit AND a saved discovered exit at t=0
+	// before lighthouse map sync reports startupSavedExit.
+	require.NoError(t, ec.SetAppExitRules([]AppExitRule{
+		{UID: 1001, Exits: []netip.Addr{discoveredExit}},
+		{UID: 1002, Exits: []netip.Addr{startupSavedExit, staticExit}},
+	}))
+
+	snap := ec.Snapshot(now)
+	assert.Contains(t, snap.Exits, discoveredExit)
+	assert.Contains(t, snap.Exits, startupSavedExit)
+
+	// Invalid/self exits are still rejected even with map discovery active.
+	require.Error(t, ec.SetAppExitRules([]AppExitRule{
+		{UID: 1001, Exits: []netip.Addr{selfIP}},
+	}))
+	require.Error(t, ec.SetAppExitRules([]AppExitRule{
+		{UID: 1001, Exits: []netip.Addr{netip.MustParseAddr("127.0.0.1")}},
+	}))
+
+	// 2. RouteForPacket routes UID 1001 to discoveredExit and UID 1002 to startupSavedExit (lowest RTT).
+	pkt1 := makeAppFlowPacket(iputil.IPProtocolTCP, 51001, 443, "1.1.1.1")
+	gw, ok := ec.RouteForPacket(pkt1)
+	require.True(t, ok)
+	assert.Equal(t, discoveredExit, gw)
+
+	currentUID.Store(1002)
+	pkt2 := makeAppFlowPacket(iputil.IPProtocolTCP, 51002, 443, "1.1.1.1")
+	gw, ok = ec.RouteForPacket(pkt2)
+	require.True(t, ok)
+	assert.Equal(t, startupSavedExit, gw)
+
+	// 3. When startupSavedExit becomes unhealthy, evaluateFailover + RouteForPacket fall back to staticExit.
+	mu.Lock()
+	health[startupSavedExit] = exitPeerHealth{HasTunnel: true, Reachable: false}
+	now = t0.Add(5 * time.Second)
+	mu.Unlock()
+	ec.evaluateFailover(now)
+
+	gw, ok = ec.RouteForPacket(pkt2)
+	require.True(t, ok)
+	assert.Equal(t, staticExit, gw)
+}

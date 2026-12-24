@@ -230,6 +230,7 @@ func (ec *exitClient) SetAppExitRules(rules []AppExitRule) error {
 	}
 
 	byUID := make(map[int32][]netip.Addr, len(rules))
+	var discoveredToAdd []netip.Addr
 	for _, r := range rules {
 		if r.UID < 0 {
 			ec.mu.Unlock()
@@ -239,12 +240,26 @@ func (ec *exitClient) SetAppExitRules(rules []AppExitRule) error {
 			delete(byUID, r.UID)
 			continue
 		}
-		norm, err := validateAppExitAddrs(r.UID, r.Exits, ec.isSelfFn, configuredExits)
+		norm, err := validateAppExitAddrs(r.UID, r.Exits, ec.isSelfFn, configuredExits, ec.hasMapDiscovery)
 		if err != nil {
 			ec.mu.Unlock()
 			return err
 		}
 		byUID[r.UID] = norm
+		if ec.hasMapDiscovery {
+			for _, ip := range norm {
+				if _, ok := configuredExits[ip]; !ok {
+					configuredExits[ip] = struct{}{}
+					discoveredToAdd = append(discoveredToAdd, ip)
+				}
+			}
+		}
+	}
+
+	if len(discoveredToAdd) > 0 {
+		ec.cfg.Exits = append(slices.Clone(ec.cfg.Exits), discoveredToAdd...)
+		ec.gen++
+		ec.publishSnapshotLocked()
 	}
 
 	ec.appMu.Lock()
@@ -393,7 +408,7 @@ func (ec *exitClient) refreshAppHealthSnapshot(extraExits []netip.Addr) {
 	ec.healthSnap.Store(&exitHealthSnapshot{peers: peers})
 }
 
-func validateAppExitAddrs(uid int32, exits []netip.Addr, isSelf func(netip.Addr) bool, configured map[netip.Addr]struct{}) ([]netip.Addr, error) {
+func validateAppExitAddrs(uid int32, exits []netip.Addr, isSelf func(netip.Addr) bool, configured map[netip.Addr]struct{}, allowDiscovered bool) ([]netip.Addr, error) {
 	seen := make(map[netip.Addr]struct{}, len(exits))
 	out := make([]netip.Addr, 0, len(exits))
 	for i, raw := range exits {
@@ -407,8 +422,10 @@ func validateAppExitAddrs(uid int32, exits []netip.Addr, isSelf func(netip.Addr)
 		if isSelf != nil && isSelf(ip) {
 			return nil, fmt.Errorf("app exit rule uid %d exit[%d] %s cannot be this node's own overlay address", uid, i, ip)
 		}
-		if _, ok := configured[ip]; !ok {
-			return nil, fmt.Errorf("app exit rule uid %d exit[%d] %s is not in configured exits", uid, i, ip)
+		if !allowDiscovered {
+			if _, ok := configured[ip]; !ok {
+				return nil, fmt.Errorf("app exit rule uid %d exit[%d] %s is not in configured exits", uid, i, ip)
+			}
 		}
 		if _, dup := seen[ip]; dup {
 			continue

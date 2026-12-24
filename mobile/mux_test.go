@@ -864,11 +864,11 @@ func TestMultiNode_ValidationAndRollback(t *testing.T) {
 	}
 
 	// Startup rollback when network 1 starts cleanly and applying initial app_routes fails
-	// (exit IP 10.99.99.99 is not configured on net-1), or network 2 fails to start.
+	// (loopback exit IP 127.0.0.1 is invalid on net-1), or network 2 fails to start.
 	t.Run("rollback after first network starts", func(t *testing.T) {
 		tun := newMockTunIO()
 		badRoutesCfg := buildTestTwoNetworkJSON(t, qr1, qr2, []map[string]any{
-			{"uid": 1001, "network_id": "net-1", "exits": []string{"10.99.99.99"}},
+			{"uid": 1001, "network_id": "net-1", "exits": []string{"127.0.0.1"}},
 		})
 		mn, err := startMultiNodeWithIO(badRoutesCfg, tun, t.TempDir(), nil)
 		require.Error(t, err)
@@ -989,11 +989,9 @@ func TestMultiNode_FlowRefreshAcrossTTLAndUnknownUID(t *testing.T) {
 	assert.Equal(t, net1.vpnIP4[:], out[12:16])
 	assert.Equal(t, int32(1), resolveCalls.Load())
 
-	// 2. Switch default network to net-2 and update app routes at t=35s, then send ACK on existing flow.
+	// 2. At t=35s (before 60s TTL expires), send ACK on existing flow while routes are unchanged:
+	// it must hit flowTable, stay on net-1, and refresh lastSeen.
 	nowNano.Store(baseTime + int64(35*time.Second))
-	require.NoError(t, m.SetDefaultNetwork("net-2"))
-	require.NoError(t, m.SetAppRoutes(`[{"uid":1003,"network_id":"net-2","exits":[]}]`))
-
 	tun.readCh <- makeIPv4Packet(m.tunIP4, remote, ipProtoTCP, nil, makeTCPSegment(41001, 443, 0x10, []byte("ack1")))
 	out = readMem(net1.memDev)
 	assert.Equal(t, net1.vpnIP4[:], out[12:16], "active flow at 35s must stay pinned to net-1 and refresh lastSeen")
@@ -1006,7 +1004,10 @@ func TestMultiNode_FlowRefreshAcrossTTLAndUnknownUID(t *testing.T) {
 	assert.Equal(t, net1.vpnIP4[:], out[12:16], "refreshed active flow >60s must stay pinned to net-1")
 	assert.Equal(t, int32(1), resolveCalls.Load())
 
-	// 4. A new TCP SYN on the same 4-tuple picks up the updated route (net-2).
+	// 4. Switching default network and updating app routes invalidates stale flowTable entries
+	// and a new TCP SYN on the same 4-tuple picks up the updated route (net-2).
+	require.NoError(t, m.SetDefaultNetwork("net-2"))
+	require.NoError(t, m.SetAppRoutes(`[{"uid":1003,"network_id":"net-2","exits":[]}]`))
 	tun.readCh <- makeIPv4Packet(m.tunIP4, remote, ipProtoTCP, nil, makeTCPSegment(41001, 443, 0x02, nil))
 	out = readMem(net2.memDev)
 	assert.Equal(t, net2.vpnIP4[:], out[12:16], "new TCP SYN must pick up updated route")
@@ -1107,4 +1108,128 @@ func TestMultiNode_StartMutualExclusionAndFDCleanup(t *testing.T) {
 	require.Error(t, err)
 	assert.Nil(t, mn2)
 	assert.Error(t, syscall.Close(muxPipe[0]), "rejected StartMultiNode must close tunFd")
+}
+
+func TestMultiNode_SetAppRoutesDiscoveredExitAndFlowInvalidation(t *testing.T) {
+	qr1, qr2 := buildTwoTestQRs(t)
+
+	// 1. SetAppRoutes targeting a mesh-discovered exit NOT in the static QR Exits list succeeds without rollback.
+	tun := newMockTunIO()
+	cfgJSON := buildTestTwoNetworkJSON(t, qr1, qr2, []map[string]any{
+		{"uid": 1001, "network_id": "net-1", "exits": []string{"10.99.1.10"}},
+	})
+	mn, err := startMultiNodeWithIO(cfgJSON, tun, t.TempDir(), nil)
+	require.NoError(t, err)
+	defer func() { _ = mn.Stop() }()
+
+	discoveredExit := "10.99.55.55"
+	require.NoError(t, mn.SetAppRoutes(fmt.Sprintf(`[{"uid":1001,"network_id":"net-1","exits":[%q]}]`, discoveredExit)))
+	assert.Equal(t, []nebula.AppExitRule{
+		{UID: 1001, Exits: []netip.Addr{netip.MustParseAddr(discoveredExit)}},
+	}, mn.networks[0].ctrl.AppExitRules())
+	assert.Empty(t, mn.networks[1].ctrl.AppExitRules())
+
+	// 2. applyAppRoutes invalidates stale flowTable entries whose netID changed while preserving unaffected flows.
+	tun2 := newMockTunIO()
+	tunIP := netip.MustParseAddr("100.64.250.2")
+	net1VPN := netip.MustParseAddr("10.99.100.42")
+	net2VPN := netip.MustParseAddr("10.88.100.42")
+
+	cb := &muxTestCallback{
+		resolveFn: func(_ int, _ string, srcPort int, _ string, _ int) int {
+			switch srcPort {
+			case 51001:
+				return 1001
+			case 51002:
+				return 1002
+			default:
+				return -1
+			}
+		},
+	}
+
+	now := time.Unix(1700000000, 0)
+	m := &MultiNode{
+		cb:               cb,
+		tun:              tun2,
+		tunIP:            tunIP,
+		tunIPStr:         tunIP.String(),
+		tunIP4:           tunIP.As4(),
+		defaultNetworkID: "net-1",
+		appNetworkMap: map[int32]string{
+			1001: "net-1",
+			1002: "net-1",
+		},
+		flowTable: newFlowTable(maxFlowEntries, flowIdleTTL),
+		stats:     newStatsCollector(func() time.Time { return now }),
+		toTunCh:   make(chan []byte, muxToTunQueueCap),
+		stopCh:    make(chan struct{}),
+		nowFn:     func() time.Time { return now },
+	}
+
+	net1 := &muxNetwork{
+		id:          "net-1",
+		name:        "Main",
+		primary:     true,
+		vpnIP:       net1VPN,
+		vpnIP4:      net1VPN.As4(),
+		vpnNetworks: []netip.Prefix{netip.MustParsePrefix("10.99.0.0/16")},
+	}
+	net2 := &muxNetwork{
+		id:          "net-2",
+		name:        "Secondary",
+		primary:     false,
+		vpnIP:       net2VPN,
+		vpnIP4:      net2VPN.As4(),
+		vpnNetworks: []netip.Prefix{netip.MustParsePrefix("10.88.0.0/16")},
+	}
+	net1.memDev = newMemDevice(net1.vpnNetworks, func(pkt []byte) { m.onFromNebula(pkt) })
+	net2.memDev = newMemDevice(net2.vpnNetworks, func(pkt []byte) { m.onFromNebula(pkt) })
+	m.networks = []*muxNetwork{net1, net2}
+	m.networksByID = map[string]*muxNetwork{"net-1": net1, "net-2": net2}
+
+	m.wg.Add(2)
+	go m.tunWriter()
+	go m.tunReader()
+	defer func() { _ = m.Stop() }()
+
+	readMem := func(dev *memDevice) []byte {
+		t.Helper()
+		ch := make(chan []byte, 1)
+		go func() {
+			buf := make([]byte, 2048)
+			n, err := dev.Read(buf)
+			if err == nil {
+				ch <- buf[:n]
+			}
+		}()
+		select {
+		case pkt := <-ch:
+			return pkt
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for packet on memDevice")
+			return nil
+		}
+	}
+
+	remote := [4]byte{198, 51, 100, 77}
+	// Establish active UDP flows for UID 1001 and UID 1002 on net-1.
+	tun2.readCh <- makeIPv4Packet(m.tunIP4, remote, ipProtoUDP, nil, makeUDPSegment(51001, 443, []byte("a1")))
+	assert.Equal(t, net1.vpnIP4[:], readMem(net1.memDev)[12:16])
+	tun2.readCh <- makeIPv4Packet(m.tunIP4, remote, ipProtoUDP, nil, makeUDPSegment(51002, 443, []byte("b1")))
+	assert.Equal(t, net1.vpnIP4[:], readMem(net1.memDev)[12:16])
+	assert.Equal(t, 2, m.flowTable.len())
+
+	// Reassign UID 1001 to net-2 while keeping UID 1002 on net-1.
+	require.NoError(t, m.SetAppRoutes(`[{"uid":1001,"network_id":"net-2","exits":[]},{"uid":1002,"network_id":"net-1","exits":[]}]`))
+
+	// Stale flowTable entry for UID 1001 must be invalidated, while UID 1002 remains cached.
+	_, hit1001 := m.flowTable.lookup(flowKey{proto: ipProtoUDP, localPort: 51001, remoteIP: remote, remotePort: 443}, now.UnixNano())
+	assert.False(t, hit1001, "reassigned UID 1001 flow must be invalidated")
+	_, hit1002 := m.flowTable.lookup(flowKey{proto: ipProtoUDP, localPort: 51002, remoteIP: remote, remotePort: 443}, now.UnixNano())
+	assert.True(t, hit1002, "unchanged UID 1002 flow must remain cached")
+
+	// Subsequent UDP packet for UID 1001 must immediately route via net-2 (not stuck on net-1).
+	tun2.readCh <- makeIPv4Packet(m.tunIP4, remote, ipProtoUDP, nil, makeUDPSegment(51001, 443, []byte("a2")))
+	assert.Equal(t, net2.vpnIP4[:], readMem(net2.memDev)[12:16])
 }

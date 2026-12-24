@@ -193,11 +193,12 @@ type exitClientOptions struct {
 // exitClient manages strict single-exit Active-Standby failover and longest-prefix
 // split routing on a Nebula client node.
 type exitClient struct {
-	l          *slog.Logger
-	nowFn      func() time.Time
-	probeFn    func(ip netip.Addr, now time.Time) exitPeerHealth
-	mapFn      func(now time.Time) []exitNatMapNode
-	isSelfFn   func(ip netip.Addr) bool
+	l               *slog.Logger
+	nowFn           func() time.Time
+	probeFn         func(ip netip.Addr, now time.Time) exitPeerHealth
+	mapFn           func(now time.Time) []exitNatMapNode
+	hasMapDiscovery bool
+	isSelfFn        func(ip netip.Addr) bool
 	onChange   func(ExitClientSnapshot)
 	warmPeerFn func(ip netip.Addr)
 
@@ -267,11 +268,12 @@ func newExitClient(opts exitClientOptions) (*exitClient, error) {
 	}
 
 	ec := &exitClient{
-		l:          l,
-		nowFn:      nowFn,
-		probeFn:    probeFn,
-		mapFn:      mapFn,
-		isSelfFn:   opts.IsSelf,
+		l:               l,
+		nowFn:           nowFn,
+		probeFn:         probeFn,
+		mapFn:           mapFn,
+		hasMapDiscovery: opts.MapNodes != nil,
+		isSelfFn:        opts.IsSelf,
 		onChange:   opts.OnChange,
 		warmPeerFn: opts.WarmPeer,
 		cfg:        cfg,

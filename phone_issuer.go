@@ -298,13 +298,155 @@ func (p *PhoneIssuer) IssuePhone(ifce *Interface, name string, ttl time.Duration
 	}
 
 	cleanName := sanitizePhoneIssueName(name, ip)
+	rec, phoneCert, priv, vpnPrefix, err := p.signPhoneCertAndRecord(ifce, selfName, cleanName, ip, meshBits, ttl, now)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(priv)
 
+	if err := ifce.phoneRegistry.RegisterPhone(rec); err != nil {
+		return nil, err
+	}
+	p.issueMu.Unlock()
+	locked = false
+
+	issued, err := p.buildIssuedPhone(ifce, cfg, rec, phoneCert, priv, vpnPrefix, now)
+	if err != nil {
+		return nil, err
+	}
+
+	if ifce.l != nil {
+		ifce.l.Info("Issued phone certificate",
+			"name", cleanName,
+			"ip", ip.String(),
+			"fingerprint", rec.Fingerprint,
+			"issuer", selfName,
+			"expiresAt", rec.ExpiresAt,
+		)
+	}
+
+	return issued, nil
+}
+
+// ReissuePhone issues a fresh keypair and leaf certificate preserving the exact VPN IP
+// and display name of an active phone record, registers the new record first, and then
+// revokes oldFingerprint across the distributed registry.
+func (p *PhoneIssuer) ReissuePhone(ifce *Interface, oldFingerprint string, ttl time.Duration, revokedBy string) (*IssuedPhone, error) {
+	if p == nil {
+		return nil, errors.New("phone issuer is not configured on this node")
+	}
+	if ifce == nil || ifce.phoneRegistry == nil {
+		return nil, errors.New("phone registry is not enabled on this interface")
+	}
+
+	normOldFp := normalizePhoneFingerprint(oldFingerprint)
+	if normOldFp == "" {
+		return nil, fmt.Errorf("%w: invalid phone fingerprint", ErrInvalidPhoneRecord)
+	}
+
+	cfg := ifce.phoneRegistry.Config()
+	pool, err := p.PoolCIDR(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	meshBits := resolvePhoneMeshBits(ifce, pool)
+	selfName := resolvePhoneIssuerSelfName(ifce, p.issuerName)
+
+	if ttl <= 0 {
+		ttl = cfg.DefaultTTL
+	}
+	if ttl <= 0 {
+		ttl = defaultPhoneVpnTTL
+	}
+
+	p.issueMu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			p.issueMu.Unlock()
+		}
+	}()
+
+	now := ifce.phoneRegistry.now().UTC()
+	if p.rootCACert.Expired(now) {
+		return nil, errors.New("phone_vpn root CA certificate is expired or not yet valid")
+	}
+	if p.issuerCert.Expired(now) {
+		return nil, errors.New("phone_vpn issuer certificate is expired or not yet valid")
+	}
+
+	existing, err := ifce.phoneRegistry.lookupActiveForReissue(normOldFp, now.Unix())
+	if err != nil {
+		return nil, err
+	}
+
+	ip, err := netip.ParseAddr(strings.TrimSpace(existing.IP))
+	if err != nil || !ip.IsValid() || ip.IsUnspecified() || ip.Is4In6() {
+		return nil, fmt.Errorf("%w: invalid existing phone IP %q", ErrInvalidPhoneRecord, existing.IP)
+	}
+	ip = ip.Unmap()
+	if ip.Is4() != pool.Addr().Is4() {
+		return nil, fmt.Errorf("%w: phone IP %s does not match pool address family", ErrInvalidPhoneRecord, ip)
+	}
+	if nets := p.issuerCert.Networks(); len(nets) > 0 {
+		if !prefixContainedInAny(netip.PrefixFrom(ip, ip.BitLen()), nets) {
+			return nil, fmt.Errorf("%w: phone IP %s is outside issuer certificate networks", ErrInvalidPhoneRecord, ip)
+		}
+	} else if !pool.Contains(ip) {
+		return nil, fmt.Errorf("%w: phone IP %s is outside phone_vpn pool", ErrInvalidPhoneRecord, ip)
+	}
+
+	cleanName := sanitizePhoneIssueName(existing.Name, ip)
+	rec, phoneCert, priv, vpnPrefix, err := p.signPhoneCertAndRecord(ifce, selfName, cleanName, ip, meshBits, ttl, now)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(priv)
+
+	if err := ifce.phoneRegistry.RegisterPhone(rec); err != nil {
+		return nil, err
+	}
+	if err := ifce.phoneRegistry.RevokePhone(normOldFp, revokedBy); err != nil {
+		return nil, err
+	}
+	p.issueMu.Unlock()
+	locked = false
+
+	issued, err := p.buildIssuedPhone(ifce, cfg, rec, phoneCert, priv, vpnPrefix, now)
+	if err != nil {
+		return nil, err
+	}
+
+	if ifce.l != nil {
+		ifce.l.Info("Reissued phone certificate",
+			"name", cleanName,
+			"ip", ip.String(),
+			"oldFingerprint", normOldFp,
+			"fingerprint", rec.Fingerprint,
+			"issuer", selfName,
+			"expiresAt", rec.ExpiresAt,
+		)
+	}
+
+	return issued, nil
+}
+
+func (p *PhoneIssuer) signPhoneCertAndRecord(
+	ifce *Interface,
+	selfName string,
+	cleanName string,
+	ip netip.Addr,
+	meshBits int,
+	ttl time.Duration,
+	now time.Time,
+) (PhoneRecord, cert.Certificate, []byte, netip.Prefix, error) {
 	notAfter := now.Add(ttl)
 	if issuerNotAfter := p.issuerCert.NotAfter(); notAfter.After(issuerNotAfter) {
 		notAfter = issuerNotAfter
 	}
 	if !notAfter.After(now) {
-		return nil, errors.New("issuer certificate expires too soon to issue a phone certificate")
+		return PhoneRecord{}, nil, nil, netip.Prefix{}, errors.New("issuer certificate expires too soon to issue a phone certificate")
 	}
 
 	notBefore := now.Add(-1 * time.Minute)
@@ -315,15 +457,14 @@ func (p *PhoneIssuer) IssuePhone(ifce *Interface, name string, ttl time.Duration
 		notBefore = time.Unix(revokeAll+1, 0).UTC()
 	}
 	if !notAfter.After(notBefore) {
-		return nil, errors.New("issuer certificate expires too soon to issue a phone certificate")
+		return PhoneRecord{}, nil, nil, netip.Prefix{}, errors.New("issuer certificate expires too soon to issue a phone certificate")
 	}
 
 	curve := p.issuerCert.Curve()
 	pub, priv, err := cert.GenerateKeypair(curve)
 	if err != nil {
-		return nil, fmt.Errorf("generate phone keypair: %w", err)
+		return PhoneRecord{}, nil, nil, netip.Prefix{}, fmt.Errorf("generate phone keypair: %w", err)
 	}
-	defer clear(priv)
 
 	vpnPrefix := netip.PrefixFrom(ip, meshBits)
 	tbs := &cert.TBSCertificate{
@@ -339,12 +480,14 @@ func (p *PhoneIssuer) IssuePhone(ifce *Interface, name string, ttl time.Duration
 	}
 	phoneCert, err := tbs.Sign(p.issuerCert, curve, p.issuerKey)
 	if err != nil {
-		return nil, fmt.Errorf("sign phone certificate: %w", err)
+		clear(priv)
+		return PhoneRecord{}, nil, nil, netip.Prefix{}, fmt.Errorf("sign phone certificate: %w", err)
 	}
 
 	fp, err := phoneCert.Fingerprint()
 	if err != nil {
-		return nil, fmt.Errorf("compute phone certificate fingerprint: %w", err)
+		clear(priv)
+		return PhoneRecord{}, nil, nil, netip.Prefix{}, fmt.Errorf("compute phone certificate fingerprint: %w", err)
 	}
 	fp = strings.ToLower(fp)
 
@@ -358,12 +501,18 @@ func (p *PhoneIssuer) IssuePhone(ifce *Interface, name string, ttl time.Duration
 		CreatedAt:         createdAt,
 		ExpiresAt:         notAfter.Unix(),
 	}
-	if err := ifce.phoneRegistry.RegisterPhone(rec); err != nil {
-		return nil, err
-	}
-	p.issueMu.Unlock()
-	locked = false
+	return rec, phoneCert, priv, vpnPrefix, nil
+}
 
+func (p *PhoneIssuer) buildIssuedPhone(
+	ifce *Interface,
+	cfg PhoneVpnConfig,
+	rec PhoneRecord,
+	phoneCert cert.Certificate,
+	priv []byte,
+	vpnPrefix netip.Prefix,
+	now time.Time,
+) (*IssuedPhone, error) {
 	rootRaw, err := p.rootCACert.Marshal()
 	if err != nil {
 		return nil, fmt.Errorf("marshal root CA certificate: %w", err)
@@ -382,7 +531,7 @@ func (p *PhoneIssuer) IssuePhone(ifce *Interface, name string, ttl time.Duration
 
 	profile := &PhoneProfile{
 		Version:           phoneProfileVersion1,
-		Name:              cleanName,
+		Name:              rec.Name,
 		VpnPrefix:         vpnPrefix,
 		RootCACert:        rootRaw,
 		RootCACertVersion: p.rootCACert.Version(),
@@ -391,7 +540,7 @@ func (p *PhoneIssuer) IssuePhone(ifce *Interface, name string, ttl time.Duration
 		PhoneCert:         phoneRaw,
 		PhoneCertVersion:  phoneCert.Version(),
 		PhoneKey:          priv,
-		Curve:             curve,
+		Curve:             phoneCert.Curve(),
 		Lighthouses:       lighthouses,
 		Exits:             exits,
 		Relays:            relays,
@@ -405,16 +554,6 @@ func (p *PhoneIssuer) IssuePhone(ifce *Interface, name string, ttl time.Duration
 	pngBytes, err := EncodePhoneProfileQRPNG(qrText, phoneIssuerQRPNGSizePixels)
 	if err != nil {
 		return nil, err
-	}
-
-	if ifce.l != nil {
-		ifce.l.Info("Issued phone certificate",
-			"name", cleanName,
-			"ip", ip.String(),
-			"fingerprint", fp,
-			"issuer", selfName,
-			"expiresAt", notAfter.Unix(),
-		)
 	}
 
 	return &IssuedPhone{
