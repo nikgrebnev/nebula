@@ -177,6 +177,17 @@ func (p *probeInterceptor) hasPort(port uint16) bool {
 	return p.activePorts[int(port-probePortMin)].Load()
 }
 
+func (p *probeInterceptor) clearAll(ctrl *nebula.Control) {
+	if p == nil {
+		return
+	}
+	for i := 0; i < probePortCount; i++ {
+		if p.activePorts[i].Swap(false) && ctrl != nil {
+			ctrl.ClearProbePortExit(uint16(probePortMin + i))
+		}
+	}
+}
+
 func (p *probeInterceptor) maybeIntercept(pkt []byte) bool {
 	if p == nil || p.closed.Load() || p.ep == nil {
 		return false
@@ -560,7 +571,7 @@ func (m *MultiNode) runExitLoadTest(ctx context.Context, mn *muxNetwork, cfg exi
 	defer func() {
 		hook.closed.Store(true)
 		mn.probeHook.Store(nil)
-		mn.ctrl.ClearAllProbePorts()
+		hook.clearAll(mn.ctrl)
 		pumpCancel()
 		ep.Close()
 		s.Close()

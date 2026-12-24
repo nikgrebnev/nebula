@@ -305,6 +305,7 @@ type MultiNode struct {
 
 	flowTable *flowTable
 	stats     *statsCollector
+	dnsBridge atomic.Pointer[mobileDNSBridge]
 	toTunCh   chan []byte
 	stopCh    chan struct{}
 	stopOnce  sync.Once
@@ -392,6 +393,9 @@ func startMultiNodeWithIO(configJSON string, tun io.ReadWriteCloser, dataDir str
 	}
 
 	rollback := func() {
+		if db := m.dnsBridge.Swap(nil); db != nil {
+			_ = db.Close()
+		}
 		for i := len(m.networks) - 1; i >= 0; i-- {
 			mn := m.networks[i]
 			if mn.ctrl != nil {
@@ -407,6 +411,11 @@ func startMultiNodeWithIO(configJSON string, tun io.ReadWriteCloser, dataDir str
 		releaseProtect(m.protectToken)
 		_ = m.tun.Close()
 	}
+
+	pendingExits := make([]struct {
+		allowed   []string
+		preferred string
+	}, 0, len(cfg.networks))
 
 	for _, netCfg := range cfg.networks {
 		stateDir := ""
@@ -474,22 +483,6 @@ func startMultiNodeWithIO(configJSON string, tun io.ReadWriteCloser, dataDir str
 			return m.runExitLoadTestJSON(ctx, netID, body)
 		})
 
-		if err := ctrl.Start(); err != nil {
-			ctrl.Stop()
-			_ = memDev.Close()
-			_ = ctrl.Wait()
-			rollback()
-			return nil, fmt.Errorf("start network %q: %w", netCfg.id, err)
-		}
-
-		waitCh := make(chan struct{})
-		go func(ch chan struct{}, ctl *nebula.Control) {
-			defer close(ch)
-			_ = ctl.Wait()
-		}(waitCh, ctrl)
-
-		waitListenersBound(ctrl, muxBindWaitTimeout)
-
 		vpnNets := memDev.Networks()
 		if len(vpnNets) == 0 {
 			vpnNets = []netip.Prefix{netCfg.profile.VpnPrefix.Masked()}
@@ -498,20 +491,47 @@ func startMultiNodeWithIO(configJSON string, tun io.ReadWriteCloser, dataDir str
 		mn.vpnNetworks = vpnNets
 		mn.ctrl = ctrl
 		mn.memDev = memDev
-		mn.waitCh = waitCh
 		m.networks = append(m.networks, mn)
 		m.networksByID[mn.id] = mn
+		pendingExits = append(pendingExits, struct {
+			allowed   []string
+			preferred string
+		}{allowed: netCfg.allowedExits, preferred: netCfg.preferredExit})
+	}
 
-		if len(netCfg.allowedExits) > 0 {
-			if err := ctrl.SetExitPool(netCfg.allowedExits); err != nil {
+	if err := m.initDNSBridge(); err != nil {
+		rollback()
+		return nil, err
+	}
+
+	for i, mn := range m.networks {
+		if err := mn.ctrl.Start(); err != nil {
+			mn.ctrl.Stop()
+			_ = mn.memDev.Close()
+			_ = mn.ctrl.Wait()
+			rollback()
+			return nil, fmt.Errorf("start network %q: %w", mn.id, err)
+		}
+
+		waitCh := make(chan struct{})
+		go func(ch chan struct{}, ctl *nebula.Control) {
+			defer close(ch)
+			_ = ctl.Wait()
+		}(waitCh, mn.ctrl)
+		mn.waitCh = waitCh
+
+		waitListenersBound(mn.ctrl, muxBindWaitTimeout)
+
+		if len(pendingExits[i].allowed) > 0 {
+			if err := mn.ctrl.SetExitPool(pendingExits[i].allowed); err != nil {
 				rollback()
-				return nil, fmt.Errorf("set exit pool for network %q: %w", netCfg.id, err)
+				return nil, fmt.Errorf("set exit pool for network %q: %w", mn.id, err)
 			}
 		}
-		if netCfg.preferredExit != "" {
-			if err := ctrl.SelectExit(netCfg.preferredExit); err != nil {
+		if pendingExits[i].preferred != "" {
+			if err := mn.ctrl.SelectExit(pendingExits[i].preferred); err != nil {
 				rollback()
-				return nil, fmt.Errorf("select preferred exit for network %q: %w", netCfg.id, err)
+				return nil, fmt.Errorf("select preferred exit for network %q: %w", mn.id, err)
 			}
 		}
 	}
@@ -614,6 +634,9 @@ func (m *MultiNode) Stop() error {
 			if mn.waitCh != nil {
 				<-mn.waitCh
 			}
+		}
+		if db := m.dnsBridge.Swap(nil); db != nil {
+			_ = db.Close()
 		}
 
 		m.wg.Wait()
@@ -731,6 +754,72 @@ func (m *MultiNode) SetDefaultNetwork(networkID string) error {
 	routes := append([]muxAppRoute(nil), m.appRoutes...)
 	m.mu.RUnlock()
 	return m.applyAppRoutes(routes, id)
+}
+
+func (m *MultiNode) initDNSBridge() error {
+	specs := make([]dnsNetSpec, 0, len(m.networks))
+	for _, mn := range m.networks {
+		ctrl := mn.ctrl
+		var exitHealthFn func() map[netip.Addr]bool
+		if ctrl != nil {
+			exitHealthFn = func() map[netip.Addr]bool {
+				snap := ctrl.MobileStatus()
+				out := make(map[netip.Addr]bool, len(snap.Exits))
+				for _, ex := range snap.Exits {
+					if ip, err := netip.ParseAddr(ex.IP); err == nil {
+						out[ip.Unmap()] = ex.Healthy
+					}
+				}
+				return out
+			}
+		}
+		specs = append(specs, dnsNetSpec{
+			id:         mn.id,
+			vpnIP:      mn.vpnIP,
+			vpnIP4:     mn.vpnIP4,
+			target:     ctrl,
+			probeCtrl:  ctrl,
+			memDev:     mn.memDev,
+			exitHealth: exitHealthFn,
+		})
+	}
+
+	var protectFn func(int) bool
+	if m.cb != nil {
+		protectFn = m.cb.ProtectSocket
+	}
+
+	bridge, err := newMobileDNSBridge(specs, mobileDNSBridgeOpts{
+		defaultNetFn: func() string {
+			m.mu.RLock()
+			id := m.defaultNetworkID
+			m.mu.RUnlock()
+			return id
+		},
+		uidNetFn: func(proto uint8, srcPort uint16, dstIP netip.Addr, dstPort uint16) string {
+			if m.cb == nil {
+				return ""
+			}
+			uid := int32(m.cb.ResolveConnectionUID(int(proto), m.tunIPStr, int(srcPort), dstIP.String(), int(dstPort)))
+			if uid < 0 {
+				return ""
+			}
+			return m.resolvePreferredNetID(uid)
+		},
+		protectFn: protectFn,
+		writeToTun: func(pkt []byte) {
+			select {
+			case <-m.stopCh:
+			case m.toTunCh <- pkt:
+			}
+		},
+		nowFn: m.nowFn,
+	})
+	if err != nil {
+		return err
+	}
+	m.dnsBridge.Store(bridge)
+	return nil
 }
 
 func (m *MultiNode) applyAppRoutes(routes []muxAppRoute, defaultNetID string) error {
@@ -988,6 +1077,9 @@ func (m *MultiNode) tunReader() {
 		if ihl < ipv4MinHeaderLen || len(pkt) < ihl {
 			continue
 		}
+		if db := m.dnsBridge.Load(); db != nil && db.maybeHandlePacket(pkt) {
+			continue
+		}
 
 		var dst4 [4]byte
 		copy(dst4[:], pkt[16:20])
@@ -1061,6 +1153,9 @@ func (m *MultiNode) onFromNebulaNet(mn *muxNetwork, pkt []byte) {
 			if hook.maybeIntercept(pkt) {
 				return
 			}
+		}
+		if db := m.dnsBridge.Load(); db != nil && db.maybeInterceptFromNebula(mn.id, pkt) {
+			return
 		}
 	}
 	cp := make([]byte, len(pkt))

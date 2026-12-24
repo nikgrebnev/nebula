@@ -700,6 +700,32 @@ func (c *Control) ClearAllProbePorts() {
 	c.f.exitClient.ClearAllProbePorts()
 }
 
+// ActiveExitForDNS returns the active exit IP when default exit routing is
+// enabled and an active exit is selected, or (zero, false) otherwise.
+func (c *Control) ActiveExitForDNS() (netip.Addr, bool) {
+	if c == nil || c.f == nil || c.f.exitClient == nil {
+		return netip.Addr{}, false
+	}
+	return c.f.exitClient.ActiveExitForDNS()
+}
+
+// UpsertDynamicSplitRoutes validates and upserts temporary DNS-driven split
+// routes into exitClient's dynamic split table.
+func (c *Control) UpsertDynamicSplitRoutes(entries []DynamicSplitRouteEntry) int {
+	if c == nil || c.f == nil || c.f.exitClient == nil {
+		return 0
+	}
+	return c.f.exitClient.UpsertDynamicSplitRoutes(entries)
+}
+
+// PruneDynamicSplitRoutes removes expired dynamic split routes from exitClient.
+func (c *Control) PruneDynamicSplitRoutes(now time.Time) int {
+	if c == nil || c.f == nil || c.f.exitClient == nil {
+		return 0
+	}
+	return c.f.exitClient.PruneDynamicSplitRoutes(now)
+}
+
 // SetExitLoadRunner configures the callback invoked by the loopback /api/load-test endpoint.
 func (c *Control) SetExitLoadRunner(fn func(ctx context.Context, body []byte) ([]byte, error)) {
 	if c == nil {

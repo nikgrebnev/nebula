@@ -5,8 +5,10 @@ go 1.27.5
 replace github.com/slackhq/nebula => ..
 
 require (
+	github.com/miekg/dns v1.1.73
 	github.com/slackhq/nebula v0.0.0-00010101000000-000000000000
 	github.com/stretchr/testify v1.12.1
+	gvisor.dev/gvisor v0.0.0-20261014193016-04d31b385980
 )
 
 require (
@@ -21,7 +23,6 @@ require (
 	github.com/gaissmai/bart v0.31.2 // indirect
 	github.com/gogo/protobuf v1.3.2 // indirect
 	github.com/google/btree v1.1.2 // indirect
-	github.com/miekg/dns v1.1.73 // indirect
 	github.com/miekg/pkcs11 v1.1.2 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
 	github.com/nbrownus/go-metrics-prometheus v0.0.0-20210712211119-974a6260965f // indirect
@@ -49,7 +50,6 @@ require (
 	golang.zx2c4.com/wireguard v0.0.0-20230325221338-052af4a8072b // indirect
 	golang.zx2c4.com/wireguard/windows v1.1.1 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
-	gvisor.dev/gvisor v0.0.0-20261014193016-04d31b385980 // indirect
 )
 
 tool golang.org/x/mobile/cmd/gobind
