@@ -332,16 +332,36 @@ func isPathProbeReply(h *header.H, out []byte) bool {
 	return h.Type == header.Test && h.Subtype == header.TestReply && len(out) == pathProbePayloadLen
 }
 
-// answerTestRequest echoes a test request. Direct path probes are answered
-// back to the exact source address and uplink socket they arrived on so each
-// uplink leg measures its own round trip even if the tunnel's active uplink
-// is different or down.
+// answerTestRequest echoes a test request. Path probes are answered back over
+// the exact leg they arrived on (the direct source address/uplink, or the
+// arriving relay when an established terminal relay for this peer exists on
+// via.relayHI) so each leg measures its own round trip even if the tunnel's
+// active path is different or down.
 func (f *Interface) answerTestRequest(hostinfo *HostInfo, via ViaSender, h *header.H, out, nb, scratch []byte) {
-	if !via.IsRelayed && isPathProbeRequest(h, out) {
-		f.SendMessageToRemote(header.Test, header.TestReply, hostinfo, via.UdpAddr, via.Uplink, out, nb, scratch)
-		return
+	if isPathProbeRequest(h, out) {
+		if !via.IsRelayed {
+			f.SendMessageToRemote(header.Test, header.TestReply, hostinfo, via.UdpAddr, via.Uplink, out, nb, scratch)
+			return
+		}
+		if relay := findEstablishedTerminalRelay(via.relayHI, hostinfo.vpnAddrs); relay != nil {
+			if f.sendMessageViaRelay(header.Test, header.TestReply, hostinfo, via.relayHI, relay, out, nb, scratch) {
+				return
+			}
+		}
 	}
 	f.send(header.Test, header.TestReply, hostinfo.ConnectionState, hostinfo, out, nb, scratch)
+}
+
+func findEstablishedTerminalRelay(relayHI *HostInfo, targetAddrs []netip.Addr) *Relay {
+	if relayHI == nil {
+		return nil
+	}
+	for _, addr := range targetAddrs {
+		if r, ok := relayHI.relayState.QueryRelayForByIp(addr); ok && r.Type == TerminalType && r.State == Established {
+			return r
+		}
+	}
+	return nil
 }
 
 // isActiveDirectPath reports whether via matches the tunnel's current direct

@@ -7,6 +7,7 @@ import (
 	"hash/fnv"
 	"log/slog"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1007,16 +1008,19 @@ func (cm *connectionManager) judgeInFlightProbe(hostinfo *HostInfo, now time.Tim
 }
 
 // probeCandidates returns the established relays that can currently carry
-// traffic to hostinfo: relays already attached to the tunnel, any locally
-// configured relays, and (when relay.use_map is enabled) detours from the
-// local link map. Missing relays are requested so lost or newly discovered
-// paths can be established and measured.
+// traffic to hostinfo: relays already attached to the tunnel, locally
+// configured relays, peer-announced relays from hostinfo's remotes, and (when
+// relay.use_map is enabled) detours from the local link map. Missing relays are
+// requested so lost or newly discovered paths can be established and measured.
 func (cm *connectionManager) probeCandidates(hostinfo *HostInfo, now time.Time) []netip.Addr {
 	var out []netip.Addr
 	seen := make(map[netip.Addr]struct{})
 
 	add := func(r netip.Addr) {
-		if !r.IsValid() || r == hostinfo.vpnAddrs[0] {
+		if !r.IsValid() || slices.Contains(hostinfo.vpnAddrs, r) {
+			return
+		}
+		if cm.intf.myVpnAddrsTable != nil && cm.intf.myVpnAddrsTable.Contains(r) {
 			return
 		}
 		if _, ok := seen[r]; ok {
@@ -1037,6 +1041,20 @@ func (cm *connectionManager) probeCandidates(hostinfo *HostInfo, now time.Time) 
 	if cm.intf.lightHouse != nil {
 		for _, r := range cm.intf.lightHouse.GetRelaysForMe() {
 			add(r)
+		}
+	}
+	if cm.intf.relayManager != nil && cm.intf.relayManager.GetUseRelays() {
+		if remotes := hostinfo.GetRemotes(); remotes != nil {
+			var preferred []netip.Prefix
+			if cm.intf.hostMap != nil {
+				if p := cm.intf.hostMap.preferredRanges.Load(); p != nil {
+					preferred = *p
+				}
+			}
+			remotes.Rebuild(preferred)
+			for _, r := range remotes.CopyRelays() {
+				add(r)
+			}
 		}
 	}
 	for _, r := range cm.mapCandidates(hostinfo, now) {

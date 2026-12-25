@@ -531,6 +531,72 @@ func (f *Interface) SendMessageToRemote(t header.MessageType, st header.MessageS
 	f.sendNoMetricsVia(t, st, hostinfo.ConnectionState, hostinfo, remoteVia{addr: remote, uplink: uplink}, netip.Addr{}, p, nb, out, 0)
 }
 
+// sendMessageViaRelay encrypts a packet for hostinfo and transmits it directly
+// through relayHI/relay without consulting hostinfo.relayState or hostinfo's
+// active remote/pin. Reports whether the relay send was handled; returns false
+// before consuming a message counter if relayHI cannot currently transmit.
+func (f *Interface) sendMessageViaRelay(t header.MessageType, st header.MessageSubType, hostinfo, relayHI *HostInfo, relay *Relay, p, nb, out []byte) bool {
+	ci := hostinfo.ConnectionState
+	if ci == nil || ci.eKey == nil || relayHI == nil || relay == nil ||
+		relayHI.ConnectionState == nil || relayHI.ConnectionState.eKey == nil || !relayHI.GetRemote().IsValid() {
+		return false
+	}
+
+	need := header.Len + len(p) + ci.eKey.Overhead() + header.Len + relayHI.ConnectionState.eKey.Overhead()
+	if cap(out) < need {
+		if l, ok := logging.RateLimited(f.l, f.txOversizeLimiter); ok {
+			hostinfo.logger(l).Error("Dropping outbound packet, out buffer not large enough", "outCap", cap(out), "payloadLen", len(p), "relayed", true)
+		}
+		return true
+	}
+
+	f.messageMetrics.Tx(t, st, 1)
+
+	fullOut := out
+	out = out[header.Len:header.Len]
+
+	if noiseutil.EncryptLockNeeded {
+		ci.writeLock.Lock()
+	}
+	c, ok := ci.NextMessageCounter()
+	if !ok {
+		if noiseutil.EncryptLockNeeded {
+			ci.writeLock.Unlock()
+		}
+		f.dropExhausted(hostinfo, c, "Dropping outbound packets, tunnel message counter is exhausted")
+		return true
+	}
+
+	out = header.Encode(out, header.Version, t, st, hostinfo.remoteIndexId, c)
+	if t != header.CloseTunnel && f.connectionManager != nil && f.connectionManager.Out(hostinfo) {
+		if f.lightHouse != nil && len(hostinfo.vpnAddrs) > 0 {
+			f.lightHouse.QueryServer(hostinfo.vpnAddrs[0])
+		}
+		if f.l.Enabled(context.Background(), slog.LevelDebug) {
+			f.l.Debug("Lighthouse update triggered for punch due to rebind epoch",
+				"vpnAddrs", hostinfo.vpnAddrs,
+			)
+		}
+	}
+
+	var err error
+	out, err = ci.eKey.EncryptDanger(out, out, p, c, nb)
+	if noiseutil.EncryptLockNeeded {
+		ci.writeLock.Unlock()
+	}
+	if err != nil {
+		hostinfo.logger(f.l).Error("Failed to encrypt outgoing packet",
+			"error", err,
+			"relay", relayHI.vpnAddrs,
+			"counter", c,
+		)
+		return true
+	}
+
+	f.SendVia(relayHI, relay, out, nb, fullOut[:header.Len+len(out)], true, 0)
+	return true
+}
+
 // dropExhausted records an exhaustion drop and logs once, on the crossing send, for a spent tunnel.
 func (f *Interface) dropExhausted(hostinfo *HostInfo, c uint64, msg string) {
 	f.messageMetrics.TxExhausted(1)

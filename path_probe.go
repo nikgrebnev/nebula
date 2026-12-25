@@ -17,10 +17,10 @@ import (
 // behind. Active probing puts every candidate path on equal footing by echoing
 // tagged TestRequest payloads and comparing rolling medians across rounds.
 //
-// Because replies return along whichever path the peer chooses, each leg
-// measures (our outbound path) + (peer's return path). That return leg is shared
-// across every leg of a round, so differences between legs directly reflect
-// outbound path quality.
+// Path probes are echoed back over the same leg they arrived on (direct
+// source address/uplink, or the arriving relay when available), so each leg
+// measures its own round trip and relay probes keep working even when the
+// tunnel's active direct path is silent or dropping packets.
 const (
 	// pathProbeWait is how long a probe round stays open before unanswered legs
 	// are treated as lost.
@@ -347,6 +347,17 @@ func carryPathPreference(prev, next *HostInfo) {
 	// used immediately.
 	if pin := prev.PinnedRelay(); pin.IsValid() && !(next.GetRemote().IsValid() && !prev.GetRemote().IsValid()) {
 		next.pinPath(pin, prev.PinnedChainNext())
+	}
+	// Preserve known relays across re-handshakes (including directOnly
+	// recovery from a relay-only tunnel) so path probing retains relay
+	// failover candidates even if the recovered direct path immediately breaks.
+	// CopyRelayIps releases prev.relayState.RLock before InsertRelayTo acquires
+	// next.relayState.Lock, keeping lock order consistent under HostMap.Lock.
+	for _, r := range prev.relayState.CopyRelayIps() {
+		if !r.IsValid() || slices.Contains(next.vpnAddrs, r) {
+			continue
+		}
+		next.relayState.InsertRelayTo(r)
 	}
 	prev.probeMu.Lock()
 	seenRelay, seenCost := prev.mapSeenRelay, prev.mapSeenCost
