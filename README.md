@@ -18,9 +18,18 @@ You can also join the NebulaOSS Slack group [here](https://join.slack.com/t/nebu
 
 In-tree guides for additional features in this branch:
 
+- [Declarative Control Plane, Live Sync & Split-DNS](docs/control-plane.md) — single-binary YAML Control Plane, `Ed25519`-signed config sync with 45s Dead Man's Switch rollback, in-mesh certificate renewal, `*.mesh` split-DNS, and 1-command bootstrap.
 - [Userspace Exit NAT (`exit_nat`)](docs/exit-nat.md) — embedded gVisor L3/L4 NAT exit gateway, default-exit vs LAN-only gateway modes, MTU/MSS handling, and observability.
 - [Local Web Control Panel (`vpn_panel`) & CLI (`nebula ctl vpn-*`)](docs/vpn-panel.md) — Active-Standby `exit_client` control, split routing, fail-closed macOS PF killswitch & interface switching, Always-On restart, and HTTP JSON API.
 - [Fragmented Handshakes](docs/fragmented-handshakes.md) — wire format and operational guide for fragmented Nebula handshakes over constrained-MTU paths.
+
+### Dabula Control Plane & Node Capabilities
+
+- **Single-binary YAML Control Plane (`control_plane:`):** manages fleet topology in `topology.yaml` with atomic `history/rev-NNNN.yaml` snapshots and zero external database, embeds a 4-tab Web Constructor UI, and enforces a loopback/mesh-only Admin API alongside an optional token-gated Bootstrap & Binary Mirror contour.
+- **Live Config Sync (`sync_agent:`):** polls `Ed25519`-signed config bundles and guards structural updates with a crash-safe 45s Dead Man's Switch rollback (`last_known_good.yml` / `pending_rollback.json`) across Docker, `systemd`, and `launchd`.
+- **In-Mesh Certificate Auto-Renewal:** rotates node keys locally and renews certificates in-mesh using X25519 or ECDSA P-256 Proof-of-Possession, with Sub-CA support so root CA keys can stay offline.
+- **Opt-in Split-DNS (`mesh_dns:`):** local `*.mesh` resolver that never modifies host `/etc/resolv.conf` and drives dynamic TTL-bounded domain routes (`direct`, `exit_group`, or `exit_ip`).
+- **1-Command Bootstrap & Desktop Import:** local `-keygen` keypair generation, atomic `-enroll-apply` provisioning, SHA-256 verified one-command host enrollment, and `dabula1:` / `dabula://` profile import in `vpn_panel`.
 
 ### Dabula Android Client
 
