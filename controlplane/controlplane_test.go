@@ -1398,6 +1398,118 @@ func TestWave3AFleetParityCompilerFixes(t *testing.T) {
 	})
 }
 
+func TestNewStoreDirAndFilePaths(t *testing.T) {
+	t.Run("dir path and explicit topology.yaml path share identical layout and state", func(t *testing.T) {
+		dir := t.TempDir()
+		dirStore := NewStore(dir)
+		fileStore := NewStore(filepath.Join(dir, "topology.yaml"))
+
+		if dirStore.TopologyPath() != fileStore.TopologyPath() {
+			t.Fatalf("TopologyPath mismatch: dir=%q file=%q", dirStore.TopologyPath(), fileStore.TopologyPath())
+		}
+		if dirStore.HistoryDir() != fileStore.HistoryDir() {
+			t.Fatalf("HistoryDir mismatch: dir=%q file=%q", dirStore.HistoryDir(), fileStore.HistoryDir())
+		}
+
+		topo1 := makeRealisticTopology()
+		rev1, err := fileStore.Save(topo1)
+		if err != nil {
+			t.Fatalf("fileStore.Save(rev1): %v", err)
+		}
+		if rev1 != 1 {
+			t.Fatalf("expected rev 1, got %d", rev1)
+		}
+
+		// Directory-initialized store reads the exact file and history written by file-initialized store.
+		loaded, err := dirStore.Load()
+		if err != nil {
+			t.Fatalf("dirStore.Load: %v", err)
+		}
+		if loaded.Rev != 1 || loaded.Network.Name != topo1.Network.Name {
+			t.Fatalf("unexpected loaded topology: %+v", loaded)
+		}
+
+		// Saving via dirStore continues monotonic history under dir/history/rev-NNNN.yaml.
+		topo2 := makeRealisticTopology()
+		topo2.Network.Name = "updated-mesh"
+		rev2, err := dirStore.Save(topo2)
+		if err != nil {
+			t.Fatalf("dirStore.Save(rev2): %v", err)
+		}
+		if rev2 != 2 {
+			t.Fatalf("expected rev 2, got %d", rev2)
+		}
+
+		revs, err := fileStore.ListRevisions()
+		if err != nil {
+			t.Fatalf("fileStore.ListRevisions: %v", err)
+		}
+		if len(revs) != 2 || revs[0].Rev != 1 || revs[1].Rev != 2 {
+			t.Fatalf("unexpected revisions: %+v", revs)
+		}
+		wantRev2Path := filepath.Join(dir, "history", "rev-0002.yaml")
+		if revs[1].Path != wantRev2Path {
+			t.Fatalf("expected revision path %q, got %q", wantRev2Path, revs[1].Path)
+		}
+
+		// Permissions remain 0600 on files and 0700 on history/.
+		for _, p := range []string{fileStore.TopologyPath(), wantRev2Path} {
+			info, err := os.Stat(p)
+			if err != nil || info.Mode().Perm() != 0600 {
+				t.Fatalf("expected 0600 perms on %s, got %v err=%v", p, info, err)
+			}
+		}
+		if info, err := os.Stat(fileStore.HistoryDir()); err != nil || info.Mode().Perm() != 0700 {
+			t.Fatalf("expected 0700 perms on %s, got %v err=%v", fileStore.HistoryDir(), info, err)
+		}
+	})
+
+	t.Run("custom .yml basename and existing regular file path keep history alongside file", func(t *testing.T) {
+		dir := t.TempDir()
+		customPath := filepath.Join(dir, "custom.yml")
+		store := NewStore(customPath)
+		if store.TopologyPath() != customPath {
+			t.Fatalf("expected TopologyPath %q, got %q", customPath, store.TopologyPath())
+		}
+		if store.HistoryDir() != filepath.Join(dir, "history") {
+			t.Fatalf("expected HistoryDir %q, got %q", filepath.Join(dir, "history"), store.HistoryDir())
+		}
+
+		if _, err := store.Save(makeRealisticTopology()); err != nil {
+			t.Fatalf("custom.yml Save: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "history", "rev-0001.yaml")); err != nil {
+			t.Fatalf("expected rev-0001.yaml next to custom.yml: %v", err)
+		}
+		if loaded, err := store.Load(); err != nil || loaded.Rev != 1 {
+			t.Fatalf("custom.yml Load: loaded=%v err=%v", loaded, err)
+		}
+
+		// Existing regular file without .yaml/.yml extension is still treated as a file path.
+		rawFile := filepath.Join(dir, "mesh-topology")
+		if err := os.WriteFile(rawFile, nil, 0600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		rawStore := NewStore(rawFile)
+		if rawStore.TopologyPath() != rawFile || rawStore.HistoryDir() != filepath.Join(dir, "history") {
+			t.Fatalf("unexpected paths for existing regular file: topo=%q hist=%q", rawStore.TopologyPath(), rawStore.HistoryDir())
+		}
+	})
+
+	t.Run("existing directory ending in .yaml is still treated as a directory", func(t *testing.T) {
+		yamlDir := filepath.Join(t.TempDir(), "state.yaml")
+		if err := os.MkdirAll(yamlDir, 0700); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		store := NewStore(yamlDir)
+		wantTopo := filepath.Join(yamlDir, "topology.yaml")
+		wantHist := filepath.Join(yamlDir, "history")
+		if store.TopologyPath() != wantTopo || store.HistoryDir() != wantHist {
+			t.Fatalf("expected dir layout (%q, %q), got (%q, %q)", wantTopo, wantHist, store.TopologyPath(), store.HistoryDir())
+		}
+	})
+}
+
 func mustParseYAMLMap(t *testing.T, raw string) map[string]any {
 	t.Helper()
 	var out map[string]any

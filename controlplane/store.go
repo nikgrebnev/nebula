@@ -64,10 +64,14 @@ type Store struct {
 }
 
 // NewStore creates a Store backed by dir/topology.yaml and dir/history/rev-NNNN.yaml.
-func NewStore(dir string, opts ...StoreOption) *Store {
+// If path ends in .yaml/.yml (without a trailing separator) or refers to an existing
+// non-directory file, it uses filepath.Dir(path) as the store directory, path's basename
+// as the topology file, and keeps history/ alongside it in filepath.Dir(path).
+func NewStore(path string, opts ...StoreOption) *Store {
+	dir, topologyPath := resolveStorePaths(path)
 	s := &Store{
 		dir:          dir,
-		topologyPath: filepath.Join(dir, topologyFileName),
+		topologyPath: topologyPath,
 		historyDir:   filepath.Join(dir, historyDirName),
 	}
 	for _, opt := range opts {
@@ -76,6 +80,26 @@ func NewStore(dir string, opts ...StoreOption) *Store {
 		}
 	}
 	return s
+}
+
+func resolveStorePaths(path string) (string, string) {
+	if isTopologyFilePath(path) {
+		clean := filepath.Clean(path)
+		dir := filepath.Dir(clean)
+		return dir, filepath.Join(dir, filepath.Base(clean))
+	}
+	return path, filepath.Join(path, topologyFileName)
+}
+
+func isTopologyFilePath(path string) bool {
+	if path == "" || strings.HasSuffix(path, string(filepath.Separator)) || strings.HasSuffix(path, "/") {
+		return false
+	}
+	if info, err := os.Stat(path); err == nil {
+		return !info.IsDir()
+	}
+	ext := strings.ToLower(filepath.Ext(filepath.Clean(path)))
+	return ext == ".yaml" || ext == ".yml"
 }
 
 // TopologyPath returns the absolute or configured path to topology.yaml.
